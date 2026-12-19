@@ -1,0 +1,577 @@
+//! Local HTTP + SSE interface and embedded/static WebUI.
+
+use crate::engine::{AppState, CreateProblemParams, UploadFile};
+use crate::error::{AppError, AppResult};
+use crate::types::*;
+use crate::util::{parse_boolish, truncate_chars};
+use axum::body::Body;
+use axum::extract::multipart::{Multipart, MultipartRejection};
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{DefaultBodyLimit, Path, Query, State};
+use axum::http::header::{
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+    X_FRAME_OPTIONS,
+};
+use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, patch, post};
+use axum::{Json, Router};
+use futures_util::stream::poll_fn;
+use serde::de::DeserializeOwned;
+use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::sync::broadcast::error::RecvError;
+use tokio::sync::mpsc;
+
+const INDEX_HTML: &str = include_str!("../web/index.html");
+const APP_JS: &str = include_str!("../web/app.js");
+const STYLE_CSS: &str = include_str!("../web/style.css");
+const FAVICON_SVG: &str = include_str!("../web/favicon.svg");
+
+pub fn router(state: Arc<AppState>) -> Router {
+    let max_body = state
+        .config
+        .max_upload_bytes
+        .saturating_mul(state.config.max_files_per_upload)
+        .saturating_add(4 * 1024 * 1024)
+        .max(8 * 1024 * 1024);
+    Router::new()
+        .route("/", get(index))
+        .route("/app.js", get(serve_app_js))
+        .route("/style.css", get(serve_style_css))
+        .route("/favicon.svg", get(serve_favicon))
+        .route("/favicon.ico", get(serve_favicon))
+        .route("/api/health", get(health))
+        .route("/api/capabilities", get(capabilities))
+        .route("/api/problems", get(list_problems).post(create_problem))
+        .route("/api/problems/{id}", get(get_problem))
+        .route("/api/problems/{id}/messages", post(post_message))
+        .route(
+            "/api/problems/{id}/target",
+            patch(update_target).post(update_target),
+        )
+        .route("/api/problems/{id}/materials", post(upload_materials))
+        .route("/api/problems/{id}/control", post(control))
+        .route("/api/problems/{id}/tasks/{task_id}/retry", post(retry_task))
+        .route(
+            "/api/problems/{id}/snapshots/{snapshot_id}",
+            get(get_snapshot),
+        )
+        .route(
+            "/api/problems/{id}/snapshots/{snapshot_id}/restore",
+            post(restore_snapshot),
+        )
+        .route(
+            "/api/problems/{id}/candidates/{candidate_id}/decision",
+            post(candidate_decision),
+        )
+        .route("/api/problems/{id}/events", get(get_events))
+        .route("/api/problems/{id}/stream", get(stream_events))
+        .fallback(fallback)
+        .layer(DefaultBodyLimit::max(max_body))
+        .layer(middleware::from_fn(security_headers))
+        .with_state(state)
+}
+
+async fn security_headers(req: Request<Body>, next: Next) -> Response {
+    let mut response = next.run(req).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'",
+        ),
+    );
+    headers.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+    headers.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    response
+}
+
+fn asset_response(name: &str, embedded: &'static str, mime: &'static str) -> Response {
+    // Serve the live files from web/ when running from the repository so UI
+    // edits are visible immediately; fall back to embedded copies otherwise.
+    let disk = std::fs::read(std::path::Path::new("web").join(name)).ok();
+    let body = disk.unwrap_or_else(|| embedded.as_bytes().to_vec());
+    let mut response = Response::builder()
+        .status(StatusCode::OK)
+        .header(CONTENT_TYPE, mime)
+        .header(CACHE_CONTROL, "no-store")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    response
+        .headers_mut()
+        .insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    response
+}
+
+async fn index() -> Response {
+    asset_response("index.html", INDEX_HTML, "text/html; charset=utf-8")
+}
+
+async fn serve_app_js() -> Response {
+    asset_response("app.js", APP_JS, "application/javascript; charset=utf-8")
+}
+
+async fn serve_style_css() -> Response {
+    asset_response("style.css", STYLE_CSS, "text/css; charset=utf-8")
+}
+
+async fn serve_favicon() -> Response {
+    asset_response("favicon.svg", FAVICON_SVG, "image/svg+xml")
+}
+
+async fn fallback(method: axum::http::Method, uri: axum::http::Uri) -> Response {
+    if uri.path().starts_with("/api/") {
+        AppError::not_found("not_found", format!("未找到接口：{method} {}", uri.path()))
+            .into_response()
+    } else {
+        AppError::not_found("not_found", "页面不存在").into_response()
+    }
+}
+
+fn json_body<T: DeserializeOwned>(payload: Result<Json<T>, JsonRejection>) -> AppResult<T> {
+    match payload {
+        Ok(Json(value)) => Ok(value),
+        Err(rejection) => Err(AppError::bad_request(
+            "invalid_json",
+            format!("请求 JSON 无效：{}", rejection.body_text()),
+        )),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Health, capabilities and problems
+// ---------------------------------------------------------------------------
+
+async fn health() -> Json<HealthResponse> {
+    Json(HealthResponse {
+        ok: true,
+        version: API_VERSION.to_string(),
+        time: crate::util::now_rfc3339(),
+    })
+}
+
+async fn capabilities(State(state): State<Arc<AppState>>) -> Json<CapabilitiesView> {
+    Json(state.capabilities.clone())
+}
+
+async fn list_problems(State(state): State<Arc<AppState>>) -> AppResult<Json<ProblemListResponse>> {
+    Ok(Json(state.list_problems().await?))
+}
+
+async fn get_problem(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> AppResult<Json<ProblemState>> {
+    Ok(Json(state.load_state(&id).await?))
+}
+
+struct ParsedMultipart {
+    fields: HashMap<String, String>,
+    files: Vec<UploadFile>,
+    allow_external: bool,
+}
+
+async fn parse_multipart(
+    multipart: Result<Multipart, MultipartRejection>,
+) -> AppResult<ParsedMultipart> {
+    let mut multipart = multipart.map_err(|rejection| {
+        AppError::bad_request(
+            "invalid_multipart",
+            format!("multipart 请求无效：{rejection}"),
+        )
+    })?;
+    let mut fields = HashMap::new();
+    let mut files = Vec::new();
+    let mut allow_external = false;
+    loop {
+        let field = match multipart.next_field().await {
+            Ok(Some(field)) => field,
+            Ok(None) => break,
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.to_ascii_lowercase().contains("limit")
+                    || msg.to_ascii_lowercase().contains("length")
+                {
+                    return Err(AppError::payload_too_large("上传内容超过服务端限制"));
+                }
+                return Err(AppError::bad_request(
+                    "invalid_multipart",
+                    "解析上传内容失败",
+                ));
+            }
+        };
+        let name = field.name().unwrap_or("").to_string();
+        let file_name = field.file_name().map(|s| s.to_string());
+        let is_file_field =
+            matches!(name.as_str(), "files" | "file" | "attachments") || file_name.is_some();
+        if is_file_field {
+            let filename = file_name.unwrap_or_default();
+            if filename.trim().is_empty() && name.is_empty() {
+                continue;
+            }
+            let bytes = field.bytes().await.map_err(|err| {
+                let msg = err.to_string();
+                if msg.to_ascii_lowercase().contains("limit")
+                    || msg.to_ascii_lowercase().contains("length")
+                {
+                    AppError::payload_too_large("上传内容超过服务端限制")
+                } else {
+                    AppError::bad_request("invalid_multipart", "读取上传文件失败")
+                }
+            })?;
+            if filename.trim().is_empty() {
+                // An empty file input in a browser form: ignore if there are no bytes.
+                if bytes.is_empty() {
+                    continue;
+                }
+                return Err(AppError::bad_request("invalid_filename", "文件名不能为空"));
+            }
+            files.push(UploadFile {
+                filename,
+                bytes: bytes.to_vec(),
+            });
+        } else {
+            let text = field
+                .text()
+                .await
+                .map_err(|_| AppError::bad_request("invalid_multipart", "读取表单字段失败"))?;
+            if name == "allow_external" {
+                allow_external = parse_boolish(&text);
+            }
+            fields.insert(name, text);
+        }
+    }
+    Ok(ParsedMultipart {
+        fields,
+        files,
+        allow_external,
+    })
+}
+
+fn parse_markers_field(fields: &HashMap<String, String>) -> AppResult<Vec<String>> {
+    let Some(raw) = fields.get("private_markers") else {
+        return Ok(Vec::new());
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('[') {
+        let parsed: Vec<String> = serde_json::from_str(trimmed).map_err(|_| {
+            AppError::bad_request(
+                "invalid_private_markers",
+                "private_markers 必须是 JSON 字符串数组或逗号/换行分隔文本",
+            )
+        })?;
+        Ok(parsed)
+    } else {
+        Ok(trimmed
+            .split([',', '\n', '，'])
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect())
+    }
+}
+
+fn parse_opt_f64(fields: &HashMap<String, String>, key: &str) -> AppResult<Option<f64>> {
+    match fields.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(raw) => raw
+            .parse::<f64>()
+            .map(Some)
+            .map_err(|_| AppError::bad_request("invalid_budget", format!("{key} 必须是数字"))),
+    }
+}
+
+fn parse_opt_u64(fields: &HashMap<String, String>, key: &str) -> AppResult<Option<u64>> {
+    match fields.get(key).map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        None => Ok(None),
+        Some(raw) => raw
+            .parse::<u64>()
+            .map(Some)
+            .map_err(|_| AppError::bad_request("invalid_budget", format!("{key} 必须是非负整数"))),
+    }
+}
+
+async fn create_problem(
+    State(state): State<Arc<AppState>>,
+    multipart: Result<Multipart, MultipartRejection>,
+) -> AppResult<Response> {
+    let parsed = parse_multipart(multipart).await?;
+    let target = parsed.fields.get("target").cloned().unwrap_or_default();
+    let title = parsed
+        .fields
+        .get("title")
+        .cloned()
+        .filter(|s| !s.trim().is_empty());
+    let private_markers = parse_markers_field(&parsed.fields)?;
+    let max_cost_usd = parse_opt_f64(&parsed.fields, "max_cost_usd")?;
+    let max_wall_seconds = parse_opt_u64(&parsed.fields, "max_wall_seconds")?;
+    let request_id = parsed
+        .fields
+        .get("request_id")
+        .cloned()
+        .filter(|s| !s.trim().is_empty());
+    let params = CreateProblemParams {
+        request_id,
+        target,
+        title,
+        private_markers,
+        allow_external: parsed.allow_external,
+        files: parsed.files,
+        max_cost_usd,
+        max_wall_seconds,
+    };
+    let response = state.create_problem(params).await?;
+    let status = if response.replayed {
+        StatusCode::OK
+    } else {
+        StatusCode::CREATED
+    };
+    Ok((status, Json(response)).into_response())
+}
+
+async fn upload_materials(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    multipart: Result<Multipart, MultipartRejection>,
+) -> AppResult<Json<SimpleResponse>> {
+    let parsed = parse_multipart(multipart).await?;
+    let request_id = parsed
+        .fields
+        .get("request_id")
+        .cloned()
+        .filter(|s| !s.trim().is_empty());
+    let state_view = state
+        .upload_materials(&id, request_id, parsed.allow_external, parsed.files)
+        .await?;
+    Ok(Json(SimpleResponse {
+        ok: true,
+        state: state_view,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Mutations
+// ---------------------------------------------------------------------------
+
+async fn post_message(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    payload: Result<Json<MessageRequest>, JsonRejection>,
+) -> AppResult<Json<SimpleResponse>> {
+    let req = json_body(payload)?;
+    let state_view = state.post_message(&id, req).await?;
+    Ok(Json(SimpleResponse {
+        ok: true,
+        state: state_view,
+    }))
+}
+
+async fn update_target(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    payload: Result<Json<TargetUpdateRequest>, JsonRejection>,
+) -> AppResult<Json<SimpleResponse>> {
+    let req = json_body(payload)?;
+    let state_view = state.update_target(&id, req).await?;
+    Ok(Json(SimpleResponse {
+        ok: true,
+        state: state_view,
+    }))
+}
+
+async fn control(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    payload: Result<Json<ControlRequest>, JsonRejection>,
+) -> AppResult<Json<SimpleResponse>> {
+    let req = json_body(payload)?;
+    let state_view = state.control(&id, req).await?;
+    Ok(Json(SimpleResponse {
+        ok: true,
+        state: state_view,
+    }))
+}
+
+async fn retry_task(
+    State(state): State<Arc<AppState>>,
+    Path((id, task_id)): Path<(String, String)>,
+    payload: Result<Json<RetryTaskRequest>, JsonRejection>,
+) -> AppResult<Json<SimpleResponse>> {
+    let req = if payload.is_ok() {
+        json_body(payload)?
+    } else {
+        RetryTaskRequest {
+            request_id: None,
+            expected_control_version: None,
+        }
+    };
+    let state_view = state.retry_task(&id, &task_id, req).await?;
+    Ok(Json(SimpleResponse {
+        ok: true,
+        state: state_view,
+    }))
+}
+
+async fn restore_snapshot(
+    State(state): State<Arc<AppState>>,
+    Path((id, snapshot_id)): Path<(String, String)>,
+    payload: Result<Json<RestoreRequest>, JsonRejection>,
+) -> AppResult<Json<SimpleResponse>> {
+    let req = if payload.is_ok() {
+        json_body(payload)?
+    } else {
+        RestoreRequest {
+            request_id: None,
+            expected_control_version: None,
+        }
+    };
+    let state_view = state.restore_snapshot(&id, &snapshot_id, req).await?;
+    Ok(Json(SimpleResponse {
+        ok: true,
+        state: state_view,
+    }))
+}
+
+async fn get_snapshot(
+    State(state): State<Arc<AppState>>,
+    Path((id, snapshot_id)): Path<(String, String)>,
+) -> AppResult<Json<SnapshotDetailResponse>> {
+    Ok(Json(state.snapshot_detail(&id, &snapshot_id).await?))
+}
+
+async fn candidate_decision(
+    State(state): State<Arc<AppState>>,
+    Path((id, candidate_id)): Path<(String, String)>,
+    payload: Result<Json<CandidateDecisionRequest>, JsonRejection>,
+) -> AppResult<Json<SimpleResponse>> {
+    let req = json_body(payload)?;
+    let state_view = state.decide_candidate(&id, &candidate_id, req).await?;
+    Ok(Json(SimpleResponse {
+        ok: true,
+        state: state_view,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Events and SSE
+// ---------------------------------------------------------------------------
+
+fn parse_after(headers: &HeaderMap, params: &HashMap<String, String>) -> AppResult<i64> {
+    let raw = headers
+        .get("last-event-id")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| params.get("after").cloned());
+    match raw {
+        None => Ok(0),
+        Some(text) => text.trim().parse::<i64>().map_err(|_| {
+            AppError::bad_request("invalid_after", "after 必须是事件序号（非负整数）")
+        }),
+    }
+}
+
+async fn get_events(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let after = match parse_after(&headers, &params) {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
+    match state.store.list_events(&id, after).await {
+        Ok(resp) => Json(resp).into_response(),
+        Err(err) if err.code == "history_expired" => {
+            let details = err.details.clone().unwrap_or_else(|| json!({}));
+            let mut body = err.body();
+            body["last_seq"] = details.get("last_seq").cloned().unwrap_or(Value::Null);
+            body["min_seq"] = details.get("min_seq").cloned().unwrap_or(Value::Null);
+            (StatusCode::GONE, Json(body)).into_response()
+        }
+        Err(err) => err.into_response(),
+    }
+}
+
+async fn stream_events(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+    headers: HeaderMap,
+) -> Response {
+    let after = match parse_after(&headers, &params) {
+        Ok(a) => a,
+        Err(err) => return err.into_response(),
+    };
+    match state.store.get_problem_record(&id).await {
+        Ok(Some(_)) => {}
+        Ok(None) => return AppError::not_found("problem_not_found", "题目不存在").into_response(),
+        Err(err) => return err.into_response(),
+    }
+    let (tx, mut rx) = mpsc::channel::<Result<Event, Infallible>>(128);
+    let st = state.clone();
+    let pid = id.clone();
+    tokio::spawn(async move {
+        let mut broadcast_rx = st.store.subscribe();
+        let mut cursor = after;
+        loop {
+            match st.store.list_events(&pid, cursor).await {
+                Ok(resp) => {
+                    for ev in resp.events {
+                        cursor = ev.seq;
+                        let sse = Event::default()
+                            .id(ev.seq.to_string())
+                            .data(serde_json::to_string(&ev).unwrap_or_else(|_| "{}".into()));
+                        if tx.send(Ok(sse)).await.is_err() {
+                            return;
+                        }
+                    }
+                }
+                Err(err) if err.code == "history_expired" => {
+                    let details = err.details.clone().unwrap_or_else(|| json!({}));
+                    let reset = Event::default().event("reset").data(
+                        json!({
+                            "reason": "history_expired",
+                            "last_seq": details.get("last_seq").cloned().unwrap_or(Value::Null),
+                            "min_seq": details.get("min_seq").cloned().unwrap_or(Value::Null),
+                        })
+                        .to_string(),
+                    );
+                    let _ = tx.send(Ok(reset)).await;
+                    return;
+                }
+                Err(_) => return,
+            }
+            tokio::select! {
+                _ = st.runtime.shutdown.cancelled() => return,
+                res = broadcast_rx.recv() => {
+                    if matches!(res, Err(RecvError::Closed)) { return; }
+                }
+                _ = tokio::time::sleep(Duration::from_millis(500)) => {}
+            }
+        }
+    });
+    let stream = poll_fn(move |cx| rx.poll_recv(cx));
+    Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(15))
+                .text("keep-alive"),
+        )
+        .into_response()
+}
+
+#[allow(dead_code)]
+fn _preview(text: &str) -> String {
+    truncate_chars(text, 80)
+}
