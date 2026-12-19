@@ -1,0 +1,562 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <meta name="theme-color" content="#070c17">
+  <meta name="description" content="Baton — 本地 CTF 协作控制台：提交目标与材料，由协作代理规划执行，由你确认候选与最终结果。">
+  <title>Baton · CTF 协作控制台</title>
+  <link rel="icon" href="./favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="./style.css">
+  <script src="./app.js" defer></script>
+</head>
+<body>
+  <a class="skip-link" href="#workspace">跳到主内容</a>
+
+  <!-- Inline icon sprite. No external fonts, scripts, images or CDNs are used. -->
+  <svg class="svg-sprite" aria-hidden="true" focusable="false" xmlns="http://www.w3.org/2000/svg">
+    <defs>
+      <symbol id="i-baton" viewBox="0 0 24 24"><path d="M7.2 16.8 16.8 7.2" stroke-width="2.6"/><path d="M4.6 9.4 9.4 4.6"/><path d="M14.6 19.4 19.4 14.6"/><circle cx="18.8" cy="5.2" r="1.2" fill="currentColor" stroke="none"/><circle cx="5.2" cy="18.8" r="1.2" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
+      <symbol id="i-refresh" viewBox="0 0 24 24"><path d="M20 11a8 8 0 0 0-14.9-3M4 4v4h4"/><path d="M4 13a8 8 0 0 0 14.9 3M20 20v-4h-4"/></symbol>
+      <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+      <symbol id="i-x" viewBox="0 0 24 24"><path d="m6 6 12 12M18 6 6 18"/></symbol>
+      <symbol id="i-pause" viewBox="0 0 24 24"><path d="M9 5v14M15 5v14" stroke-width="2.4"/></symbol>
+      <symbol id="i-play" viewBox="0 0 24 24"><path d="M7 5l12 7-12 7z" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="2.2" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-rotate-ccw" viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/></symbol>
+      <symbol id="i-rotate-cw" viewBox="0 0 24 24"><path d="M21 12a9 9 0 1 1-9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/></symbol>
+      <symbol id="i-flag" viewBox="0 0 24 24"><path d="M5 21V4"/><path d="M5 4h12l-2.5 4L17 12H5"/></symbol>
+      <symbol id="i-check" viewBox="0 0 24 24"><path d="m5 12.5 4.5 4.5L19 7"/></symbol>
+      <symbol id="i-check-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m8.5 12.3 2.4 2.4 4.8-5"/></symbol>
+      <symbol id="i-ban" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="m5.6 5.6 12.8 12.8"/></symbol>
+      <symbol id="i-edit" viewBox="0 0 24 24"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4Z"/></symbol>
+      <symbol id="i-send" viewBox="0 0 24 24"><path d="M22 2 11 13"/><path d="M22 2l-7 20-4-9-9-4Z"/></symbol>
+      <symbol id="i-copy" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1"/></symbol>
+      <symbol id="i-chevron-down" viewBox="0 0 24 24"><path d="m6 9 6 6 6-6"/></symbol>
+      <symbol id="i-chevron-right" viewBox="0 0 24 24"><path d="m9 6 6 6-6 6"/></symbol>
+      <symbol id="i-alert-triangle" viewBox="0 0 24 24"><path d="M10.3 3.9 1.8 18a2 2 0 0 0 1.7 3h17a2 2 0 0 0 1.7-3L13.7 3.9a2 2 0 0 0-3.4 0Z"/><path d="M12 9v4M12 17h.01"/></symbol>
+      <symbol id="i-alert-circle" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 8v4M12 16h.01"/></symbol>
+      <symbol id="i-info" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 16v-4M12 8h.01"/></symbol>
+      <symbol id="i-shield" viewBox="0 0 24 24"><path d="M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10Z"/><path d="m9 12 2 2 4-4"/></symbol>
+      <symbol id="i-upload" viewBox="0 0 24 24"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><path d="m17 8-5-5-5 5M12 3v12"/></symbol>
+      <symbol id="i-file" viewBox="0 0 24 24"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/></symbol>
+      <symbol id="i-clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 1.8"/></symbol>
+      <symbol id="i-dollar" viewBox="0 0 24 24"><path d="M12 2v20M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></symbol>
+      <symbol id="i-activity" viewBox="0 0 24 24"><path d="M22 12h-4l-3 9L9 3l-3 9H2"/></symbol>
+      <symbol id="i-list" viewBox="0 0 24 24"><path d="M8 6h13M8 12h13M8 18h13M3 6h.01M3 12h.01M3 18h.01"/></symbol>
+      <symbol id="i-bolt" viewBox="0 0 24 24"><path d="M13 2 3 14h9l-1 8 10-12h-9l1-8Z"/></symbol>
+      <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/></symbol>
+      <symbol id="i-fingerprint" viewBox="0 0 24 24"><path d="M6.5 18.5A6.5 6.5 0 0 0 7 12a5 5 0 0 1 10 0c0 3 .5 5.5 1.5 7"/><path d="M9.5 20.5c.4-1.2.5-2.5.5-4.5"/><path d="M12 16v4"/><path d="M4 15c.7-1 1-2.5 1-4a7 7 0 0 1 14 0c0 1.5.2 3 .7 4.2"/><path d="M12 10a2 2 0 0 0-2 2c0 2-.3 3.8-.8 5.2"/><path d="M14 12a2 2 0 0 0-2-2"/></symbol>
+      <symbol id="i-chat" viewBox="0 0 24 24"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2Z"/></symbol>
+      <symbol id="i-external" viewBox="0 0 24 24"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"/><path d="M15 3h6v6M10 14 21 3"/></symbol>
+      <symbol id="i-link" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></symbol>
+      <symbol id="i-target" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><circle cx="12" cy="12" r="5"/><circle cx="12" cy="12" r="1.4" fill="currentColor" stroke="none"/></symbol>
+      <symbol id="i-layers" viewBox="0 0 24 24"><path d="M12 2 2 7l10 5 10-5-10-5Z"/><path d="m2 17 10 5 10-5"/><path d="m2 12 10 5 10-5"/></symbol>
+      <symbol id="i-history" viewBox="0 0 24 24"><path d="M3 3v5h5"/><path d="M3.05 13A9 9 0 1 0 6 5.3L3 8"/><path d="M12 7v5l4 2"/></symbol>
+      <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m4 17 6-6-6-6M12 19h8"/></symbol>
+      <symbol id="i-cpu" viewBox="0 0 24 24"><rect x="5" y="5" width="14" height="14" rx="2"/><rect x="9" y="9" width="6" height="6" rx="1"/><path d="M9 1v4M15 1v4M9 19v4M15 19v4M1 9h4M1 15h4M19 9h4M19 15h4"/></symbol>
+      <symbol id="i-arrow-right" viewBox="0 0 24 24"><path d="M5 12h14M13 6l6 6-6 6"/></symbol>
+      <symbol id="i-inbox" viewBox="0 0 24 24"><path d="M22 12h-6l-2 3h-4l-2-3H2"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11Z"/></symbol>
+      <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
+      <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v5M14 11v5"/></symbol>
+      <symbol id="i-sparkle" viewBox="0 0 24 24"><path d="m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3Z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16Z"/></symbol>
+    </defs>
+  </svg>
+
+  <div class="app-shell" id="app-shell">
+    <aside class="sidebar" id="sidebar" aria-label="题目导航">
+      <div class="sidebar-head">
+        <div class="sidebar-title-row">
+          <h2 class="sidebar-heading">题目</h2>
+          <span class="count-pill" id="problem-count" aria-label="题目数量">0</span>
+          <button type="button" class="icon-btn sidebar-refresh" id="refresh-problems-btn" aria-label="刷新题目列表" title="刷新题目列表">
+            <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+          </button>
+        </div>
+        <button type="button" class="btn btn-primary sidebar-new-btn" id="new-problem-btn">
+          <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+          <span>新建题目</span>
+        </button>
+      </div>
+      <nav class="problem-nav" id="problem-list" aria-label="题目列表"></nav>
+      <div class="sidebar-foot">
+        <div class="sidebar-foot-row">
+          <span class="sidebar-foot-brand"><svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg> 本地运行</span>
+          <span id="sidebar-version">Baton V1</span>
+        </div>
+        <p class="sidebar-foot-note">附件只读 · 候选由人确认 · 不自动提交 Flag</p>
+      </div>
+    </aside>
+    <div class="sidebar-backdrop" id="sidebar-backdrop" hidden></div>
+
+    <div class="main-column" id="main-column">
+      <header class="topbar">
+        <div class="topbar-left">
+          <button type="button" class="icon-btn mobile-menu-btn" id="menu-btn" aria-label="打开题目列表" aria-controls="sidebar" aria-expanded="false">
+            <svg class="icon" aria-hidden="true"><use href="#i-menu"></use></svg>
+          </button>
+          <a class="brand" href="#/" id="brand-link" aria-label="Baton 首页">
+            <span class="brand-mark" aria-hidden="true"><svg viewBox="0 0 24 24"><use href="#i-baton"></use></svg></span>
+            <span class="brand-text">
+              <span class="brand-name">Baton</span>
+              <span class="brand-sub">CTF 协作控制台</span>
+            </span>
+          </a>
+        </div>
+        <div class="topbar-right">
+          <div class="conn-group" aria-live="polite">
+            <span class="pill conn-pill tone-gray" id="health-pill">
+              <span class="dot" aria-hidden="true"></span>
+              <span id="health-label">服务检测中…</span>
+            </span>
+            <span class="pill conn-pill tone-gray" id="stream-pill" hidden>
+              <span class="dot" aria-hidden="true"></span>
+              <span id="stream-label">实时连接</span>
+            </span>
+          </div>
+          <div class="cap-badges" id="cap-badges" aria-label="能力状态"></div>
+        </div>
+      </header>
+
+      <main class="workspace" id="workspace" tabindex="-1">
+        <!-- Empty / onboarding state -->
+        <section class="empty-state" id="empty-state" hidden aria-labelledby="empty-title">
+          <div class="empty-card">
+            <div class="empty-art" aria-hidden="true">
+              <svg viewBox="0 0 200 160" class="radar-art">
+                <defs>
+                  <radialGradient id="radar-glow" cx="50%" cy="50%" r="50%">
+                    <stop offset="0%" stop-color="#2dd4bf" stop-opacity="0.28"/>
+                    <stop offset="100%" stop-color="#2dd4bf" stop-opacity="0"/>
+                  </radialGradient>
+                </defs>
+                <circle cx="100" cy="80" r="70" fill="url(#radar-glow)"/>
+                <circle cx="100" cy="80" r="62" fill="none" stroke="rgba(148,174,214,0.18)" stroke-width="1"/>
+                <circle cx="100" cy="80" r="44" fill="none" stroke="rgba(148,174,214,0.22)" stroke-width="1" stroke-dasharray="4 6"/>
+                <circle cx="100" cy="80" r="26" fill="none" stroke="rgba(94,234,212,0.38)" stroke-width="1.2"/>
+                <circle cx="100" cy="80" r="7" fill="rgba(94,234,212,0.16)" stroke="#5eead4" stroke-width="1.5"/>
+                <path d="M100 8v18M100 134v18M28 80h18M154 80h18" stroke="rgba(148,174,214,0.42)" stroke-width="1.5" stroke-linecap="round"/>
+                <path d="M100 80 152 34" stroke="rgba(94,234,212,0.55)" stroke-width="1.5" stroke-linecap="round"/>
+                <circle cx="152" cy="34" r="4" fill="#fbbf24"/>
+                <circle cx="152" cy="34" r="8" fill="none" stroke="rgba(251,191,36,0.4)" stroke-width="1"/>
+                <circle cx="62" cy="106" r="3" fill="#38bdf8"/>
+                <circle cx="142" cy="112" r="3" fill="#a78bfa"/>
+                <path d="M100 80 62 106" stroke="rgba(56,189,248,0.35)" stroke-width="1" stroke-dasharray="3 4"/>
+                <path d="M100 80 142 112" stroke="rgba(167,139,250,0.35)" stroke-width="1" stroke-dasharray="3 4"/>
+              </svg>
+            </div>
+            <p class="eyebrow">Baton V1 · 本地 CTF 协作</p>
+            <h1 id="empty-title">开始一道 CTF 题目</h1>
+            <p class="empty-copy" id="empty-copy">提交题目目标、附件与私有标记。Baton 会规划任务、在隔离副本中执行、汇总候选 Flag，并把最终判断留给你。</p>
+            <div class="empty-actions" id="empty-actions">
+              <button type="button" class="btn btn-primary btn-lg" id="empty-new-btn">
+                <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+                <span>新建题目</span>
+              </button>
+              <button type="button" class="btn btn-ghost btn-lg" id="empty-retry-btn" hidden>
+                <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+                <span>重试连接</span>
+              </button>
+            </div>
+            <div class="empty-steps" aria-label="工作方式">
+              <div class="empty-step">
+                <span class="step-no">01</span>
+                <span class="step-title">提交目标与材料</span>
+                <span class="step-desc">附件保存为只读原件，每次运行使用独立副本。</span>
+              </div>
+              <div class="empty-step">
+                <span class="step-no">02</span>
+                <span class="step-title">协作代理规划执行</span>
+                <span class="step-desc">每个任务可追溯、可重试，卡点与缺件会被明确记录。</span>
+              </div>
+              <div class="empty-step">
+                <span class="step-no">03</span>
+                <span class="step-title">你确认候选与结果</span>
+                <span class="step-desc">候选 Flag 仅作提醒，不会自动提交，也不会自动宣告解题成功。</span>
+              </div>
+            </div>
+            <p class="empty-foot">页面刷新不会重复派发任务 · 事件断线会自动补取 · 历史不足时整页重载当前状态</p>
+          </div>
+        </section>
+
+        <!-- Loading state -->
+        <section class="loading-state" id="loading-state" hidden aria-live="polite">
+          <div class="loading-card">
+            <span class="spinner spinner-lg" aria-hidden="true"></span>
+            <div>
+              <p class="loading-title" id="loading-title">正在载入题目状态…</p>
+              <p class="loading-sub" id="loading-sub">先读取当前状态与事件序号，再建立实时订阅。</p>
+            </div>
+          </div>
+          <div class="skeleton-grid" aria-hidden="true">
+            <div class="skeleton skeleton-hero"></div>
+            <div class="skeleton-grid-2">
+              <div class="skeleton skeleton-block"></div>
+              <div class="skeleton skeleton-block"></div>
+            </div>
+          </div>
+        </section>
+
+        <!-- Fatal load error state -->
+        <section class="error-state" id="error-state" hidden aria-labelledby="error-title" role="alert">
+          <div class="error-card">
+            <span class="error-icon" aria-hidden="true"><svg class="icon"><use href="#i-alert-triangle"></use></svg></span>
+            <h1 id="error-title">无法载入题目</h1>
+            <p class="error-copy" id="error-message"></p>
+            <div class="error-actions">
+              <button type="button" class="btn btn-primary" id="error-retry-btn">
+                <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+                <span>重新载入</span>
+              </button>
+              <button type="button" class="btn btn-ghost" id="error-home-btn">返回首页</button>
+            </div>
+          </div>
+        </section>
+
+        <!-- Selected problem -->
+        <div class="problem-view" id="problem-view" hidden>
+          <div id="problem-header"></div>
+          <div id="banner-region"></div>
+          <div class="detail-grid">
+            <div class="detail-main">
+              <section class="card conclusions-card" id="conclusions-card" aria-labelledby="conclusions-heading">
+                <div class="card-head">
+                  <div class="card-title-wrap">
+                    <span class="card-icon" aria-hidden="true"><svg class="icon"><use href="#i-sparkle"></use></svg></span>
+                    <h2 class="card-title" id="conclusions-heading">当前结论与追问</h2>
+                    <span class="count-pill" id="conclusions-count" aria-label="结论数量">0</span>
+                  </div>
+                  <span class="card-hint">结论由协作代理生成，请核对依据；最新结论在底部突出显示</span>
+                </div>
+                <div class="conclusions-list" id="conclusions-list"></div>
+                <details class="messages-details" id="messages-details">
+                  <summary>
+                    <svg class="icon chev" aria-hidden="true"><use href="#i-chevron-right"></use></svg>
+                    <span>追问记录</span>
+                    <span class="count-pill" id="messages-count">0</span>
+                  </summary>
+                  <div class="messages-list" id="messages-list"></div>
+                </details>
+                <form class="followup-form" id="followup-form" novalidate>
+                  <div class="followup-label-row">
+                    <label class="field-label" for="followup-input">追问与补充</label>
+                    <span class="followup-hint" id="followup-hint">Ctrl + Enter 发送</span>
+                  </div>
+                  <textarea id="followup-input" class="textarea followup-textarea" rows="3" maxlength="20000" placeholder="向协作代理补充信息、澄清目标或追问…"></textarea>
+                  <div class="followup-options">
+                    <label class="check">
+                      <input type="checkbox" id="followup-force-redo">
+                      <span class="check-text"><strong>明确重做</strong><small>不沿用上次结论，保留旧记录并创建新运行</small></span>
+                    </label>
+                    <label class="check">
+                      <input type="checkbox" id="followup-grant-retry">
+                      <span class="check-text"><strong>允许重试此前任务</strong><small>给此前失败、中断或等待的任务一次新机会</small></span>
+                    </label>
+                  </div>
+                  <div class="followup-lock" id="followup-lock" hidden></div>
+                  <div class="followup-actions">
+                    <span class="form-note">追问不会创建新题目；刷新页面不会重发。</span>
+                    <button type="submit" class="btn btn-primary" id="followup-submit" data-action-key="followup">
+                      <svg class="icon" aria-hidden="true"><use href="#i-send"></use></svg>
+                      <span>发送追问</span>
+                    </button>
+                  </div>
+                </form>
+              </section>
+              <div id="candidates-region"></div>
+              <div id="tasks-region"></div>
+            </div>
+            <div class="detail-side">
+              <div id="materials-region"></div>
+              <div id="fingerprints-region"></div>
+              <div id="cognition-region"></div>
+              <div id="runtime-region"></div>
+              <div id="events-region"></div>
+            </div>
+          </div>
+          <footer class="workspace-foot">
+            <svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg>
+            <span>附件、网页、日志与模型回复均视为不可信输入，仅按纯文本展示。候选 Flag 不会自动提交，解题成功必须由你明确确认并保留依据。</span>
+          </footer>
+        </div>
+      </main>
+    </div>
+  </div>
+
+  <div id="toasts" class="toasts" role="region" aria-label="通知" aria-live="polite"></div>
+
+  <!-- Modal root: all dialogs are static skeletons, populated safely via DOM text nodes. -->
+  <div id="modal-root" class="modal-root" hidden>
+    <div class="modal-backdrop" data-modal-close></div>
+    <div class="modal-stage">
+
+      <!-- New problem -->
+      <section class="modal modal-lg" id="modal-new-problem" role="dialog" aria-modal="true" aria-labelledby="np-title-heading" hidden>
+        <div class="modal-head">
+          <div>
+            <p class="eyebrow">New Problem</p>
+            <h2 id="np-title-heading">新建题目</h2>
+          </div>
+          <button type="button" class="icon-btn" data-modal-close aria-label="关闭新建题目对话框">
+            <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
+          </button>
+        </div>
+        <form id="new-problem-form" class="modal-form" novalidate>
+          <div class="modal-body">
+            <div class="field">
+              <label class="field-label" for="np-target">题目目标 <span class="req" aria-hidden="true">*</span></label>
+              <textarea id="np-target" class="textarea" rows="4" maxlength="20000" required data-autofocus placeholder="例如：分析附件中的登录逻辑并找出可用的 Flag；说明题目来源、已知信息、Flag 格式与交互方式…"></textarea>
+              <p class="field-hint">目标会发送给协作代理与已配置的外部模型；请勿在目标中写入密钥。私有标记请在下方单独填写。</p>
+            </div>
+            <div class="field">
+              <label class="field-label" for="np-title">标题 <span class="optional">可选</span></label>
+              <input id="np-title" class="input" type="text" maxlength="200" placeholder="例如：Web · 登录绕过">
+            </div>
+            <div class="field">
+              <span class="field-label" id="np-files-label">附件 <span class="optional">可多选</span></span>
+              <label class="dropzone" id="np-dropzone" for="np-files">
+                <input type="file" id="np-files" class="dropzone-input" multiple aria-labelledby="np-files-label">
+                <span class="dropzone-icon" aria-hidden="true"><svg class="icon"><use href="#i-upload"></use></svg></span>
+                <span class="dropzone-text"><strong>点击选择文件</strong>，或拖拽到此处</span>
+                <span class="dropzone-sub" id="np-file-limits">支持多文件；原始附件只读保存，每次运行使用独立副本。</span>
+              </label>
+              <div class="file-list" id="np-file-list" aria-live="polite"></div>
+              <p class="field-hint" id="np-file-summary">尚未选择文件。也可以只提交文字目标（无附件）。</p>
+            </div>
+            <div class="field">
+              <label class="field-label" for="np-private-markers">私有标记 <span class="optional">可选</span></label>
+              <textarea id="np-private-markers" class="textarea textarea-sm" rows="2" placeholder="每行一个，或用逗号分隔；例如：竞赛内部 token、个人路径、真实队名…"></textarea>
+              <p class="field-hint">私有标记只保存在本机，并会在任何外发内容中被脱敏；不会原样发送到外部服务。</p>
+            </div>
+            <div class="field">
+              <label class="check check-card">
+                <input type="checkbox" id="np-allow-external">
+                <span class="check-text"><strong>允许将附件内容外发</strong><small>默认不勾选：附件原文不会发送给外部模型或搜索服务。勾选后仍会先移除私有标记。</small></span>
+              </label>
+            </div>
+            <div class="field">
+              <span class="field-label">预算上限 <span class="optional">可选</span></span>
+              <div class="field-row">
+                <div class="field-inline">
+                  <label class="field-sublabel" for="np-max-cost">费用上限（USD）</label>
+                  <div class="input-affix"><span class="affix" aria-hidden="true">$</span><input id="np-max-cost" class="input" type="number" min="0" step="0.01" inputmode="decimal" placeholder="不限"></div>
+                </div>
+                <div class="field-inline">
+                  <label class="field-sublabel" for="np-max-wall">时间上限（秒）</label>
+                  <div class="input-affix"><span class="affix" aria-hidden="true"><svg class="icon"><use href="#i-clock"></use></svg></span><input id="np-max-wall" class="input" type="number" min="1" step="1" inputmode="numeric" placeholder="不限"></div>
+                </div>
+              </div>
+              <p class="field-hint">可选。达到上限后会停止发起新调用并保留已有记录，由你调整额度或结束本题。</p>
+            </div>
+            <div class="form-error" id="np-error" role="alert" hidden></div>
+          </div>
+          <div class="modal-foot">
+            <button type="button" class="btn btn-ghost" data-modal-close>取消</button>
+            <button type="submit" class="btn btn-primary" id="np-submit" data-action-key="create">
+              <svg class="icon" aria-hidden="true"><use href="#i-plus"></use></svg>
+              <span>创建题目</span>
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Correct target -->
+      <section class="modal" id="modal-target" role="dialog" aria-modal="true" aria-labelledby="target-heading" hidden>
+        <div class="modal-head">
+          <div>
+            <p class="eyebrow">Target Revision</p>
+            <h2 id="target-heading">更正目标</h2>
+          </div>
+          <button type="button" class="icon-btn" data-modal-close aria-label="关闭更正目标对话框">
+            <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
+          </button>
+        </div>
+        <form id="target-form" class="modal-form" novalidate>
+          <div class="modal-body">
+            <p class="modal-note" id="target-info"></p>
+            <div class="field">
+              <label class="field-label" for="target-input">新的目标描述 <span class="req" aria-hidden="true">*</span></label>
+              <textarea id="target-input" class="textarea" rows="7" maxlength="20000" required data-autofocus></textarea>
+              <p class="field-hint">更正目标会创建新的目标修订，并触发新一轮决策；旧报告与结论仍会保留。</p>
+            </div>
+            <div class="field">
+              <label class="check check-card">
+                <input type="checkbox" id="target-force-redo">
+                <span class="check-text"><strong>同时明确重做</strong><small>不沿用上次结论，允许重试此前任务。</small></span>
+              </label>
+            </div>
+            <div class="form-error" id="target-error" role="alert" hidden></div>
+          </div>
+          <div class="modal-foot">
+            <button type="button" class="btn btn-ghost" data-modal-close>取消</button>
+            <button type="submit" class="btn btn-primary" id="target-submit" data-action-key="target">
+              <svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg>
+              <span>保存目标</span>
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Finish problem -->
+      <section class="modal modal-lg" id="modal-finish" role="dialog" aria-modal="true" aria-labelledby="finish-heading" hidden>
+        <div class="modal-head">
+          <div>
+            <p class="eyebrow">Finish Problem</p>
+            <h2 id="finish-heading">结束本题</h2>
+          </div>
+          <button type="button" class="icon-btn" data-modal-close aria-label="关闭结束本题对话框">
+            <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
+          </button>
+        </div>
+        <form id="finish-form" class="modal-form" novalidate>
+          <div class="modal-body">
+            <p class="modal-note" id="finish-info"></p>
+            <fieldset class="choice-fieldset">
+              <legend class="field-label">结束方式 <span class="req" aria-hidden="true">*</span></legend>
+              <div class="choice-grid">
+                <label class="choice-card" data-outcome="solved">
+                  <input type="radio" name="finish-outcome" value="solved" id="finish-outcome-solved">
+                  <span class="choice-icon tone-green" aria-hidden="true"><svg class="icon"><use href="#i-check-circle"></use></svg></span>
+                  <span class="choice-body">
+                    <span class="choice-title">已确认解决</span>
+                    <span class="choice-desc">我已核验目标达成。必须填写依据或勾选已确认候选；依据会随完成记录永久保留。</span>
+                  </span>
+                </label>
+                <label class="choice-card" data-outcome="ended">
+                  <input type="radio" name="finish-outcome" value="ended" id="finish-outcome-ended">
+                  <span class="choice-icon tone-gray" aria-hidden="true"><svg class="icon"><use href="#i-ban"></use></svg></span>
+                  <span class="choice-body">
+                    <span class="choice-title">未解决结束</span>
+                    <span class="choice-desc">停止本题，不声明已解决。已有任务、报告、候选与结论都会保留。</span>
+                  </span>
+                </label>
+              </div>
+            </fieldset>
+            <div class="finish-solved-fields" id="finish-solved-fields" hidden>
+              <div class="field">
+                <label class="field-label" for="finish-evidence">确认依据 <span class="req" aria-hidden="true">*</span></label>
+                <textarea id="finish-evidence" class="textarea" rows="4" maxlength="8000" placeholder="例如：使用已确认的 Flag 在平台提交并通过；或写下验证步骤、输出摘要与结论…"></textarea>
+                <p class="field-hint">请保留可复核的依据（Flag 值、验证方式、关键输出）。若勾选已确认候选，也可作为依据。</p>
+              </div>
+              <fieldset class="finish-candidates-fieldset">
+                <legend class="field-label">已确认候选 <span class="optional">可多选，作为解决依据一并保留</span></legend>
+                <div class="finish-candidates" id="finish-candidates"></div>
+                <p class="field-hint" id="finish-candidates-empty" hidden>暂无已确认候选。可先到候选区确认候选，或直接填写上面的确认依据。</p>
+              </fieldset>
+            </div>
+            <div class="field">
+              <label class="field-label" for="finish-note">补充备注 <span class="optional">可选</span></label>
+              <textarea id="finish-note" class="textarea textarea-sm" rows="2" maxlength="2000" placeholder="例如：赛后复盘备注、尚未验证的方向…"></textarea>
+            </div>
+            <div class="form-error" id="finish-error" role="alert" hidden></div>
+          </div>
+          <div class="modal-foot">
+            <button type="button" class="btn btn-ghost" data-modal-close>取消</button>
+            <button type="submit" class="btn btn-success" id="finish-submit" data-action-key="control:finish">
+              <svg class="icon" aria-hidden="true"><use href="#i-flag"></use></svg>
+              <span id="finish-submit-label">确认结束</span>
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Generic confirmation -->
+      <section class="modal modal-sm" id="modal-confirm" role="dialog" aria-modal="true" aria-labelledby="confirm-title" aria-describedby="confirm-message" hidden>
+        <div class="modal-head">
+          <div>
+            <p class="eyebrow">Confirm</p>
+            <h2 id="confirm-title">请确认</h2>
+          </div>
+          <button type="button" class="icon-btn" data-modal-close aria-label="关闭确认对话框">
+            <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
+          </button>
+        </div>
+        <div class="modal-body">
+          <p class="confirm-message" id="confirm-message"></p>
+          <p class="confirm-detail" id="confirm-detail" hidden></p>
+          <div class="form-error" id="confirm-error" role="alert" hidden></div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" id="confirm-cancel" data-modal-close data-autofocus>取消</button>
+          <button type="button" class="btn btn-danger" id="confirm-ok">确认</button>
+        </div>
+      </section>
+
+      <!-- Supplement materials -->
+      <section class="modal" id="modal-material" role="dialog" aria-modal="true" aria-labelledby="material-heading" hidden>
+        <div class="modal-head">
+          <div>
+            <p class="eyebrow">Materials</p>
+            <h2 id="material-heading">补充材料</h2>
+          </div>
+          <button type="button" class="icon-btn" data-modal-close aria-label="关闭补充材料对话框">
+            <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
+          </button>
+        </div>
+        <form id="material-form" class="modal-form" novalidate>
+          <div class="modal-body">
+            <p class="modal-note" id="material-context"></p>
+            <div class="field">
+              <span class="field-label" id="material-files-label">选择文件 <span class="req" aria-hidden="true">*</span></span>
+              <label class="dropzone" id="material-dropzone" for="material-files">
+                <input type="file" id="material-files" class="dropzone-input" multiple aria-labelledby="material-files-label">
+                <span class="dropzone-icon" aria-hidden="true"><svg class="icon"><use href="#i-upload"></use></svg></span>
+                <span class="dropzone-text"><strong>点击选择文件</strong>，或拖拽到此处</span>
+                <span class="dropzone-sub" id="material-limits">重新上传同名但内容不同的文件不会覆盖旧版本，而会生成新的材料版本。</span>
+              </label>
+              <div class="file-list" id="material-file-list" aria-live="polite"></div>
+              <p class="field-hint" id="material-file-summary">尚未选择文件。</p>
+            </div>
+            <div class="field">
+              <label class="check check-card">
+                <input type="checkbox" id="material-allow-external">
+                <span class="check-text"><strong>允许将本次附件内容外发</strong><small>默认不勾选。勾选后仅允许外发的材料内容会经脱敏后提供给外部服务；私有标记仍会被移除。</small></span>
+              </label>
+            </div>
+            <div class="form-error" id="material-error" role="alert" hidden></div>
+          </div>
+          <div class="modal-foot">
+            <button type="button" class="btn btn-ghost" data-modal-close>取消</button>
+            <button type="submit" class="btn btn-primary" id="material-submit" data-action-key="material">
+              <svg class="icon" aria-hidden="true"><use href="#i-upload"></use></svg>
+              <span>上传材料</span>
+            </button>
+          </div>
+        </form>
+      </section>
+
+      <!-- Snapshot detail -->
+      <section class="modal" id="modal-snapshot" role="dialog" aria-modal="true" aria-labelledby="snapshot-heading" hidden>
+        <div class="modal-head">
+          <div>
+            <p class="eyebrow">Snapshot</p>
+            <h2 id="snapshot-heading">快照详情</h2>
+          </div>
+          <button type="button" class="icon-btn" data-modal-close aria-label="关闭快照详情对话框">
+            <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
+          </button>
+        </div>
+        <div class="modal-body">
+          <div class="snapshot-meta" id="snapshot-meta"></div>
+          <div class="snapshot-body" id="snapshot-body"></div>
+          <div class="form-error" id="snapshot-error" role="alert" hidden></div>
+        </div>
+        <div class="modal-foot">
+          <button type="button" class="btn btn-ghost" data-modal-close>关闭</button>
+          <button type="button" class="btn btn-primary" id="snapshot-restore" hidden>
+            <svg class="icon" aria-hidden="true"><use href="#i-history"></use></svg>
+            <span>从此快照恢复</span>
+          </button>
+        </div>
+      </section>
+
+    </div>
+  </div>
+
+  <noscript>
+    <div class="noscript">Baton WebUI 需要启用 JavaScript 才能连接本地服务、展示状态与接收事件。</div>
+  </noscript>
+</body>
+</html>
