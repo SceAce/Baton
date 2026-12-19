@@ -1,6 +1,6 @@
 # OverView
 
-一个CTF项目，本质上以量取胜，高度中心化.
+一个CTF-Agent项目，本质上以量取胜，高度中心化.
 ![Baton设计图](./doc/img/Baton-v1.png)
 
 核心模块:
