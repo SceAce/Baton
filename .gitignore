@@ -1,0 +1,6 @@
+/target
+/baton-data
+*.db
+*.db-shm
+*.db-wal
+.env
