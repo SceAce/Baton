@@ -1,0 +1,548 @@
+//! Strict parsing and validation of the main model's JSON decision.
+//!
+//! The main model is treated as untrusted input: a reply is either a complete,
+//! schema-valid `PlanOutput` or it is rejected as a whole. No partially parsed
+//! plan may ever be committed by the engine.
+
+use crate::types::{MaterialRequirement, PlanOutput, TaskKind, TaskSpec, WaitingHint};
+use serde_json::Value;
+
+/// Maximum number of tasks one decision round may contain.
+pub(crate) const MAX_TASKS_PER_PLAN: usize = 20;
+/// Maximum length (in characters) of a task title.
+pub(crate) const MAX_TITLE_CHARS: usize = 200;
+
+/// Fields the model must always emit (`waiting` is optional).
+const REQUIRED_FIELDS: [&str; 5] = ["facts", "assumptions", "excluded", "tasks", "conclusion"];
+
+const TASK_KINDS: [TaskKind; 6] = [
+    TaskKind::TextAnalysis,
+    TaskKind::Inspect,
+    TaskKind::Shell,
+    TaskKind::Search,
+    TaskKind::Fingerprint,
+    TaskKind::Dialogue,
+];
+
+/// Parse and validate the textual content of a chat-completions reply.
+///
+/// A single outer ```json ... ``` fence is tolerated (models like to wrap JSON
+/// even when told not to); everything inside it must still be strict JSON.
+/// Any missing required field, unknown task kind or malformed task rejects the
+/// whole plan with a short Chinese error message that never quotes the reply
+/// body.
+pub(crate) fn parse_plan_output(content: &str) -> Result<PlanOutput, String> {
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err("模型响应内容为空".to_string());
+    }
+    let json_text = strip_single_code_fence(trimmed).trim();
+    if json_text.is_empty() {
+        return Err("模型响应内容为空".to_string());
+    }
+    let value: Value = serde_json::from_str(json_text)
+        .map_err(|_| "模型响应格式不符合要求（不是合法 JSON）".to_string())?;
+    let Some(obj) = value.as_object() else {
+        return Err("模型响应格式不符合要求（必须是 JSON 对象）".to_string());
+    };
+    for field in REQUIRED_FIELDS {
+        if !obj.contains_key(field) {
+            return Err(format!("缺少必要字段：{field}"));
+        }
+    }
+
+    let facts = validate_string_list(obj.get("facts"), "facts")?;
+    let assumptions = validate_string_list(obj.get("assumptions"), "assumptions")?;
+    let excluded = validate_string_list(obj.get("excluded"), "excluded")?;
+    let tasks = validate_tasks(obj.get("tasks"))?;
+    let conclusion = validate_conclusion(obj.get("conclusion"))?;
+    let waiting = validate_waiting(obj.get("waiting"))?;
+
+    Ok(PlanOutput {
+        facts,
+        assumptions,
+        excluded,
+        tasks,
+        conclusion,
+        waiting,
+    })
+}
+
+/// Strip one outermost ```json ... ``` fence when it wraps the entire content.
+///
+/// If the content is not exactly one such fence (no fence, another language
+/// tag, missing closing fence, prose around it) it is returned unchanged and
+/// will fail JSON parsing. Only one layer is removed: nested fences stay and
+/// make the inner payload invalid.
+fn strip_single_code_fence(content: &str) -> &str {
+    let trimmed = content.trim();
+    let Some(after_open) = trimmed.strip_prefix("```") else {
+        return trimmed;
+    };
+    let Some(newline) = after_open.find('\n') else {
+        return trimmed;
+    };
+    let lang = after_open[..newline].trim();
+    if !lang.is_empty() && !lang.eq_ignore_ascii_case("json") {
+        return trimmed;
+    }
+    let body = after_open[newline + 1..].trim_end();
+    let Some(inner) = body.strip_suffix("```") else {
+        return trimmed;
+    };
+    inner.trim()
+}
+
+fn validate_string_list(value: Option<&Value>, field: &str) -> Result<Vec<String>, String> {
+    let Some(value) = value else {
+        return Err(format!("缺少必要字段：{field}"));
+    };
+    let Some(items) = value.as_array() else {
+        return Err(format!("字段 {field} 必须是字符串数组"));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        let Some(text) = item.as_str() else {
+            return Err(format!("{field} 第 {} 项必须是字符串", idx + 1));
+        };
+        let text = text.trim();
+        if text.is_empty() {
+            return Err(format!("{field} 第 {} 项不能为空字符串", idx + 1));
+        }
+        out.push(text.to_string());
+    }
+    Ok(out)
+}
+
+fn validate_tasks(value: Option<&Value>) -> Result<Vec<TaskSpec>, String> {
+    let Some(value) = value else {
+        return Err("缺少必要字段：tasks".to_string());
+    };
+    let Some(items) = value.as_array() else {
+        return Err("字段 tasks 必须是数组".to_string());
+    };
+    if items.len() > MAX_TASKS_PER_PLAN {
+        return Err(format!(
+            "任务数量过多（最多 {MAX_TASKS_PER_PLAN} 个，收到 {} 个）",
+            items.len()
+        ));
+    }
+    let mut out = Vec::with_capacity(items.len());
+    for (idx, item) in items.iter().enumerate() {
+        out.push(validate_task(item, idx + 1)?);
+    }
+    Ok(out)
+}
+
+fn validate_task(item: &Value, idx: usize) -> Result<TaskSpec, String> {
+    let Some(obj) = item.as_object() else {
+        return Err(format!("tasks 第 {idx} 项必须是对象"));
+    };
+
+    let Some(kind_raw) = obj.get("kind") else {
+        return Err(format!("tasks 第 {idx} 项缺少 kind 字段"));
+    };
+    let Some(kind_str) = kind_raw.as_str() else {
+        return Err(format!("tasks 第 {idx} 项的 kind 必须是字符串"));
+    };
+    let kind_str = kind_str.trim();
+    let Some(kind) = TASK_KINDS.iter().copied().find(|k| k.as_str() == kind_str) else {
+        return Err(format!("tasks 第 {idx} 项包含未知任务种类"));
+    };
+
+    let Some(title_raw) = obj.get("title") else {
+        return Err(format!("tasks 第 {idx} 项缺少 title 字段"));
+    };
+    let Some(title_str) = title_raw.as_str() else {
+        return Err(format!("tasks 第 {idx} 项的 title 必须是字符串"));
+    };
+    let title = title_str.trim();
+    if title.is_empty() {
+        return Err(format!("tasks 第 {idx} 项的 title 不能为空"));
+    }
+    if title.chars().count() > MAX_TITLE_CHARS {
+        return Err(format!(
+            "tasks 第 {idx} 项的 title 不能超过 {MAX_TITLE_CHARS} 个字符"
+        ));
+    }
+
+    let Some(input) = obj.get("input") else {
+        return Err(format!("tasks 第 {idx} 项缺少 input 字段"));
+    };
+    if !input.is_object() {
+        return Err(format!("tasks 第 {idx} 项的 input 必须是 JSON 对象"));
+    }
+
+    let requirements = validate_requirements(obj.get("requirements"), idx)?;
+
+    Ok(TaskSpec {
+        kind,
+        title: title.to_string(),
+        input: input.clone(),
+        requirements,
+    })
+}
+
+fn validate_requirements(
+    value: Option<&Value>,
+    task_idx: usize,
+) -> Result<Vec<MaterialRequirement>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let Some(items) = value.as_array() else {
+        return Err(format!("tasks 第 {task_idx} 项的 requirements 必须是数组"));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for (req_idx, item) in items.iter().enumerate() {
+        let req_no = req_idx + 1;
+        let Some(req) = item.as_object() else {
+            return Err(format!(
+                "tasks 第 {task_idx} 项的 requirements 第 {req_no} 项必须是对象"
+            ));
+        };
+
+        let Some(name_raw) = req.get("name") else {
+            return Err(format!(
+                "tasks 第 {task_idx} 项的 requirements 第 {req_no} 项缺少 name"
+            ));
+        };
+        let Some(name_str) = name_raw.as_str() else {
+            return Err(format!(
+                "tasks 第 {task_idx} 项的 requirements 第 {req_no} 项 name 必须是字符串"
+            ));
+        };
+        let name = name_str.trim();
+        if name.is_empty() {
+            return Err(format!(
+                "tasks 第 {task_idx} 项的 requirements 第 {req_no} 项 name 不能为空"
+            ));
+        }
+
+        let sha256 = match req.get("sha256") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(raw)) => {
+                let hash = raw.trim();
+                if hash.is_empty() {
+                    return Err(format!(
+                        "tasks 第 {task_idx} 项的 requirements 第 {req_no} 项 sha256 不能为空字符串"
+                    ));
+                }
+                // The executor pins requirements by exact content hash, and
+                // the engine's plan normalizer also requires a full SHA-256
+                // digest; reject shortened or malformed values up front.
+                if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+                    return Err(format!(
+                        "tasks 第 {task_idx} 项的 requirements 第 {req_no} 项 sha256 必须是 64 位十六进制"
+                    ));
+                }
+                Some(hash.to_string())
+            }
+            Some(_) => {
+                return Err(format!(
+                    "tasks 第 {task_idx} 项的 requirements 第 {req_no} 项 sha256 必须是字符串或 null"
+                ));
+            }
+        };
+
+        out.push(MaterialRequirement {
+            name: name.to_string(),
+            sha256,
+        });
+    }
+    Ok(out)
+}
+
+fn validate_conclusion(value: Option<&Value>) -> Result<Option<String>, String> {
+    let Some(value) = value else {
+        return Err("缺少必要字段：conclusion".to_string());
+    };
+    match value {
+        Value::Null => Ok(None),
+        Value::String(text) => {
+            let text = text.trim();
+            if text.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(text.to_string()))
+            }
+        }
+        _ => Err("字段 conclusion 必须是字符串或 null".to_string()),
+    }
+}
+
+fn validate_waiting(value: Option<&Value>) -> Result<Option<WaitingHint>, String> {
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    match value {
+        Value::Null => Ok(None),
+        Value::Object(obj) => {
+            let code = obj
+                .get("code")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "waiting.code 不能为空".to_string())?;
+            let message = obj
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| "waiting.message 不能为空".to_string())?;
+            Ok(Some(WaitingHint {
+                code: code.to_string(),
+                message: message.to_string(),
+            }))
+        }
+        _ => Err("字段 waiting 必须是对象或 null".to_string()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn base_obj() -> Value {
+        json!({
+            "facts": ["行数：3"],
+            "assumptions": ["假设为 UTF-8"],
+            "excluded": [],
+            "tasks": [],
+            "conclusion": null
+        })
+    }
+
+    fn parse(value: Value) -> Result<PlanOutput, String> {
+        parse_plan_output(&value.to_string())
+    }
+
+    #[test]
+    fn accepts_minimal_plan() {
+        let out = parse(base_obj()).unwrap();
+        assert_eq!(out.facts, vec!["行数：3".to_string()]);
+        assert_eq!(out.assumptions, vec!["假设为 UTF-8".to_string()]);
+        assert!(out.excluded.is_empty());
+        assert!(out.tasks.is_empty());
+        assert!(out.conclusion.is_none());
+        assert!(out.waiting.is_none());
+    }
+
+    #[test]
+    fn accepts_null_and_omitted_waiting() {
+        let mut obj = base_obj();
+        obj["waiting"] = json!(null);
+        assert!(parse(obj.clone()).unwrap().waiting.is_none());
+        obj.as_object_mut().unwrap().remove("waiting");
+        assert!(parse(obj).unwrap().waiting.is_none());
+    }
+
+    #[test]
+    fn accepts_fence_and_strips_it() {
+        let body = base_obj().to_string();
+        let fenced = format!("```json\n{body}\n```");
+        let out = parse_plan_output(&fenced).unwrap();
+        assert_eq!(out.facts.len(), 1);
+        let upper = format!("```JSON\n{body}\n```");
+        assert!(parse_plan_output(&upper).is_ok());
+    }
+
+    #[test]
+    fn rejects_nested_or_surrounded_fences() {
+        let body = base_obj().to_string();
+        let nested = format!("```json\n```json\n{body}\n```\n```");
+        assert!(parse_plan_output(&nested).is_err());
+        let trailing = format!("```json\n{body}\n```\n说明文字");
+        assert!(parse_plan_output(&trailing).is_err());
+        let other_lang = format!("```yaml\n{body}\n```");
+        assert!(parse_plan_output(&other_lang).is_err());
+        let unterminated = format!("```json\n{body}");
+        assert!(parse_plan_output(&unterminated).is_err());
+    }
+
+    #[test]
+    fn rejects_missing_required_fields() {
+        for field in ["facts", "assumptions", "excluded", "tasks", "conclusion"] {
+            let mut obj = base_obj();
+            obj.as_object_mut().unwrap().remove(field);
+            let err = parse(obj).unwrap_err();
+            assert!(err.contains(field), "missing {field}: {err}");
+        }
+    }
+
+    #[test]
+    fn rejects_missing_conclusion_even_when_null_allowed() {
+        let mut obj = base_obj();
+        obj.as_object_mut().unwrap().remove("conclusion");
+        assert!(parse(obj).unwrap_err().contains("conclusion"));
+    }
+
+    #[test]
+    fn rejects_non_object_and_bad_json() {
+        assert!(parse_plan_output("[]").is_err());
+        assert!(parse_plan_output("not json").is_err());
+        assert!(parse_plan_output("   ").is_err());
+        assert!(parse_plan_output("{} trailing").is_err());
+        // Error must not echo the body.
+        let secret = "sk-verysecretvalue12345";
+        let err = parse_plan_output(&format!("not json {secret}")).unwrap_err();
+        assert!(!err.contains(secret));
+    }
+
+    #[test]
+    fn rejects_bad_string_lists() {
+        let mut obj = base_obj();
+        obj["facts"] = json!(["ok", ""]);
+        assert!(parse(obj).unwrap_err().contains("facts"));
+        let mut obj = base_obj();
+        obj["assumptions"] = json!([1]);
+        assert!(parse(obj).unwrap_err().contains("assumptions"));
+        let mut obj = base_obj();
+        obj["excluded"] = json!("nope");
+        assert!(parse(obj).unwrap_err().contains("excluded"));
+        let mut obj = base_obj();
+        obj["facts"] = json!(["   "]);
+        assert!(parse(obj).unwrap_err().contains("facts"));
+    }
+
+    #[test]
+    fn accepts_all_task_kinds_with_requirements() {
+        let mut obj = base_obj();
+        obj["tasks"] = json!([
+            {
+                "kind": "text_analysis",
+                "title": "统计行数",
+                "input": {"mode": "lines", "material_id": "m1", "filename": "a.txt"},
+                "requirements": [
+                    {"name": "a.txt", "sha256": "a".repeat(64)},
+                    {"name": "b.txt"}
+                ]
+            },
+            {"kind": "inspect", "title": "检查附件", "input": {}},
+            {"kind": "shell", "title": "运行分析", "input": {"command": "wc -l a.txt", "timeout_secs": 10}},
+            {"kind": "search", "title": "公开搜索", "input": {"query": "demo ctf"}},
+            {"kind": "fingerprint", "title": "指纹匹配", "input": {"material_id": "m1"}},
+            {"kind": "dialogue", "title": "咨询建议", "input": {"question": "下一步？"}}
+        ]);
+        let out = parse(obj).unwrap();
+        assert_eq!(out.tasks.len(), 6);
+        assert_eq!(out.tasks[0].kind, TaskKind::TextAnalysis);
+        assert_eq!(out.tasks[0].title, "统计行数");
+        assert_eq!(out.tasks[0].requirements.len(), 2);
+        assert!(out.tasks[0].requirements[1].sha256.is_none());
+        assert_eq!(out.tasks[1].kind, TaskKind::Inspect);
+        assert_eq!(out.tasks[1].input, json!({}));
+        assert_eq!(out.tasks[2].kind, TaskKind::Shell);
+        assert_eq!(out.tasks[3].kind, TaskKind::Search);
+        assert_eq!(out.tasks[4].kind, TaskKind::Fingerprint);
+        assert_eq!(out.tasks[5].kind, TaskKind::Dialogue);
+    }
+
+    #[test]
+    fn rejects_unknown_kind() {
+        let mut obj = base_obj();
+        obj["tasks"] = json!([{"kind": "rm_rf", "title": "bad", "input": {}}]);
+        let err = parse(obj).unwrap_err();
+        assert!(err.contains("未知任务种类"), "{err}");
+        assert!(!err.contains("rm_rf"));
+    }
+
+    #[test]
+    fn rejects_bad_task_fields() {
+        let cases = [
+            json!([{"kind": "inspect"}]),
+            json!([{"kind": "inspect", "title": "  ", "input": {}}]),
+            json!([{"kind": "inspect", "title": "x".repeat(201), "input": {}}]),
+            json!([{"kind": "inspect", "title": "ok", "input": null}]),
+            json!([{"kind": "inspect", "title": "ok", "input": ["not", "object"]}]),
+            json!([{"kind": "inspect", "title": "ok"}]),
+            json!([{"kind": 1, "title": "ok", "input": {}}]),
+            json!([{"title": "ok", "input": {}}]),
+            json!(["not an object"]),
+        ];
+        for tasks in cases {
+            let mut obj = base_obj();
+            obj["tasks"] = tasks.clone();
+            assert!(parse(obj).is_err(), "should reject {tasks}");
+        }
+    }
+
+    #[test]
+    fn rejects_too_many_tasks() {
+        let task = json!({"kind": "inspect", "title": "检查", "input": {}});
+        let mut obj = base_obj();
+        obj["tasks"] = Value::Array(vec![task; 21]);
+        let err = parse(obj).unwrap_err();
+        assert!(err.contains("任务数量过多"), "{err}");
+    }
+
+    #[test]
+    fn rejects_bad_requirements() {
+        let cases = [
+            json!([{"kind": "inspect", "title": "x", "input": {}, "requirements": [{"name": ""}]}]),
+            json!([{"kind": "inspect", "title": "x", "input": {}, "requirements": [{"name": 3}]}]),
+            json!([{"kind": "inspect", "title": "x", "input": {}, "requirements": [{"name": "a", "sha256": ""}]}]),
+            json!([{"kind": "inspect", "title": "x", "input": {}, "requirements": [{"name": "a", "sha256": 5}]}]),
+            json!([{"kind": "inspect", "title": "x", "input": {}, "requirements": [{"name": "a", "sha256": "abc123"}]}]),
+            json!([{"kind": "inspect", "title": "x", "input": {}, "requirements": [{"name": "a", "sha256": "z".repeat(64)}]}]),
+            json!([{"kind": "inspect", "title": "x", "input": {}, "requirements": "nope"}]),
+            json!([{"kind": "inspect", "title": "x", "input": {}, "requirements": null}]),
+            json!([{"kind": "inspect", "title": "x", "input": {}, "requirements": ["nope"]}]),
+        ];
+        for tasks in cases {
+            let mut obj = base_obj();
+            obj["tasks"] = tasks.clone();
+            assert!(parse(obj).is_err(), "should reject {tasks}");
+        }
+    }
+
+    #[test]
+    fn rejects_bad_waiting_and_conclusion() {
+        let mut obj = base_obj();
+        obj["waiting"] = json!({"code": "", "message": "x"});
+        assert!(parse(obj).unwrap_err().contains("waiting.code"));
+        let mut obj = base_obj();
+        obj["waiting"] = json!({"code": "awaiting_user", "message": "  "});
+        assert!(parse(obj).unwrap_err().contains("waiting.message"));
+        let mut obj = base_obj();
+        obj["waiting"] = json!({"code": "awaiting_user"});
+        assert!(parse(obj).unwrap_err().contains("waiting.message"));
+        let mut obj = base_obj();
+        obj["waiting"] = json!("wait");
+        assert!(parse(obj).unwrap_err().contains("waiting"));
+        let mut obj = base_obj();
+        obj["conclusion"] = json!(42);
+        assert!(parse(obj).unwrap_err().contains("conclusion"));
+    }
+
+    #[test]
+    fn accepts_waiting_object() {
+        let mut obj = base_obj();
+        obj["waiting"] = json!({"code": "awaiting_user", "message": "等待补充"});
+        let out = parse(obj).unwrap();
+        let waiting = out.waiting.unwrap();
+        assert_eq!(waiting.code, "awaiting_user");
+        assert_eq!(waiting.message, "等待补充");
+    }
+
+    #[test]
+    fn trims_strings_and_normalizes_empty_conclusion() {
+        let mut obj = base_obj();
+        obj["facts"] = json!(["  行数：3  "]);
+        obj["conclusion"] = json!("   ");
+        obj["tasks"] = json!([{"kind": " inspect ", "title": "  检查附件  ", "input": {}}]);
+        let out = parse(obj).unwrap();
+        assert_eq!(out.facts, vec!["行数：3".to_string()]);
+        assert!(out.conclusion.is_none());
+        assert_eq!(out.tasks[0].kind, TaskKind::Inspect);
+        assert_eq!(out.tasks[0].title, "检查附件");
+    }
+
+    #[test]
+    fn accepts_null_conclusion_and_empty_task_list() {
+        let out = parse(base_obj()).unwrap();
+        assert!(out.conclusion.is_none());
+        assert!(out.tasks.is_empty());
+    }
+}
