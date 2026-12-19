@@ -15,4 +15,27 @@
 | **Executor** | 执行层 | 在独立工作空间中并发执行任务，上报已知、未知、卡点及快照 |
 | **Observer** | 观察层 | 独立收集日志、展示实时进度，发现疑似 Flag 时直接通知人类 |
 
+交互流程:
+
+``` mermaid
+sequenceDiagram
+    participant H as 人类
+    participant W as Workflow
+    participant K as 知识与推理模块
+    participant E as Executor
+    participant O as Observer
+
+    H->>W: 提供题目、附件及目标
+    Note over W: 调用 Probe 获取基础信息
+    W->>K: 按需请求补充信息
+    K-->>W: 候选知识、资料及建议
+    W->>E: 分配任务
+    Note over E: 独立工作空间并发执行
+    E-->>O: 运行日志
+    O-->>H: 实时进度与候选结果
+    E-->>W: 已知、未知、卡点、快照
+    Note over W: 更新 Baton State
+    Note over W: 新会话进入下一轮决策
+```
+
 参考连接[gpt的原始对话](https://chatgpt.com/share/6b266353-d0e8-83ee-a813-102728d17aa9)
