@@ -343,7 +343,7 @@ sequenceDiagram
     Note over W: 新会话进入下一轮决策
 ```
 
-参考连接：[gpt 的原始对话](https://chatgpt.com/share/6b266353-d0e8-83ee-a813-102728d17aa9)
+参考连接：[gpt 的原始对话](https://chatgpt.com/c/6b265d38-22a4-83ee-898e-600b85e5fb64)
 
 ## 开发与验收
 
