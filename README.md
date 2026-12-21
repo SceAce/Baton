@@ -92,5 +92,5 @@ cargo run -- --bind 127.0.0.1:8787 --data-dir ./baton-data
 └───────────────────┴──────────────────────────────────────────────┘
 工具层配置在 `~/.config/baton/tools.toml`、`~/.config/baton/ssh_hosts.toml`
 ```
-将下面的 prompt 提供给 Agent，可以一键配置工具<\br>
+将下面的 prompt 提供给 Agent，可以一键配置工具<br>
 `阅读 http://127.0.0.1:8787/api/tools/agent-guide 文档，获取本机（或远程主机 <host>）上所有可用的安全/CTF CLI 工具和 MCP 配置并添加到 Baton 中。`
