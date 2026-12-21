@@ -1652,3 +1652,185 @@ async fn ec04_late_old_run_does_not_override_restored_new_run() {
     );
     app.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// 6. Request-body validation and snapshot restore idempotent replay
+// ---------------------------------------------------------------------------
+
+async fn post_raw_body(app: &TestApp, url: &str, body: Option<&str>) -> (u16, Value) {
+    let mut request = app.client.post(url);
+    if let Some(body) = body {
+        request = request
+            .header("content-type", "application/json")
+            .body(body.to_string());
+    }
+    let response = request
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("POST {url}: {e}"));
+    let status = response.status().as_u16();
+    let text = response.text().await.unwrap_or_default();
+    (status, serde_json::from_str(&text).unwrap_or(Value::Null))
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn retry_and_restore_reject_invalid_bodies_and_restore_replays_idempotently() {
+    let planner = ScriptedPlanner::new();
+    planner.push_plan(plan_with_tasks(vec![shell_spec(
+        "生成快照任务",
+        "printf 'snapshot-output\\n' > out.txt; printf 'snapshot-output\\n'",
+    )]));
+    planner.push_plan(plan_conclusion("快照轮完成", &["快照事实"]));
+    let app = TestApp::with_scripted(planner.clone(), |cfg| {
+        cfg.report_batch_wait_ms = 0;
+    })
+    .await;
+    let created = app
+        .create(CreateReq::new("请求体校验与快照恢复幂等").title("EC-04 请求体与恢复"))
+        .await;
+    let pid = created.problem_id.clone();
+
+    let settled = app
+        .wait_state(
+            &pid,
+            "任务完成、快照生成并回到等待",
+            Duration::from_secs(25),
+            |st| {
+                st.problem.status == ProblemStatus::WaitingUser
+                    && st.tasks.len() == 1
+                    && st.tasks[0].status == TaskStatus::Completed
+                    && st.reports.len() == 1
+                    && st.reports[0].processed_round.is_some()
+                    && st.conclusions.iter().any(|c| c.content == "快照轮完成")
+            },
+        )
+        .await;
+    let task_id = settled.tasks[0].id.clone();
+    let snapshot_id = settled.tasks[0].attempts[0]
+        .snapshot_id
+        .clone()
+        .expect("initial attempt snapshot");
+
+    // Pause while waiting so restored/retried queued attempts do not execute
+    // concurrently and the control version stays stable for replay checks.
+    let paused = app.pause(&pid).await;
+    assert_eq!(paused.problem.status, ProblemStatus::Paused);
+    let version = paused.problem.control_version;
+    let retry_path = format!("/api/problems/{pid}/tasks/{task_id}/retry");
+    let restore_path = format!("/api/problems/{pid}/snapshots/{snapshot_id}/restore");
+    let retry_url = format!("{}{retry_path}", app.base);
+    let restore_url = format!("{}{restore_path}", app.base);
+
+    // ---- retry_task body boundaries ----
+    let events_before = app.all_events(&pid).await;
+    let (status, body) = post_raw_body(&app, &retry_url, Some("{not json")).await;
+    assert_eq!(status, 400, "malformed retry JSON must be rejected: {body}");
+    assert_eq!(err_code(&body), "invalid_json");
+    let (status, body) = post_raw_body(
+        &app,
+        &retry_url,
+        Some(r#"{"expected_control_version":"not-a-number"}"#),
+    )
+    .await;
+    assert_eq!(
+        status, 400,
+        "wrong retry field type must be rejected: {body}"
+    );
+    assert_eq!(err_code(&body), "invalid_json");
+    let unchanged = app.get_state(&pid).await;
+    assert_eq!(
+        unchanged.tasks[0].attempts.len(),
+        1,
+        "invalid body did nothing"
+    );
+    assert_eq!(
+        app.all_events(&pid).await.events.len(),
+        events_before.events.len()
+    );
+
+    // A genuinely empty body still uses the default request.
+    let (status, body) = post_raw_body(&app, &retry_url, None).await;
+    assert_eq!(status, 200, "empty-body retry failed: {body}");
+    let retried: SimpleResponse = serde_json::from_value(body).expect("retry response");
+    assert_eq!(retried.state.tasks[0].attempts.len(), 2);
+    assert_eq!(retried.state.problem.control_version, version);
+    assert_eq!(retried.state.tasks[0].status, TaskStatus::Queued);
+
+    // ---- restore_snapshot body boundaries and idempotent replay ----
+    let restore_body = restore_req("ec04-restore-idempotent", Some(version));
+    let (status, body) = app.post_json_raw(&restore_path, &restore_body).await;
+    assert_eq!(status, 200, "first restore failed: {body}");
+    let first_restore: SimpleResponse =
+        serde_json::from_value(body).expect("first restore response");
+    assert_eq!(first_restore.state.tasks[0].attempts.len(), 3);
+    assert_eq!(first_restore.state.problem.control_version, version);
+    assert_eq!(
+        first_restore.state.tasks[0].attempts[2]
+            .restored_from_snapshot_id
+            .as_deref(),
+        Some(snapshot_id.as_str())
+    );
+    let events_after_restore = app.all_events(&pid).await;
+    let first_restored_attempt_id = first_restore.state.tasks[0].attempts[2].id.clone();
+
+    // Exact replay with the same request_id and old expected_control_version:
+    // it must return the idempotent result (200) rather than 409 stale.
+    let (status, body) = app.post_json_raw(&restore_path, &restore_body).await;
+    assert_eq!(status, 200, "restore replay must be idempotent: {body}");
+    let replay: SimpleResponse = serde_json::from_value(body).expect("replay response");
+    assert_eq!(
+        replay.state.tasks[0].attempts.len(),
+        3,
+        "replay must not create another attempt"
+    );
+    assert_eq!(
+        replay.state.tasks[0].attempts[2].id,
+        first_restored_attempt_id
+    );
+    assert_eq!(replay.state.problem.control_version, version);
+    assert_eq!(
+        app.all_events(&pid).await.events.len(),
+        events_after_restore.events.len(),
+        "restore replay must not append events"
+    );
+
+    // A new request_id with the stale expected version is still rejected.
+    let stale_restore = restore_req("ec04-restore-stale", Some(version - 1));
+    let (status, body) = app.post_json_raw(&restore_path, &stale_restore).await;
+    assert_eq!(status, 409, "stale restore must conflict: {body}");
+    assert_eq!(err_code(&body), "stale_control_version");
+    let after_stale = app.get_state(&pid).await;
+    assert_eq!(after_stale.tasks[0].attempts.len(), 3);
+    assert_eq!(after_stale.problem.control_version, version);
+
+    // Malformed / wrong-typed non-empty restore bodies are rejected.
+    for (raw, label) in [
+        ("{broken", "malformed JSON"),
+        (r#"{"expected_control_version":"oops"}"#, "wrong field type"),
+    ] {
+        let (status, body) = post_raw_body(&app, &restore_url, Some(raw)).await;
+        assert_eq!(status, 400, "{label} restore must be rejected: {body}");
+        assert_eq!(err_code(&body), "invalid_json");
+    }
+    let still = app.get_state(&pid).await;
+    assert_eq!(
+        still.tasks[0].attempts.len(),
+        3,
+        "invalid restore bodies must not change state"
+    );
+    assert_eq!(still.problem.control_version, version);
+    assert_eq!(
+        app.all_events(&pid).await.events.len(),
+        events_after_restore.events.len()
+    );
+
+    // Empty body still performs a default restore (no expected version).
+    let (status, body) = post_raw_body(&app, &restore_url, None).await;
+    assert_eq!(status, 200, "empty-body restore failed: {body}");
+    let default_restore: SimpleResponse =
+        serde_json::from_value(body).expect("default restore response");
+    assert_eq!(default_restore.state.tasks[0].attempts.len(), 4);
+    assert_eq!(default_restore.state.problem.control_version, version);
+
+    app.shutdown().await;
+}

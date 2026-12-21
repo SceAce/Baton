@@ -6,7 +6,7 @@
 
 use super::embedding::{
     build_query_text, cosine_similarity, normalize_embeddings_url, parse_embeddings,
-    MAX_LOCAL_TEXT_CHARS,
+    sanitize_query_text, MAX_LOCAL_TEXT_CHARS,
 };
 use super::local::{
     allows_embedded_fallback, load_kb, load_kb_from_path, parse_kb_str, EMBEDDED_KB,
@@ -193,6 +193,7 @@ fn embedding_config(
         kb_path,
         min_score: 0.28,
         max_candidates: 3,
+        ..FingerprintConfig::default()
     }
 }
 
@@ -478,6 +479,7 @@ fn embeddings_reply(inputs: &[String], vectors: &[Vec<f32>], reverse: bool) -> M
         "object": "list",
         "model": "mock-embed",
         "data": data,
+        "usage": {"prompt_tokens": 17, "total_tokens": 17, "completion_tokens": 0}
     }))
 }
 
@@ -1402,6 +1404,11 @@ async fn embedding_matches_kb_with_cosine_scores_and_shuffled_indices() {
     assert_eq!(result.status, ModuleStatus::Ok);
     assert_eq!(result.backend, "embedding:mock-embed");
     assert!(result.error.is_none());
+    assert_eq!(result.external_calls, 1);
+    let usage = result.usage.as_ref().expect("embedding usage");
+    assert_eq!(usage.prompt_tokens, Some(17));
+    assert_eq!(usage.calls, 1);
+    assert_eq!(usage.cost_usd, 0.0);
     assert_eq!(candidate_ids(&result), vec!["kb-a", "kb-b"]);
 
     let first = &result.candidates[0];
@@ -1780,6 +1787,8 @@ async fn embedding_missing_custom_kb_is_error_and_sends_nothing() {
         .match_material(&input, &SharePolicy::default())
         .await;
     assert_eq!(result.status, ModuleStatus::Error);
+    assert_eq!(result.external_calls, 0);
+    assert!(result.usage.is_none());
     assert!(result.candidates.is_empty());
     let error = result.error.expect("error");
     assert!(error.contains("知识库"), "error: {error}");
@@ -2317,4 +2326,804 @@ fn score_candidates_is_explainable_for_filename_kind_and_content() {
     assert!((by_id("kb-kind").score - 0.8 / 2.0).abs() < 1e-12);
     assert!((by_id("kb-content").score - 0.6 / 2.0).abs() < 1e-12);
     assert!((by_id("kb-both").score - (1.0 + 0.8) / 2.0).abs() < 1e-12);
+}
+
+// ---------------------------------------------------------------------------
+// Local-model backend (precomputed index + local embedding endpoint)
+// ---------------------------------------------------------------------------
+
+fn index_line(kb_id: &str, model: &str, vector: &[f32]) -> String {
+    serde_json::json!({
+        "kb_id": kb_id,
+        "model": model,
+        "vector": vector,
+    })
+    .to_string()
+}
+
+fn write_index(dir: &TempDir, lines: &[String]) -> PathBuf {
+    let path = dir.path().join("embeddings.jsonl");
+    let mut content = lines.join("\n");
+    content.push('\n');
+    std::fs::write(&path, content).expect("write index");
+    path
+}
+
+fn local_model_config(
+    base_url: String,
+    kb_path: PathBuf,
+    index_path: Option<PathBuf>,
+    model: &str,
+) -> FingerprintConfig {
+    FingerprintConfig {
+        mode: FingerprintMode::LocalModel,
+        base_url: Some(base_url),
+        model: Some(model.to_string()),
+        index_path,
+        kb_path,
+        timeout_secs: 5,
+        min_score: 0.28,
+        max_candidates: 3,
+        ..FingerprintConfig::default()
+    }
+}
+
+fn constant_vector_server(
+    vector: Vec<f32>,
+) -> impl Fn(&CapturedRequest) -> MockReply + Send + Sync + 'static {
+    move |request: &CapturedRequest| {
+        let inputs = request_inputs(request);
+        let vectors: Vec<Vec<f32>> = (0..inputs.len()).map(|_| vector.clone()).collect();
+        embeddings_reply(&inputs, &vectors, false)
+    }
+}
+
+#[tokio::test]
+async fn local_model_matches_index_and_embeds_only_the_query() {
+    let dir = TempDir::new().expect("tempdir");
+    let kb_path = three_entry_kb(&dir);
+    let index_path = write_index(
+        &dir,
+        &[
+            index_line("kb-a", "local-embed", &[1.0, 0.0, 0.0]),
+            index_line("kb-b", "local-embed", &[0.6, 0.8, 0.0]),
+            index_line("kb-c", "local-embed", &[0.0, 1.0, 0.0]),
+        ],
+    );
+    let server = MockServer::start(constant_vector_server(vec![1.0, 0.0, 0.0])).await;
+    let config = local_model_config(server.base_url(), kb_path, Some(index_path), "local-embed");
+    let service = FingerprintService::new(&config);
+    assert!(service.is_configured());
+    assert_eq!(service.backend_name(), "local-model:local-embed");
+
+    let input = text_input("mat_local", "notes.txt", b"alpha beta", Some("alpha beta"));
+    let result = service
+        .match_material(&input, &SharePolicy::default())
+        .await;
+    assert_eq!(result.status, ModuleStatus::Ok, "result: {result:?}");
+    assert_eq!(result.backend, "local-model:local-embed");
+    assert!(result.error.is_none());
+    assert_eq!(result.external_calls, 1);
+    let usage = result.usage.as_ref().expect("local-model usage");
+    assert_eq!(usage.prompt_tokens, Some(17));
+    assert_eq!(usage.calls, 1);
+    assert_eq!(candidate_ids(&result), vec!["kb-a", "kb-b"]);
+    assert!((result.candidates[0].score - 1.0).abs() < 1e-6);
+    assert!((result.candidates[1].score - 0.6).abs() < 1e-6);
+    assert_eq!(result.candidates[0].kb_id, "kb-a");
+    assert_eq!(result.candidates[0].title, "A 条目");
+    assert_eq!(result.candidates[0].source, "https://example.invalid/a");
+    assert_eq!(result.candidates[0].excerpt, "摘录 A");
+    assert_eq!(
+        result.candidates[0].material_version_id.as_deref(),
+        Some("mat_local")
+    );
+    assert_eq!(result.candidates[0].matched_fields, vec!["local-model"]);
+
+    let captured = server.captured();
+    assert_eq!(captured.len(), 1, "only the query is embedded");
+    assert_eq!(captured[0].path, "/v1/embeddings");
+    let inputs = request_inputs(&captured[0]);
+    assert_eq!(inputs.len(), 1);
+    assert!(inputs[0].contains("notes.txt"));
+    assert!(captured[0].authorization.is_none());
+}
+
+#[tokio::test]
+async fn local_model_honours_min_score_and_max_candidates() {
+    let dir = TempDir::new().expect("tempdir");
+    let kb_path = three_entry_kb(&dir);
+    let index_path = write_index(
+        &dir,
+        &[
+            index_line("kb-a", "local-embed", &[1.0, 0.0, 0.0]),
+            index_line("kb-b", "local-embed", &[0.6, 0.8, 0.0]),
+            index_line("kb-c", "local-embed", &[0.0, 1.0, 0.0]),
+        ],
+    );
+    let server = MockServer::start(constant_vector_server(vec![1.0, 0.0, 0.0])).await;
+    let input = text_input("mat_threshold", "notes.txt", b"hello", Some("hello"));
+
+    let base = local_model_config(
+        server.base_url(),
+        kb_path.clone(),
+        Some(index_path.clone()),
+        "local-embed",
+    );
+    let config = FingerprintConfig {
+        min_score: 0.7,
+        ..base.clone()
+    };
+    let result = FingerprintService::new(&config)
+        .match_material(&input, &SharePolicy::default())
+        .await;
+    assert_eq!(candidate_ids(&result), vec!["kb-a"]);
+
+    let config = FingerprintConfig {
+        max_candidates: 1,
+        ..base.clone()
+    };
+    let result = FingerprintService::new(&config)
+        .match_material(&input, &SharePolicy::default())
+        .await;
+    assert_eq!(candidate_ids(&result), vec!["kb-a"]);
+
+    // Orthogonal query -> best cosine 0.0, below the threshold -> NoMatch.
+    let ortho_server = MockServer::start(constant_vector_server(vec![0.0, 0.0, 1.0])).await;
+    let config = FingerprintConfig {
+        base_url: Some(ortho_server.base_url()),
+        min_score: 0.5,
+        ..base
+    };
+    let result = FingerprintService::new(&config)
+        .match_material(&input, &SharePolicy::default())
+        .await;
+    assert_eq!(result.status, ModuleStatus::NoMatch);
+    assert!(result.candidates.is_empty());
+    assert!(result.error.is_none());
+}
+
+#[tokio::test]
+async fn local_model_reads_unshared_text_but_sanitizes_outbound_query() {
+    let dir = TempDir::new().expect("tempdir");
+    let kb_path = three_entry_kb(&dir);
+    let index_path = write_index(
+        &dir,
+        &[
+            index_line("kb-a", "local-embed", &[1.0, 0.0]),
+            index_line("kb-b", "local-embed", &[0.0, 1.0]),
+            index_line("kb-c", "local-embed", &[0.5, 0.5]),
+        ],
+    );
+    let server = MockServer::start(constant_vector_server(vec![1.0, 0.0])).await;
+    let config = local_model_config(server.base_url(), kb_path, Some(index_path), "local-embed");
+    let private_marker = "PRIVATE_MARKER_LOCAL_MODEL";
+    let secret = "sk-local-model-secret-1234567890";
+    let flag = "flag{local_model_candidate}";
+    let local_text = format!("UNIQUE_LOCAL_TEXT_XYZ {private_marker} {secret} {flag}");
+    let mut input = text_input("mat_priv", "notes.txt", b"hello", Some(&local_text));
+    input.share_allowed = false;
+    let policy = SharePolicy::new(vec![private_marker.to_string()]);
+
+    let result = FingerprintService::new(&config)
+        .match_material(&input, &policy)
+        .await;
+    assert_eq!(result.status, ModuleStatus::Ok, "result: {result:?}");
+
+    let captured = server.captured();
+    assert_eq!(captured.len(), 1);
+    let inputs = request_inputs(&captured[0]);
+    assert_eq!(inputs.len(), 1);
+    let query = &inputs[0];
+    assert!(
+        query.contains("UNIQUE_LOCAL_TEXT_XYZ"),
+        "local_text should be included in local-model mode: {query}"
+    );
+    assert!(query.contains("[REDACTED_PRIVATE]"), "{query}");
+    assert!(query.contains("[REDACTED_SECRET]"), "{query}");
+    assert!(query.contains("[REDACTED_CANDIDATE]"), "{query}");
+    for leaked in [private_marker, secret, flag, "local_model_candidate"] {
+        assert!(!query.contains(leaked), "query leaked {leaked:?}: {query}");
+    }
+}
+
+#[tokio::test]
+async fn local_model_unconfigured_cases_return_unconfigured() {
+    let dir = TempDir::new().expect("tempdir");
+    let kb_path = three_entry_kb(&dir);
+    let index_path = write_index(&dir, &[index_line("kb-a", "local-embed", &[1.0, 0.0])]);
+    let input = text_input("mat_unconf", "notes.txt", b"hello", Some("hello"));
+    let policy = SharePolicy::default();
+
+    for config in [
+        FingerprintConfig {
+            mode: FingerprintMode::LocalModel,
+            base_url: None,
+            model: Some("local-embed".into()),
+            kb_path: kb_path.clone(),
+            index_path: Some(index_path.clone()),
+            ..FingerprintConfig::default()
+        },
+        FingerprintConfig {
+            mode: FingerprintMode::LocalModel,
+            base_url: Some("http://127.0.0.1:1".into()),
+            model: None,
+            kb_path: kb_path.clone(),
+            index_path: Some(index_path.clone()),
+            ..FingerprintConfig::default()
+        },
+        FingerprintConfig {
+            mode: FingerprintMode::Unconfigured,
+            ..FingerprintConfig::default()
+        },
+    ] {
+        let service = FingerprintService::new(&config);
+        assert!(!service.is_configured());
+        let result = service.match_material(&input, &policy).await;
+        assert_eq!(result.status, ModuleStatus::Unconfigured, "{result:?}");
+        assert!(result.candidates.is_empty());
+        assert!(result.error.unwrap().contains("未配置"));
+    }
+}
+
+#[tokio::test]
+async fn local_model_index_errors_are_reported_without_network() {
+    let dir = TempDir::new().expect("tempdir");
+    let kb_path = three_entry_kb(&dir);
+    let server = MockServer::start(trivial_handler).await;
+    let input = text_input("mat_idx_err", "notes.txt", b"hello", Some("hello"));
+    let policy = SharePolicy::default();
+
+    // Missing index_path configuration.
+    let config = local_model_config(server.base_url(), kb_path.clone(), None, "local-embed");
+    let result = FingerprintService::new(&config)
+        .match_material(&input, &policy)
+        .await;
+    assert_eq!(result.status, ModuleStatus::Error);
+    assert!(result.error.unwrap().contains("index_path"));
+
+    // Missing file.
+    let missing = dir.path().join("missing-index.jsonl");
+    let config = local_model_config(
+        server.base_url(),
+        kb_path.clone(),
+        Some(missing),
+        "local-embed",
+    );
+    let result = FingerprintService::new(&config)
+        .match_material(&input, &policy)
+        .await;
+    assert_eq!(result.status, ModuleStatus::Error);
+    let error = result.error.unwrap();
+    assert!(error.contains("索引"), "{error}");
+    assert!(error.contains("不存在"), "{error}");
+
+    // Malformed JSONL.
+    let bad_path = dir.path().join("bad-index.jsonl");
+    std::fs::write(&bad_path, "{not json\n").unwrap();
+    let config = local_model_config(
+        server.base_url(),
+        kb_path.clone(),
+        Some(bad_path),
+        "local-embed",
+    );
+    let result = FingerprintService::new(&config)
+        .match_material(&input, &policy)
+        .await;
+    assert_eq!(result.status, ModuleStatus::Error);
+    let error = result.error.unwrap();
+    assert!(error.contains("第 1 行"), "{error}");
+    assert!(error.contains("JSONL"), "{error}");
+
+    // Duplicate kb_id.
+    let dup_path = write_index(
+        &dir,
+        &[
+            index_line("kb-a", "local-embed", &[1.0, 0.0]),
+            index_line("kb-a", "local-embed", &[0.0, 1.0]),
+        ],
+    );
+    let config = local_model_config(
+        server.base_url(),
+        kb_path.clone(),
+        Some(dup_path),
+        "local-embed",
+    );
+    let result = FingerprintService::new(&config)
+        .match_material(&input, &policy)
+        .await;
+    assert_eq!(result.status, ModuleStatus::Error);
+    assert!(result.error.unwrap().contains("重复"));
+
+    // Empty vector.
+    let empty_vec_path = write_index(&dir, &[index_line("kb-a", "local-embed", &[])]);
+    let config = local_model_config(
+        server.base_url(),
+        kb_path.clone(),
+        Some(empty_vec_path),
+        "local-embed",
+    );
+    let result = FingerprintService::new(&config)
+        .match_material(&input, &policy)
+        .await;
+    assert_eq!(result.status, ModuleStatus::Error);
+    assert!(result.error.unwrap().contains("vector 为空"));
+
+    // Inconsistent dimensions.
+    let dim_path = write_index(
+        &dir,
+        &[
+            index_line("kb-a", "local-embed", &[1.0, 0.0]),
+            index_line("kb-b", "local-embed", &[1.0, 0.0, 0.0]),
+        ],
+    );
+    let config = local_model_config(
+        server.base_url(),
+        kb_path.clone(),
+        Some(dim_path),
+        "local-embed",
+    );
+    let result = FingerprintService::new(&config)
+        .match_material(&input, &policy)
+        .await;
+    assert_eq!(result.status, ModuleStatus::Error);
+    assert!(result.error.unwrap().contains("维度不一致"));
+
+    // Model mismatch.
+    let mismatch_path = write_index(&dir, &[index_line("kb-a", "other-model", &[1.0, 0.0])]);
+    let config = local_model_config(
+        server.base_url(),
+        kb_path.clone(),
+        Some(mismatch_path),
+        "local-embed",
+    );
+    let result = FingerprintService::new(&config)
+        .match_material(&input, &policy)
+        .await;
+    assert_eq!(result.status, ModuleStatus::Error);
+    let error = result.error.unwrap();
+    assert!(error.contains("模型不匹配"), "{error}");
+
+    // Index references a KB id that does not exist.
+    let unknown_path = write_index(
+        &dir,
+        &[index_line("kb-missing", "local-embed", &[1.0, 0.0])],
+    );
+    let config = local_model_config(
+        server.base_url(),
+        kb_path,
+        Some(unknown_path),
+        "local-embed",
+    );
+    let result = FingerprintService::new(&config)
+        .match_material(&input, &policy)
+        .await;
+    assert_eq!(result.status, ModuleStatus::Error);
+    assert!(result.error.unwrap().contains("不存在的知识库条目"));
+
+    assert!(
+        server.captured().is_empty(),
+        "index/model validation failures must not call the embedding server"
+    );
+}
+
+#[tokio::test]
+async fn local_model_embedding_failures_timeout_and_dimension_mismatch() {
+    let dir = TempDir::new().expect("tempdir");
+    let kb_path = three_entry_kb(&dir);
+    let index_path = write_index(&dir, &[index_line("kb-a", "local-embed", &[1.0, 0.0, 0.0])]);
+    let input = text_input("mat_embed_err", "notes.txt", b"hello", Some("hello"));
+    let policy = SharePolicy::default();
+
+    // HTTP error with secret-shaped response body.
+    let placeholder_key = "sk-local-model-placeholder-123456";
+    let placeholder_flag = "flag{local_model_placeholder}";
+    let secret_body = format!("backend push {placeholder_key} {placeholder_flag} detail");
+    let server = MockServer::start(move |_request| MockReply {
+        status: 500,
+        body: secret_body.clone(),
+        delay: None,
+    })
+    .await;
+    let config = local_model_config(
+        server.base_url(),
+        kb_path.clone(),
+        Some(index_path.clone()),
+        "local-embed",
+    );
+    let result = FingerprintService::new(&config)
+        .match_material(&input, &policy)
+        .await;
+    assert_eq!(result.status, ModuleStatus::Error);
+    assert_eq!(result.backend, "local-model:local-embed");
+    let error = result.error.unwrap();
+    assert!(error.contains("500"), "{error}");
+    for leaked in [
+        "backend push",
+        placeholder_key,
+        placeholder_flag,
+        "local-embed",
+    ] {
+        // The model name appears in the backend identifier, not in error text.
+        if leaked == "local-embed" {
+            assert!(!error.contains("local-embed"), "{error}");
+        } else {
+            assert!(!error.contains(leaked), "error leaked {leaked:?}: {error}");
+        }
+    }
+
+    // Non-JSON embedding response.
+    let server = MockServer::start(|_request| MockReply {
+        status: 200,
+        body: "<html>not json</html>".to_string(),
+        delay: None,
+    })
+    .await;
+    let config = local_model_config(
+        server.base_url(),
+        kb_path.clone(),
+        Some(index_path.clone()),
+        "local-embed",
+    );
+    let result = FingerprintService::new(&config)
+        .match_material(&input, &policy)
+        .await;
+    assert_eq!(result.status, ModuleStatus::Error);
+    let error = result.error.unwrap();
+    assert!(error.contains("JSON"), "{error}");
+    assert!(!error.contains("html"));
+
+    // Query vector dimension differs from index dimension.
+    let server = MockServer::start(constant_vector_server(vec![1.0, 0.0])).await;
+    let config = local_model_config(
+        server.base_url(),
+        kb_path.clone(),
+        Some(index_path.clone()),
+        "local-embed",
+    );
+    let result = FingerprintService::new(&config)
+        .match_material(&input, &policy)
+        .await;
+    assert_eq!(result.status, ModuleStatus::Error);
+    let error = result.error.unwrap();
+    assert!(error.contains("维度不一致"), "{error}");
+    assert!(error.contains("查询 2 维"), "{error}");
+    assert!(error.contains("索引 3 维"), "{error}");
+
+    // Timeout.
+    let server = MockServer::start(|_request| MockReply {
+        status: 200,
+        body: "{}".to_string(),
+        delay: Some(Duration::from_millis(1600)),
+    })
+    .await;
+    let config = FingerprintConfig {
+        timeout_secs: 1,
+        ..local_model_config(server.base_url(), kb_path, Some(index_path), "local-embed")
+    };
+    let started = std::time::Instant::now();
+    let result = FingerprintService::new(&config)
+        .match_material(&input, &policy)
+        .await;
+    assert_eq!(result.status, ModuleStatus::Timeout);
+    assert_eq!(result.backend, "local-model:local-embed");
+    assert!(result.error.unwrap().contains("超时"));
+    assert!(started.elapsed() < Duration::from_millis(1400));
+}
+
+#[tokio::test]
+async fn local_model_caches_index_in_memory() {
+    let dir = TempDir::new().expect("tempdir");
+    let kb_path = three_entry_kb(&dir);
+    let index_path = write_index(&dir, &[index_line("kb-a", "local-embed", &[1.0, 0.0])]);
+    let server = MockServer::start(constant_vector_server(vec![1.0, 0.0])).await;
+    let config = local_model_config(
+        server.base_url(),
+        kb_path,
+        Some(index_path.clone()),
+        "local-embed",
+    );
+    let service = FingerprintService::new(&config);
+    let input = text_input("mat_cache", "notes.txt", b"hello", Some("hello"));
+    let policy = SharePolicy::default();
+    let first = service.match_material(&input, &policy).await;
+    assert_eq!(first.status, ModuleStatus::Ok, "first: {first:?}");
+    assert_eq!(candidate_ids(&first), vec!["kb-a"]);
+
+    // Removing the file after the first load must not affect the cached index.
+    std::fs::remove_file(&index_path).expect("remove index file");
+    let second = service.match_material(&input, &policy).await;
+    assert_eq!(second.status, ModuleStatus::Ok, "second: {second:?}");
+    assert_eq!(candidate_ids(&second), vec!["kb-a"]);
+    assert_eq!(server.captured().len(), 2);
+}
+
+#[tokio::test]
+async fn local_keyword_backend_reports_no_external_calls_or_usage() {
+    let config = FingerprintConfig::default();
+    let input = text_input(
+        "mat_local_only",
+        "notes.txt",
+        b"base64 hex unicode bom text analysis",
+        Some("base64 hex unicode bom text analysis"),
+    );
+    let result = run_local(&config, &input).await;
+    assert!(
+        matches!(result.status, ModuleStatus::Ok | ModuleStatus::NoMatch),
+        "result: {result:?}"
+    );
+    assert_eq!(result.external_calls, 0);
+    assert!(result.usage.is_none());
+}
+
+// ---------------------------------------------------------------------------
+// Free-text matching for automatic report fingerprints (`match_text`)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn match_text_local_hits_content_keywords_and_reports_no_match() {
+    let dir = TempDir::new().expect("tempdir");
+    let kb_path = three_entry_kb(&dir);
+    let service = FingerprintService::new(&local_config(kb_path));
+    let policy = SharePolicy::default();
+
+    let hit = service
+        .match_text("report body: alpha and beta were observed", &policy)
+        .await;
+    assert_eq!(hit.status, ModuleStatus::Ok, "hit: {hit:?}");
+    assert_eq!(hit.backend, "local-keyword");
+    assert_eq!(candidate_ids(&hit), vec!["kb-a", "kb-b"]);
+    assert_eq!(hit.external_calls, 0);
+    assert!(hit.usage.is_none());
+    assert!(hit.error.is_none());
+    for candidate in &hit.candidates {
+        assert!((candidate.score - 0.3).abs() < 1e-9, "{candidate:?}");
+        assert!(
+            candidate.material_version_id.is_none(),
+            "report text candidates carry no material version"
+        );
+        assert_eq!(candidate.matched_fields, vec!["content"]);
+    }
+
+    let miss = service
+        .match_text("an unrelated status line with no keywords", &policy)
+        .await;
+    assert_eq!(miss.status, ModuleStatus::NoMatch);
+    assert!(miss.candidates.is_empty());
+    assert!(miss.error.is_none());
+    assert_eq!(miss.external_calls, 0);
+
+    let empty = service.match_text("   \n\t ", &policy).await;
+    assert_eq!(empty.status, ModuleStatus::NoMatch);
+    assert!(empty.candidates.is_empty());
+}
+
+#[tokio::test]
+async fn match_text_unconfigured_and_missing_kb_semantics_match_material_path() {
+    let policy = SharePolicy::default();
+    let config = FingerprintConfig {
+        mode: FingerprintMode::Unconfigured,
+        ..FingerprintConfig::default()
+    };
+    let service = FingerprintService::new(&config);
+    let result = service.match_text("base64 report", &policy).await;
+    assert_eq!(result.status, ModuleStatus::Unconfigured);
+    assert_eq!(result.backend, "unconfigured");
+    assert!(result.error.is_some());
+    assert_eq!(result.external_calls, 0);
+
+    let dir = TempDir::new().expect("tempdir");
+    let missing = dir.path().join("missing-kb.jsonl");
+    let service = FingerprintService::new(&local_config(missing));
+    let result = service.match_text("base64 report", &policy).await;
+    assert_eq!(result.status, ModuleStatus::Error);
+    assert!(result.error.as_deref().unwrap().contains("知识库"));
+}
+
+#[tokio::test]
+async fn match_text_embedding_sanitizes_truncates_and_reports_usage() {
+    let dir = TempDir::new().expect("tempdir");
+    let kb_path = three_entry_kb(&dir);
+    let server = MockServer::start(normal_handler).await;
+    let config = embedding_config(server.base_url(), kb_path, "mock-embed", Some("sk-test"));
+    let service = FingerprintService::new(&config);
+    let marker = "PRIVATE_MARKER_REPORT_FP";
+    let candidate = "flag{report_fp_candidate}";
+    let secret = "sk-report-fp-secret-123456";
+    let policy = SharePolicy::new(vec![marker.to_string()]);
+    let mut text = format!("summary: {marker} {candidate} token={secret} base64 ");
+    text.push_str(&"A".repeat(10_000));
+    text.push_str(" TAIL_MARKER_REPORT_FP");
+
+    let result = service.match_text(&text, &policy).await;
+    assert_eq!(result.status, ModuleStatus::Ok, "result: {result:?}");
+    assert_eq!(result.backend, "embedding:mock-embed");
+    assert_eq!(result.external_calls, 1);
+    let usage = result.usage.as_ref().expect("embedding usage");
+    assert_eq!(usage.prompt_tokens, Some(17));
+    assert_eq!(usage.calls, 1);
+    assert!(result
+        .candidates
+        .iter()
+        .all(|c| c.material_version_id.is_none()));
+    assert_eq!(candidate_ids(&result), vec!["kb-a", "kb-b"]);
+
+    let captured = server.captured();
+    assert_eq!(captured.len(), 1);
+    let inputs = request_inputs(&captured[0]);
+    assert_eq!(inputs[0], sanitize_query_text(&policy, &text));
+    assert!(inputs[0].chars().count() <= MAX_LOCAL_TEXT_CHARS);
+    assert!(inputs[0].contains("[REDACTED_PRIVATE]"));
+    assert!(inputs[0].contains("[REDACTED_CANDIDATE]"));
+    assert!(inputs[0].contains("[REDACTED_SECRET]"));
+    assert!(!inputs[0].contains(marker));
+    assert!(!inputs[0].contains(candidate));
+    assert!(!inputs[0].contains(secret));
+    assert!(!inputs[0].contains("TAIL_MARKER_REPORT_FP"));
+}
+
+#[tokio::test]
+async fn match_text_embedding_no_match_and_http_error_paths() {
+    let dir = TempDir::new().expect("tempdir");
+    let kb_path = three_entry_kb(&dir);
+    let policy = SharePolicy::default();
+
+    let server = MockServer::start(no_match_handler).await;
+    let service = FingerprintService::new(&embedding_config(
+        server.base_url(),
+        kb_path.clone(),
+        "mock-embed",
+        None,
+    ));
+    let result = service
+        .match_text("summary: nothing matches", &policy)
+        .await;
+    assert_eq!(result.status, ModuleStatus::NoMatch);
+    assert!(result.candidates.is_empty());
+    assert!(result.error.is_none());
+    assert_eq!(result.external_calls, 1);
+    assert!(result.usage.is_some());
+
+    let server = MockServer::start(|_request: &CapturedRequest| MockReply {
+        status: 500,
+        body: "{\"error\":\"internal\"}".to_string(),
+        delay: None,
+    })
+    .await;
+    let service = FingerprintService::new(&embedding_config(
+        server.base_url(),
+        kb_path,
+        "mock-embed",
+        Some("sk-test"),
+    ));
+    let result = service.match_text("summary: base64", &policy).await;
+    assert_eq!(result.status, ModuleStatus::Error);
+    assert_eq!(result.external_calls, 1);
+    let error = result.error.unwrap_or_default();
+    assert!(error.contains("HTTP 500"), "error: {error}");
+    assert!(!error.contains("sk-test"));
+}
+
+#[tokio::test]
+async fn match_text_embedding_unconfigured_does_not_call_network() {
+    let server = MockServer::start(trivial_handler).await;
+    let dir = TempDir::new().expect("tempdir");
+    let kb_path = three_entry_kb(&dir);
+    let mut config = embedding_config(server.base_url(), kb_path, "mock-embed", None);
+    config.model = None;
+    let service = FingerprintService::new(&config);
+    let result = service
+        .match_text("summary: base64", &SharePolicy::default())
+        .await;
+    assert_eq!(result.status, ModuleStatus::Unconfigured);
+    assert_eq!(result.external_calls, 0);
+    assert!(server.captured().is_empty());
+}
+
+#[tokio::test]
+async fn match_text_local_model_embeds_only_sanitized_query_and_counts_usage() {
+    let dir = TempDir::new().expect("tempdir");
+    let kb_path = three_entry_kb(&dir);
+    let index_path = write_index(
+        &dir,
+        &[
+            index_line("kb-a", "local-embed", &[1.0, 0.0, 0.0]),
+            index_line("kb-b", "local-embed", &[0.6, 0.8, 0.0]),
+            index_line("kb-c", "local-embed", &[0.0, 1.0, 0.0]),
+        ],
+    );
+    let server = MockServer::start(constant_vector_server(vec![1.0, 0.0, 0.0])).await;
+    let config = local_model_config(server.base_url(), kb_path, Some(index_path), "local-embed");
+    let service = FingerprintService::new(&config);
+    let marker = "PRIVATE_MARKER_LOCAL_MODEL";
+    let candidate = "flag{local_model_candidate}";
+    let policy = SharePolicy::new(vec![marker.to_string()]);
+    let mut text = format!("summary: {marker} {candidate} elf64 ");
+    text.push_str(&"B".repeat(9_000));
+    text.push_str(" TAIL_AFTER_LIMIT");
+
+    let result = service.match_text(&text, &policy).await;
+    assert_eq!(result.status, ModuleStatus::Ok, "result: {result:?}");
+    assert_eq!(result.backend, "local-model:local-embed");
+    assert_eq!(result.external_calls, 1);
+    let usage = result.usage.as_ref().expect("local-model usage");
+    assert_eq!(usage.prompt_tokens, Some(17));
+    assert_eq!(usage.calls, 1);
+    assert_eq!(candidate_ids(&result), vec!["kb-a", "kb-b"]);
+    assert!(result
+        .candidates
+        .iter()
+        .all(|c| c.material_version_id.is_none()));
+
+    let captured = server.captured();
+    assert_eq!(captured.len(), 1, "only the query is embedded");
+    assert_eq!(captured[0].path, "/v1/embeddings");
+    let inputs = request_inputs(&captured[0]);
+    assert_eq!(inputs.len(), 1);
+    assert_eq!(inputs[0], sanitize_query_text(&policy, &text));
+    assert!(inputs[0].chars().count() <= MAX_LOCAL_TEXT_CHARS);
+    assert!(inputs[0].contains("[REDACTED_PRIVATE]"));
+    assert!(inputs[0].contains("[REDACTED_CANDIDATE]"));
+    assert!(!inputs[0].contains(marker));
+    assert!(!inputs[0].contains(candidate));
+    assert!(!inputs[0].contains("TAIL_AFTER_LIMIT"));
+}
+
+#[tokio::test]
+async fn match_text_local_model_error_mapping_and_unconfigured() {
+    let dir = TempDir::new().expect("tempdir");
+    let kb_path = three_entry_kb(&dir);
+    let index_path = write_index(
+        &dir,
+        &[
+            index_line("kb-a", "local-embed", &[1.0, 0.0, 0.0]),
+            index_line("kb-b", "local-embed", &[0.6, 0.8, 0.0]),
+            index_line("kb-c", "local-embed", &[0.0, 1.0, 0.0]),
+        ],
+    );
+    let server = MockServer::start(|_request: &CapturedRequest| MockReply {
+        status: 503,
+        body: "unavailable".to_string(),
+        delay: None,
+    })
+    .await;
+    let service = FingerprintService::new(&local_model_config(
+        server.base_url(),
+        kb_path.clone(),
+        Some(index_path.clone()),
+        "local-embed",
+    ));
+    let result = service
+        .match_text("summary: elf64", &SharePolicy::default())
+        .await;
+    assert_eq!(result.status, ModuleStatus::Error);
+    assert_eq!(result.external_calls, 1);
+    let error = result.error.unwrap_or_default();
+    assert!(error.contains("HTTP 503"), "error: {error}");
+
+    // Dimension mismatch is reported as an error and still counts the call.
+    let wrong_dim = MockServer::start(constant_vector_server(vec![1.0, 0.0])).await;
+    let service = FingerprintService::new(&local_model_config(
+        wrong_dim.base_url(),
+        kb_path.clone(),
+        Some(index_path),
+        "local-embed",
+    ));
+    let result = service
+        .match_text("summary: elf64", &SharePolicy::default())
+        .await;
+    assert_eq!(result.status, ModuleStatus::Error);
+    assert_eq!(result.external_calls, 1);
+    assert!(result.error.as_deref().unwrap_or("").contains("维度不一致"));
+    assert!(result.usage.is_some());
+
+    // Unconfigured local_model never creates a network call.
+    let mut config = local_model_config(server.base_url(), kb_path, None, "local-embed");
+    config.base_url = None;
+    let service = FingerprintService::new(&config);
+    let result = service
+        .match_text("summary: elf64", &SharePolicy::default())
+        .await;
+    assert_eq!(result.status, ModuleStatus::Unconfigured);
+    assert_eq!(result.external_calls, 0);
 }

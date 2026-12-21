@@ -1,0 +1,88 @@
+{
+  "schema": 1,
+  "generated_at": "2026-12-20T05:31:37Z",
+  "kb_file": "ctf_kb.jsonl",
+  "total_entries": 512,
+  "generator": {
+    "pipeline": "scripts/knowledge",
+    "prompt_version": "kb-enrich-v1",
+    "enhance_version": "local-qwen4-v1",
+    "model": "qwen4-35b-a3b-gsq-rco-iq3_xxs",
+    "endpoint": "http://127.0.0.1:8080/v1",
+    "key_handling": "read at runtime from ~/.pi/agent/models.json (qwen4-local) or env; never stored"
+  },
+  "sources": {
+    "ctf-wiki": {
+      "repo": "CTF-Wiki/CTF-Wiki",
+      "url": "https://github.com/CTF-Wiki/CTF-Wiki",
+      "branch": "master",
+      "commit": "197f49fafc7fc5b22b332f1bd1ce8e2dd27d4027",
+      "commit_date": "2026-12-07T18:42:20+11:00",
+      "commit_subject": "Merge pull request #1219 from hwkim301/fix-broken-links",
+      "license": "CC-BY-NC-SA-4.0",
+      "license_name": "Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International",
+      "license_url": "https://creativecommons.org/licenses/by-nc-sa/4.0/",
+      "sparse_patterns": [
+        "/*.md",
+        "/LICENSE",
+        "/docs/zh/**/*.md",
+        "/docs/zh/*.md",
+        "/docs/en/**/*.md",
+        "/docs/en/*.md"
+      ],
+      "checked_out_md": 414,
+      "checked_out_bytes": 3333621,
+      "ingested_entries": 318,
+      "coverage": {
+        "total_md_in_docs_zh": 400,
+        "ingested_md": 318,
+        "skipped": {
+          "empty_stub": 68,
+          "placeholder_stub": 7,
+          "meta_page": 7
+        },
+        "not_checked_out": {
+          "docs/zh-tw": "translation duplicates excluded from sparse checkout (~360 md / ~75 MB)",
+          "docs/en": "12 md checked out for reference, not ingested (stale/incomplete translation)",
+          "images": "~121 MB image assets excluded from sparse checkout"
+        }
+      }
+    },
+    "ctf-skills": {
+      "repo": "ljagiello/ctf-skills",
+      "url": "https://github.com/ljagiello/ctf-skills",
+      "branch": "main",
+      "commit": "2454bf231ce42316a78aa31d6f677519ffc8aad1",
+      "commit_date": "2026-12-16T21:13:10-08:00",
+      "commit_subject": "Install tools from their real sources, not squatted package names (#138)",
+      "license": "MIT",
+      "license_name": "MIT License",
+      "license_url": "https://github.com/ljagiello/ctf-skills/blob/main/LICENSE",
+      "sparse_patterns": [
+        "/ctf-*",
+        "/solve-challenge",
+        "/scripts",
+        "/README.md",
+        "/LICENSE"
+      ],
+      "checked_out_md": 184,
+      "checked_out_bytes": 3806798,
+      "ingested_entries": 194,
+      "coverage": {
+        "content_md_ingested": 183,
+        "skill_md_ingested": 12,
+        "references_ingested": 171,
+        "pwnable_tw_writeups_ingested": 44,
+        "scripts_ingested": 11,
+        "skipped": [
+          "README.md (repository overview; not a knowledge entry)",
+          ".opencode/agents/*.md (agent prompts; not CTF reference content)",
+          "evals/** (fixtures and test harness)",
+          "tests/**",
+          "scripts/generate_catalog.py (repository site-generation tooling)",
+          "CONTRIBUTING.md / SECURITY.md / CODE_OF_CONDUCT.md (not checked out in sparse cache)"
+        ]
+      }
+    }
+  }
+}

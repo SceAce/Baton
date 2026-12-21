@@ -27,6 +27,7 @@ async fn main() {
             .and_then(|v| v.parse().ok())
             .unwrap_or(20),
         max_results: 5,
+        ..SearchConfig::default()
     };
     let service = SearchService::new(&config);
     let outcome = service

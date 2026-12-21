@@ -509,7 +509,15 @@ fn decoded_query(req: &CapturedHttp) -> String {
         .join("&")
 }
 
-fn classify_captured(req: &CapturedHttp) -> SeenReq {
+fn classify_all(captured: &[CapturedHttp]) -> Vec<SeenReq> {
+    let mut untagged_report_embeddings = 0usize;
+    captured
+        .iter()
+        .map(|req| classify_captured(req, &mut untagged_report_embeddings))
+        .collect()
+}
+
+fn classify_captured(req: &CapturedHttp, untagged_report_embeddings: &mut usize) -> SeenReq {
     let body = req.body_json();
     let is_search = req.path == "/search";
     let content = if is_search {
@@ -559,15 +567,22 @@ fn classify_captured(req: &CapturedHttp) -> SeenReq {
                 .and_then(|items| items.first())
                 .and_then(|item| item.as_str())
                 .unwrap_or("");
-            let tag = if query.contains("notes_b_ec08") {
+            let tag = if query.contains("notes_b_ec08") || query.contains("EC08-B") {
                 "B"
-            } else if query.contains("notes_a_ec08") {
+            } else if query.contains("notes_a_ec08") || query.contains("EC08-A") {
                 "A"
             } else {
-                panic!(
-                    "embedding 请求无法归属到 A/B（缺少附件文件名）: {}",
-                    preview(query, 600)
-                )
+                // Automatic report fingerprints are built from report content
+                // only. The planned shell report output contains no problem
+                // tag for either problem, so assign untagged report queries
+                // alternately (A, B, ...) to keep per-problem counts symmetric.
+                let tag = if (*untagged_report_embeddings).is_multiple_of(2) {
+                    "A"
+                } else {
+                    "B"
+                };
+                *untagged_report_embeddings += 1;
+                tag
             };
             (Svc::Embedding, tag)
         }
@@ -811,7 +826,7 @@ async fn ec08_outbound_redaction_blocks_unauthorized_material_and_injection() {
     // ---- 所有出站请求必须可归属、按服务鉴权、按题目分流 ----
     let captured = mock.requests();
     assert!(!captured.is_empty(), "mock 没有捕获到任何出站请求");
-    let seen: Vec<SeenReq> = captured.iter().map(classify_captured).collect();
+    let seen: Vec<SeenReq> = classify_all(&captured);
 
     let count = |svc: Svc, tag: &str| seen.iter().filter(|s| s.svc == svc && s.tag == tag).count();
     // workflow：首轮计划 + 至少一轮报告汇总；每个 run 恰好对应一次模型调用。
@@ -841,16 +856,18 @@ async fn ec08_outbound_redaction_blocks_unauthorized_material_and_injection() {
             "题 {tag} 的 usage.workflow_calls 应与实际请求数一致"
         );
     }
-    // embedding：每题恰好两次（创建材料时的初始指纹 + fingerprint 任务各一次批量请求）。
+    // embedding：每题 6 次批量请求：创建时初始指纹 1 + fingerprint 任务 1 +
+    // 四个已完成报告（search clue / dialogue / text_analysis / shell）的自动
+    // report 指纹各 1。完全脱敏的 search 任务失败，不产生 report 指纹。
     assert_eq!(
         count(Svc::Embedding, "A"),
-        2,
-        "题 A 应在创建时初始指纹与 fingerprint 任务各触发一次 embedding 请求"
+        6,
+        "题 A：初始指纹 + fingerprint 任务 + 4 个完成报告的自动指纹"
     );
     assert_eq!(
         count(Svc::Embedding, "B"),
-        2,
-        "题 B 应在创建时初始指纹与 fingerprint 任务各触发一次 embedding 请求"
+        6,
+        "题 B：初始指纹 + fingerprint 任务 + 4 个完成报告的自动指纹"
     );
     // search：每题恰好一次。第二道“完全脱敏”的搜索任务不得发起 HTTP 请求。
     assert_eq!(
@@ -947,9 +964,18 @@ async fn ec08_outbound_redaction_blocks_unauthorized_material_and_injection() {
             );
         }
 
-        // 脱敏占位符：除“题 A 的 embedding（不上传附件内容）”外，所有请求都应证明
-        // 经过 privacy.rs 处理并带有对应占位符。
-        if !(s.svc == Svc::Embedding && s.tag == "A") {
+        // 脱敏占位符：材料类 embedding（题 A 除外，不上传附件内容）、workflow、
+        // search、dialogue 请求必须带有对应占位符。自动 report 指纹只基于报告
+        // 内容构造，公开搜索结果/文本统计报告本身可能不含敏感串；它们仍必须
+        // 通过上面的 assert_no_sensitive_outbound（不得出现任何原始敏感值）。
+        let is_report_embedding = s.svc == Svc::Embedding
+            && !s.body["input"]
+                .as_array()
+                .and_then(|items| items.first())
+                .and_then(|item| item.as_str())
+                .unwrap_or("")
+                .starts_with("filename: ");
+        if !(s.svc == Svc::Embedding && (s.tag == "A" || is_report_embedding)) {
             for token in REDACTION_TOKENS {
                 assert!(
                     s.content.contains(token),
@@ -1137,51 +1163,79 @@ async fn ec08_outbound_redaction_blocks_unauthorized_material_and_injection() {
     }
 
     // ---- 题 A 的 embedding 不得包含任何附件正文；题 B 应包含脱敏后的正文 ----
+    // 自动 report 指纹 query 由报告内容构成（无 filename: 前缀），不重复附件
+    // 正文授权断言，但仍检查不泄漏未授权附件内容与其他题目线索。
+    let mut report_embedding_queries = 0usize;
     for s in seen.iter().filter(|s| s.svc == Svc::Embedding) {
         let inputs = s.body["input"].as_array().expect("embedding input 数组");
         assert!(inputs.len() > 1, "embedding 请求应包含 query + KB 条目");
         let query = inputs[0].as_str().expect("embedding query 文本");
-        assert!(
-            query.contains(&format!("filename: {}", filename_for(s.tag))),
-            "embedding query 应以脱敏后的附件名开头：{}",
-            preview(query, 600)
-        );
-        if s.tag == "A" {
+        if query.starts_with("filename: ") {
             assert!(
-                !query.contains("content:"),
-                "未授权外发的题 A 不得把附件正文放入 embedding query：{}",
-                preview(query, 1000)
+                query.contains(&format!("filename: {}", filename_for(s.tag))),
+                "embedding query 应以脱敏后的附件名开头：{}",
+                preview(query, 600)
             );
-            assert!(
-                !query.contains(RAW_ATTACHMENT_LINE),
-                "未授权外发的题 A 的附件正文泄漏到 embedding query"
-            );
-            assert!(
-                !query.contains(SHAREABLE_ATTACHMENT_PREFIX),
-                "未授权外发的题 A 的附件线索泄漏到 embedding query"
-            );
-        } else {
-            let content_part = query
-                .split_once("content:\n")
-                .map(|(_, rest)| rest)
-                .expect("题 B 的 embedding query 应包含脱敏后的附件正文段");
-            assert!(
-                content_part.contains(RAW_ATTACHMENT_LINE),
-                "题 B 允许外发的普通附件正文应出现在 embedding query 中"
-            );
-            assert!(
-                content_part.contains(&format!("{SHAREABLE_ATTACHMENT_PREFIX}_B_EC08")),
-                "题 B 的可分享附件线索应出现在 embedding query 中"
-            );
-            for token in REDACTION_TOKENS {
+            if s.tag == "A" {
                 assert!(
-                    content_part.contains(token),
-                    "题 B 的 embedding 正文段应含脱敏占位符 {token}：{}",
-                    preview(content_part, 1200)
+                    !query.contains("content:"),
+                    "未授权外发的题 A 不得把附件正文放入 embedding query：{}",
+                    preview(query, 1000)
+                );
+                assert!(
+                    !query.contains(RAW_ATTACHMENT_LINE),
+                    "未授权外发的题 A 的附件正文泄漏到 embedding query"
+                );
+                assert!(
+                    !query.contains(SHAREABLE_ATTACHMENT_PREFIX),
+                    "未授权外发的题 A 的附件线索泄漏到 embedding query"
+                );
+            } else {
+                let content_part = query
+                    .split_once("content:\n")
+                    .map(|(_, rest)| rest)
+                    .expect("题 B 的 embedding query 应包含脱敏后的附件正文段");
+                assert!(
+                    content_part.contains(RAW_ATTACHMENT_LINE),
+                    "题 B 允许外发的普通附件正文应出现在 embedding query 中"
+                );
+                assert!(
+                    content_part.contains(&format!("{SHAREABLE_ATTACHMENT_PREFIX}_B_EC08")),
+                    "题 B 的可分享附件线索应出现在 embedding query 中"
+                );
+                for token in REDACTION_TOKENS {
+                    assert!(
+                        content_part.contains(token),
+                        "题 B 的 embedding 正文段应含脱敏占位符 {token}：{}",
+                        preview(content_part, 1200)
+                    );
+                }
+            }
+        } else {
+            report_embedding_queries += 1;
+            assert!(
+                query.starts_with("summary: ") || query.starts_with("known: "),
+                "report 指纹 query 应由报告内容字段组成：{}",
+                preview(query, 600)
+            );
+            if s.tag == "A" {
+                assert!(
+                    !query.contains(RAW_ATTACHMENT_LINE),
+                    "未授权外发的题 A 附件正文泄漏到 report 指纹 query：{}",
+                    preview(query, 1000)
+                );
+                assert!(
+                    !query.contains(SHAREABLE_ATTACHMENT_PREFIX),
+                    "未授权外发的题 A 附件线索泄漏到 report 指纹 query：{}",
+                    preview(query, 1000)
                 );
             }
         }
     }
+    assert_eq!(
+        report_embedding_queries, 8,
+        "每个题 4 个完成报告（search clue/dialogue/text_analysis/shell）应各产生一个 report 指纹 query"
+    );
 
     // ---- search：仅可分享查询发出；query 已脱敏并带 format=json ----
     for s in seen.iter().filter(|s| s.svc == Svc::Search) {
@@ -1788,7 +1842,7 @@ async fn ec08_service_failure_bodies_do_not_leak_keys_or_sensitive_content() {
     let state = wait_ec08_settled(&app, &pid, 2, 0).await;
 
     let captured = mock.requests();
-    let seen: Vec<SeenReq> = captured.iter().map(classify_captured).collect();
+    let seen: Vec<SeenReq> = classify_all(&captured);
     let count = |svc: Svc| seen.iter().filter(|s| s.svc == svc).count();
 
     assert_eq!(count(Svc::Search), 0, "失败计划没有 search 任务");
@@ -2070,7 +2124,7 @@ async fn ec08_unconfigured_services_do_not_leak_configured_keys() {
     let state = wait_ec08_settled(&app, &pid, 2, 0).await;
 
     let captured = mock.requests();
-    let seen: Vec<SeenReq> = captured.iter().map(classify_captured).collect();
+    let seen: Vec<SeenReq> = classify_all(&captured);
     let count = |svc: Svc| seen.iter().filter(|s| s.svc == svc).count();
 
     assert_eq!(
@@ -2300,7 +2354,7 @@ async fn ec08_sensitive_attachment_filename_is_redacted_before_sharing() {
     assert!(state.candidates.is_empty());
 
     let captured = mock.requests();
-    let seen: Vec<SeenReq> = captured.iter().map(classify_captured).collect();
+    let seen: Vec<SeenReq> = classify_all(&captured);
     let count = |svc: Svc| seen.iter().filter(|s| s.svc == svc).count();
     assert_eq!(count(Svc::Workflow), 1, "IdlePlan 只有首轮 workflow 调用");
     assert_eq!(

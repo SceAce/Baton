@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="color-scheme" content="dark">
-  <meta name="theme-color" content="#070c17">
+  <meta name="theme-color" content="#0a0c11">
   <meta name="description" content="Baton — 本地 CTF 协作控制台：提交目标与材料，由协作代理规划执行，由你确认候选与最终结果。">
   <title>Baton · CTF 协作控制台</title>
   <link rel="icon" href="./favicon.svg" type="image/svg+xml">
@@ -62,6 +62,7 @@
       <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
       <symbol id="i-trash" viewBox="0 0 24 24"><path d="M3 6h18M8 6V4h8v2M19 6l-1 14H6L5 6M10 11v5M14 11v5"/></symbol>
       <symbol id="i-sparkle" viewBox="0 0 24 24"><path d="m12 3 1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3Z"/><path d="M19 16l.8 2.2L22 19l-2.2.8L19 22l-.8-2.2L16 19l2.2-.8L19 16Z"/></symbol>
+      <symbol id="i-settings" viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1Z"/></symbol>
     </defs>
   </svg>
 
@@ -117,6 +118,10 @@
             </span>
           </div>
           <div class="cap-badges" id="cap-badges" aria-label="能力状态"></div>
+          <button type="button" class="btn btn-ghost btn-sm config-btn" id="config-btn" aria-label="模型与配置" aria-haspopup="dialog" aria-controls="modal-config" title="模型与配置：供应商、模型、模型池与角色">
+            <svg class="icon" aria-hidden="true"><use href="#i-settings"></use></svg>
+            <span class="config-btn-label">模型与配置</span>
+          </button>
         </div>
       </header>
 
@@ -128,23 +133,23 @@
               <svg viewBox="0 0 200 160" class="radar-art">
                 <defs>
                   <radialGradient id="radar-glow" cx="50%" cy="50%" r="50%">
-                    <stop offset="0%" stop-color="#2dd4bf" stop-opacity="0.28"/>
+                    <stop offset="0%" stop-color="#2dd4bf" stop-opacity="0.16"/>
                     <stop offset="100%" stop-color="#2dd4bf" stop-opacity="0"/>
                   </radialGradient>
                 </defs>
                 <circle cx="100" cy="80" r="70" fill="url(#radar-glow)"/>
-                <circle cx="100" cy="80" r="62" fill="none" stroke="rgba(148,174,214,0.18)" stroke-width="1"/>
-                <circle cx="100" cy="80" r="44" fill="none" stroke="rgba(148,174,214,0.22)" stroke-width="1" stroke-dasharray="4 6"/>
-                <circle cx="100" cy="80" r="26" fill="none" stroke="rgba(94,234,212,0.38)" stroke-width="1.2"/>
-                <circle cx="100" cy="80" r="7" fill="rgba(94,234,212,0.16)" stroke="#5eead4" stroke-width="1.5"/>
-                <path d="M100 8v18M100 134v18M28 80h18M154 80h18" stroke="rgba(148,174,214,0.42)" stroke-width="1.5" stroke-linecap="round"/>
-                <path d="M100 80 152 34" stroke="rgba(94,234,212,0.55)" stroke-width="1.5" stroke-linecap="round"/>
-                <circle cx="152" cy="34" r="4" fill="#fbbf24"/>
-                <circle cx="152" cy="34" r="8" fill="none" stroke="rgba(251,191,36,0.4)" stroke-width="1"/>
-                <circle cx="62" cy="106" r="3" fill="#38bdf8"/>
+                <circle cx="100" cy="80" r="62" fill="none" stroke="rgba(255,255,255,0.08)" stroke-width="1"/>
+                <circle cx="100" cy="80" r="44" fill="none" stroke="rgba(255,255,255,0.1)" stroke-width="1" stroke-dasharray="3 6"/>
+                <circle cx="100" cy="80" r="26" fill="none" stroke="rgba(45,212,191,0.34)" stroke-width="1.2"/>
+                <circle cx="100" cy="80" r="7" fill="rgba(45,212,191,0.14)" stroke="#2dd4bf" stroke-width="1.5"/>
+                <path d="M100 8v18M100 134v18M28 80h18M154 80h18" stroke="rgba(255,255,255,0.22)" stroke-width="1.5" stroke-linecap="round"/>
+                <path d="M100 80 152 34" stroke="rgba(45,212,191,0.45)" stroke-width="1.5" stroke-linecap="round"/>
+                <circle cx="152" cy="34" r="4" fill="#f5b942"/>
+                <circle cx="152" cy="34" r="8" fill="none" stroke="rgba(245,185,66,0.32)" stroke-width="1"/>
+                <circle cx="62" cy="106" r="3" fill="#60a5fa"/>
                 <circle cx="142" cy="112" r="3" fill="#a78bfa"/>
-                <path d="M100 80 62 106" stroke="rgba(56,189,248,0.35)" stroke-width="1" stroke-dasharray="3 4"/>
-                <path d="M100 80 142 112" stroke="rgba(167,139,250,0.35)" stroke-width="1" stroke-dasharray="3 4"/>
+                <path d="M100 80 62 106" stroke="rgba(96,165,250,0.28)" stroke-width="1" stroke-dasharray="3 4"/>
+                <path d="M100 80 142 112" stroke="rgba(167,139,250,0.28)" stroke-width="1" stroke-dasharray="3 4"/>
               </svg>
             </div>
             <p class="eyebrow">Baton V1 · 本地 CTF 协作</p>
@@ -219,32 +224,45 @@
         <div class="problem-view" id="problem-view" hidden>
           <div id="problem-header"></div>
           <div id="banner-region"></div>
-          <div class="detail-grid">
-            <div class="detail-main">
+          <div class="problem-workspace">
+            <section class="interaction-column" id="interaction-column" aria-label="人机协作">
               <section class="card conclusions-card" id="conclusions-card" aria-labelledby="conclusions-heading">
-                <div class="card-head">
+                <div class="card-head interaction-head">
                   <div class="card-title-wrap">
                     <span class="card-icon" aria-hidden="true"><svg class="icon"><use href="#i-sparkle"></use></svg></span>
                     <h2 class="card-title" id="conclusions-heading">当前结论与追问</h2>
                     <span class="count-pill" id="conclusions-count" aria-label="结论数量">0</span>
                   </div>
-                  <span class="card-hint">结论由协作代理生成，请核对依据；最新结论在底部突出显示</span>
+                  <span class="card-hint">人机协作中心 · 最新结论、对话记录与追问输入</span>
                 </div>
-                <div class="conclusions-list" id="conclusions-list"></div>
-                <details class="messages-details" id="messages-details">
-                  <summary>
-                    <svg class="icon chev" aria-hidden="true"><use href="#i-chevron-right"></use></svg>
-                    <span>追问记录</span>
-                    <span class="count-pill" id="messages-count">0</span>
-                  </summary>
-                  <div class="messages-list" id="messages-list"></div>
-                </details>
+                <div class="interaction-scroll" id="interaction-scroll">
+                  <section class="milestones-card" id="milestones-region" aria-label="关键时间线"></section>
+                  <div class="conclusions-primary" id="conclusions-primary"></div>
+                  <details class="conclusion-history ui-details" id="conclusion-history" data-ui-key="conclusion-history" data-focus-key="conclusion-history">
+                    <summary>
+                      <svg class="icon chev" aria-hidden="true"><use href="#i-chevron-right"></use></svg>
+                      <span>历史结论</span>
+                      <span class="count-pill" id="conclusions-history-count">0</span>
+                      <span class="card-hint">旧轮次结论默认收起，点击展开</span>
+                    </summary>
+                    <div class="conclusions-list" id="conclusions-list"></div>
+                  </details>
+                  <div class="latest-message" id="latest-message"></div>
+                  <details class="messages-details ui-details" id="messages-details" data-ui-key="messages-details" data-focus-key="messages-details">
+                    <summary>
+                      <svg class="icon chev" aria-hidden="true"><use href="#i-chevron-right"></use></svg>
+                      <span>追问记录</span>
+                      <span class="count-pill" id="messages-count">0</span>
+                    </summary>
+                    <div class="messages-list" id="messages-list"></div>
+                  </details>
+                </div>
                 <form class="followup-form" id="followup-form" novalidate>
                   <div class="followup-label-row">
                     <label class="field-label" for="followup-input">追问与补充</label>
                     <span class="followup-hint" id="followup-hint">Ctrl + Enter 发送</span>
                   </div>
-                  <textarea id="followup-input" class="textarea followup-textarea" rows="3" maxlength="20000" placeholder="向协作代理补充信息、澄清目标或追问…"></textarea>
+                  <textarea id="followup-input" class="textarea followup-textarea" rows="2" maxlength="20000" placeholder="向协作代理补充信息、澄清目标或追问…"></textarea>
                   <div class="followup-options">
                     <label class="check">
                       <input type="checkbox" id="followup-force-redo">
@@ -265,16 +283,71 @@
                   </div>
                 </form>
               </section>
-              <div id="candidates-region"></div>
-              <div id="tasks-region"></div>
-            </div>
-            <div class="detail-side">
-              <div id="materials-region"></div>
-              <div id="fingerprints-region"></div>
-              <div id="cognition-region"></div>
-              <div id="runtime-region"></div>
-              <div id="events-region"></div>
-            </div>
+            </section>
+            <aside class="inspector-rail" id="inspector-rail" aria-label="实时检查器">
+              <div class="inspector-flag-slot" id="candidates-region"></div>
+              <div class="inspector-panel" id="inspector-panel">
+                <div class="inspector-tabs" id="inspector-tabs" role="tablist" aria-label="机器检查器视图">
+                  <button type="button" class="inspector-tab is-active" id="inspector-tab-tasks" role="tab" aria-selected="true" aria-controls="inspector-panel-tasks" tabindex="0" data-inspector-tab="tasks">
+                    <svg class="icon" aria-hidden="true"><use href="#i-cpu"></use></svg>
+                    <span class="inspector-tab-label">任务</span>
+                    <span class="tab-count" id="inspector-tab-tasks-count">0</span>
+                    <span class="tab-alert" id="inspector-tab-tasks-alert" hidden></span>
+                  </button>
+                  <button type="button" class="inspector-tab" id="inspector-tab-reports" role="tab" aria-selected="false" aria-controls="inspector-panel-reports" tabindex="-1" data-inspector-tab="reports">
+                    <svg class="icon" aria-hidden="true"><use href="#i-file"></use></svg>
+                    <span class="inspector-tab-label">报告</span>
+                    <span class="tab-count" id="inspector-tab-reports-count">0</span>
+                    <span class="tab-alert" id="inspector-tab-reports-alert" hidden></span>
+                  </button>
+                  <button type="button" class="inspector-tab" id="inspector-tab-fingerprints" role="tab" aria-selected="false" aria-controls="inspector-panel-fingerprints" tabindex="-1" data-inspector-tab="fingerprints">
+                    <svg class="icon" aria-hidden="true"><use href="#i-fingerprint"></use></svg>
+                    <span class="inspector-tab-label">指纹</span>
+                    <span class="tab-count" id="inspector-tab-fingerprints-count">0</span>
+                    <span class="tab-alert" id="inspector-tab-fingerprints-alert" hidden></span>
+                  </button>
+                  <button type="button" class="inspector-tab" id="inspector-tab-cognition" role="tab" aria-selected="false" aria-controls="inspector-panel-cognition" tabindex="-1" data-inspector-tab="cognition">
+                    <svg class="icon" aria-hidden="true"><use href="#i-target"></use></svg>
+                    <span class="inspector-tab-label">认知</span>
+                    <span class="tab-count" id="inspector-tab-cognition-count">0</span>
+                    <span class="tab-alert" id="inspector-tab-cognition-alert" hidden></span>
+                  </button>
+                  <button type="button" class="inspector-tab" id="inspector-tab-runtime" role="tab" aria-selected="false" aria-controls="inspector-panel-runtime" tabindex="-1" data-inspector-tab="runtime">
+                    <svg class="icon" aria-hidden="true"><use href="#i-activity"></use></svg>
+                    <span class="inspector-tab-label">运行</span>
+                    <span class="tab-count" id="inspector-tab-runtime-count">0</span>
+                    <span class="tab-alert" id="inspector-tab-runtime-alert" hidden></span>
+                  </button>
+                  <button type="button" class="inspector-tab" id="inspector-tab-events" role="tab" aria-selected="false" aria-controls="inspector-panel-events" tabindex="-1" data-inspector-tab="events">
+                    <svg class="icon" aria-hidden="true"><use href="#i-terminal"></use></svg>
+                    <span class="inspector-tab-label">事件</span>
+                    <span class="tab-count" id="inspector-tab-events-count">0</span>
+                    <span class="tab-alert" id="inspector-tab-events-alert" hidden></span>
+                  </button>
+                </div>
+                <div class="inspector-tabpanels" id="inspector-tabpanels">
+                  <div class="inspector-tabpanel" id="inspector-panel-tasks" role="tabpanel" aria-labelledby="inspector-tab-tasks" data-inspector-panel="tasks">
+                    <div id="tasks-region"></div>
+                  </div>
+                  <div class="inspector-tabpanel" id="inspector-panel-reports" role="tabpanel" aria-labelledby="inspector-tab-reports" data-inspector-panel="reports" hidden>
+                    <div id="reports-region"></div>
+                  </div>
+                  <div class="inspector-tabpanel" id="inspector-panel-fingerprints" role="tabpanel" aria-labelledby="inspector-tab-fingerprints" data-inspector-panel="fingerprints" hidden>
+                    <div id="fingerprints-region"></div>
+                  </div>
+                  <div class="inspector-tabpanel" id="inspector-panel-cognition" role="tabpanel" aria-labelledby="inspector-tab-cognition" data-inspector-panel="cognition" hidden>
+                    <div id="materials-region"></div>
+                    <div id="cognition-region"></div>
+                  </div>
+                  <div class="inspector-tabpanel" id="inspector-panel-runtime" role="tabpanel" aria-labelledby="inspector-tab-runtime" data-inspector-panel="runtime" hidden>
+                    <div id="runtime-region"></div>
+                  </div>
+                  <div class="inspector-tabpanel" id="inspector-panel-events" role="tabpanel" aria-labelledby="inspector-tab-events" data-inspector-panel="events" hidden>
+                    <div id="events-region"></div>
+                  </div>
+                </div>
+              </div>
+            </aside>
           </div>
           <footer class="workspace-foot">
             <svg class="icon" aria-hidden="true"><use href="#i-shield"></use></svg>
@@ -527,6 +600,134 @@
         </form>
       </section>
 
+      <!-- Model & configuration -->
+      <section class="modal modal-xl config-modal" id="modal-config" role="dialog" aria-modal="true" aria-labelledby="config-heading" aria-describedby="config-desc" hidden>
+        <div class="modal-head config-head">
+          <div class="config-head-title">
+            <p class="eyebrow">Model &amp; Config</p>
+            <h2 id="config-heading">模型与配置</h2>
+            <p class="modal-sub" id="config-desc">供应商、模型、默认用途、模型池、搜索、指纹与工具层。API Key 只写不回显。</p>
+          </div>
+          <div class="modal-head-actions config-head-actions">
+            <span class="config-dirty-pill" id="config-dirty-pill" hidden>
+              <span class="dot" aria-hidden="true"></span>
+              <span>未保存</span>
+            </span>
+            <button type="button" class="btn btn-ghost btn-sm" id="config-refresh-btn" data-action-key="config:refresh" aria-label="重新读取配置" title="重新读取磁盘配置（未保存修改会丢弃）">
+              <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+              <span>刷新</span>
+            </button>
+            <button type="button" class="icon-btn" data-modal-close aria-label="关闭模型与配置对话框">
+              <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
+            </button>
+          </div>
+        </div>
+        <div class="config-profiles-bar" id="config-profiles-bar" role="region" aria-label="模型方案">
+          <div class="config-profiles-main">
+            <div class="config-profiles-label-wrap">
+              <span class="config-profiles-icon" aria-hidden="true"><svg class="icon"><use href="#i-layers"></use></svg></span>
+              <span class="config-profiles-label" id="config-profiles-label">模型方案</span>
+              <span class="config-profiles-current" id="config-profile-current" aria-live="polite">未保存为方案</span>
+            </div>
+            <div class="config-profiles-controls">
+              <select class="input config-select config-profile-select" id="config-profile-select" aria-labelledby="config-profiles-label" aria-describedby="config-profile-desc" disabled>
+                <option value="">尚未保存方案</option>
+              </select>
+              <button type="button" class="btn btn-primary btn-sm" id="config-profile-apply-btn" data-action-key="config:profile-apply" aria-label="切换应用到所选模型方案" disabled>切换应用</button>
+              <button type="button" class="btn btn-ghost btn-sm" id="config-profile-save-btn" data-action-key="config:profile-save" aria-label="将当前配置草稿保存为模型方案">保存当前为方案</button>
+              <button type="button" class="btn btn-danger btn-sm" id="config-profile-delete-btn" data-action-key="config:profile-delete" aria-label="删除所选模型方案" disabled>删除方案</button>
+            </div>
+          </div>
+          <div class="config-profile-desc" id="config-profile-desc" hidden></div>
+          <div class="form-error config-profiles-error" id="config-profiles-error" role="alert" hidden></div>
+        </div>
+        <div class="config-status" id="config-status" aria-live="polite"></div>
+        <div class="config-tabs" id="config-tabs" role="tablist" aria-label="配置分区">
+          <button type="button" class="config-tab is-active" id="config-tab-providers" role="tab" aria-selected="true" aria-controls="config-panel-providers" data-config-tab="providers">
+            <svg class="icon" aria-hidden="true"><use href="#i-cpu"></use></svg>
+            <span>供应商和模型</span>
+          </button>
+          <button type="button" class="config-tab" id="config-tab-roles" role="tab" aria-selected="false" aria-controls="config-panel-roles" data-config-tab="roles" tabindex="-1">
+            <svg class="icon" aria-hidden="true"><use href="#i-target"></use></svg>
+            <span>默认模型</span>
+          </button>
+          <button type="button" class="config-tab" id="config-tab-pools" role="tab" aria-selected="false" aria-controls="config-panel-pools" data-config-tab="pools" tabindex="-1">
+            <svg class="icon" aria-hidden="true"><use href="#i-layers"></use></svg>
+            <span>模型池</span>
+          </button>
+          <button type="button" class="config-tab" id="config-tab-search" role="tab" aria-selected="false" aria-controls="config-panel-search" data-config-tab="search" tabindex="-1">
+            <svg class="icon" aria-hidden="true"><use href="#i-search"></use></svg>
+            <span>搜索</span>
+          </button>
+          <button type="button" class="config-tab" id="config-tab-fingerprint" role="tab" aria-selected="false" aria-controls="config-panel-fingerprint" data-config-tab="fingerprint" tabindex="-1">
+            <svg class="icon" aria-hidden="true"><use href="#i-fingerprint"></use></svg>
+            <span>指纹</span>
+          </button>
+          <button type="button" class="config-tab" id="config-tab-tools" role="tab" aria-selected="false" aria-controls="config-panel-tools" data-config-tab="tools" tabindex="-1">
+            <svg class="icon" aria-hidden="true"><use href="#i-terminal"></use></svg>
+            <span>工具层</span>
+            <span class="cfg-tab-count" id="config-tab-tools-count" hidden></span>
+          </button>
+          <button type="button" class="config-tab" id="config-tab-system" role="tab" aria-selected="false" aria-controls="config-panel-system" data-config-tab="system" tabindex="-1">
+            <svg class="icon" aria-hidden="true"><use href="#i-info"></use></svg>
+            <span>系统</span>
+          </button>
+        </div>
+        <div class="form-error config-error" id="config-error" role="alert" hidden></div>
+        <form id="config-form" class="modal-form config-form" novalidate>
+          <div class="modal-body config-body" id="config-body">
+            <div class="config-loading" id="config-loading" role="status" aria-live="polite" hidden>
+              <span class="spinner" aria-hidden="true"></span>
+              <div>
+                <p class="config-loading-title">正在读取配置…</p>
+                <p class="field-hint">读取 TOML 配置并检查可写状态；已保存的 API Key 不会回显。</p>
+              </div>
+            </div>
+            <div class="config-load-error" id="config-load-error" role="alert" hidden>
+              <span class="config-load-error-icon" aria-hidden="true"><svg class="icon"><use href="#i-alert-triangle"></use></svg></span>
+              <div class="config-load-error-body">
+                <p class="config-load-error-text" id="config-load-error-text"></p>
+                <div><button type="button" class="btn btn-ghost btn-sm" id="config-retry-btn">
+                  <svg class="icon" aria-hidden="true"><use href="#i-refresh"></use></svg>
+                  <span>重试读取</span>
+                </button></div>
+              </div>
+            </div>
+            <div class="config-content" id="config-content" hidden>
+              <div class="config-save-status" id="config-save-status" role="status" hidden></div>
+              <div class="config-panel-host" id="config-panel-host"></div>
+            </div>
+          </div>
+          <div class="config-confirm" id="config-inline-confirm" hidden role="alertdialog" aria-labelledby="config-confirm-title" aria-describedby="config-confirm-message">
+            <span class="config-confirm-icon" aria-hidden="true"><svg class="icon"><use href="#i-alert-triangle"></use></svg></span>
+            <div class="config-confirm-body">
+              <strong class="config-confirm-title" id="config-confirm-title"></strong>
+              <p class="config-confirm-message" id="config-confirm-message"></p>
+              <p class="config-confirm-detail" id="config-confirm-detail" hidden></p>
+            </div>
+            <div class="config-confirm-actions">
+              <button type="button" class="btn btn-ghost btn-sm" id="config-confirm-cancel">取消</button>
+              <button type="button" class="btn btn-danger btn-sm" id="config-confirm-ok">确认删除</button>
+            </div>
+          </div>
+          <div class="modal-foot config-foot">
+            <div class="config-foot-info">
+              <span class="field-hint" id="config-foot-note">保存会写入 TOML 配置文件并刷新能力状态；部分配置变更可能需要重启 Baton 服务后生效。</span>
+            </div>
+            <div class="config-foot-actions">
+              <button type="button" class="btn btn-ghost" id="config-discard-btn">
+                <svg class="icon" aria-hidden="true"><use href="#i-rotate-ccw"></use></svg>
+                <span>放弃修改</span>
+              </button>
+              <button type="submit" class="btn btn-primary" id="config-save" data-action-key="config:save" data-focus-key="config-save-btn">
+                <svg class="icon" aria-hidden="true"><use href="#i-check"></use></svg>
+                <span id="config-save-label">保存配置</span>
+              </button>
+            </div>
+          </div>
+        </form>
+      </section>
+
       <!-- Snapshot detail -->
       <section class="modal" id="modal-snapshot" role="dialog" aria-modal="true" aria-labelledby="snapshot-heading" hidden>
         <div class="modal-head">
@@ -552,6 +753,55 @@
         </div>
       </section>
 
+    </div>
+
+    <!-- Internal model picker overlay: sits above the config modal, never nests a native dialog. -->
+    <div class="config-model-picker-layer" id="config-model-picker-layer" hidden>
+      <div class="config-model-picker-backdrop" data-model-picker-close></div>
+      <div class="config-model-picker" id="config-model-picker" role="dialog" aria-modal="true" aria-labelledby="config-model-picker-title" aria-describedby="config-model-picker-desc" tabindex="-1"></div>
+    </div>
+
+    <!-- Save-current-profile dialog overlay: layered above the config modal, never a native dialog. -->
+    <div class="config-profile-dialog-layer" id="config-profile-dialog-layer" hidden>
+      <div class="config-profile-dialog-backdrop" data-profile-dialog-close></div>
+      <section class="modal modal-sm config-profile-dialog" id="modal-config-profile" role="dialog" aria-modal="true" aria-labelledby="config-profile-dialog-title" aria-describedby="config-profile-dialog-desc" tabindex="-1" hidden>
+        <div class="modal-head">
+          <div>
+            <p class="eyebrow">Model Profile</p>
+            <h2 id="config-profile-dialog-title">保存当前为方案</h2>
+          </div>
+          <button type="button" class="icon-btn" data-profile-dialog-close aria-label="关闭保存方案对话框">
+            <svg class="icon" aria-hidden="true"><use href="#i-x"></use></svg>
+          </button>
+        </div>
+        <form id="config-profile-form" class="modal-form" novalidate>
+          <div class="modal-body">
+            <p class="modal-note" id="config-profile-dialog-desc">方案只保存当前配置草稿，不会写入或切换当前生效配置；保存后可随时在“模型方案”栏切换应用。</p>
+            <div class="field">
+              <label class="field-label" for="config-profile-name">方案名称 <span class="req" aria-hidden="true">*</span></label>
+              <input class="input" id="config-profile-name" name="profile-name" type="text" maxlength="64" autocomplete="off" spellcheck="false" placeholder="例如：高速方案" aria-describedby="config-profile-name-hint">
+              <p class="field-hint" id="config-profile-name-hint">必填，最多 64 个字符；不能包含 /、\、.. 或控制字符。</p>
+            </div>
+            <div class="field">
+              <label class="field-label" for="config-profile-desc-input">说明 <span class="field-optional">（可选）</span></label>
+              <textarea class="textarea" id="config-profile-desc-input" name="profile-description" rows="2" maxlength="500" placeholder="用途、模型特点或适用场景（最多 500 字）"></textarea>
+            </div>
+            <label class="check check-card" for="config-profile-overwrite">
+              <input type="checkbox" id="config-profile-overwrite">
+              <span class="check-text"><strong>覆盖已有同名方案</strong><small>默认不覆盖；若同名方案已存在，也可以按提示确认后覆盖。</small></span>
+            </label>
+            <div class="config-profile-conflict" id="config-profile-conflict" role="alert" hidden>
+              <p class="config-profile-conflict-text" id="config-profile-conflict-text"></p>
+            </div>
+            <div class="form-error" id="config-profile-dialog-error" role="alert" hidden></div>
+          </div>
+          <div class="modal-foot">
+            <button type="button" class="btn btn-ghost" id="config-profile-dialog-cancel" data-profile-dialog-close>取消</button>
+            <button type="button" class="btn btn-danger" id="config-profile-overwrite-btn" hidden>覆盖已有方案</button>
+            <button type="submit" class="btn btn-primary" id="config-profile-dialog-submit" data-action-key="config:profile-dialog-save">保存为方案</button>
+          </div>
+        </form>
+      </section>
     </div>
   </div>
 

@@ -502,6 +502,30 @@ pub(crate) fn latest_per_filename(materials: &[MaterialView]) -> Vec<MaterialVie
     best.into_values().collect()
 }
 
+/// Select the material version for a filename input, following the same rules
+/// as workspace preparation: pinned/latest requirements win when present,
+/// otherwise the latest version of that filename is selected.
+pub(crate) fn select_material_by_name(
+    materials: &[MaterialView],
+    requirements: &[MaterialRequirement],
+    name: &str,
+) -> Option<MaterialView> {
+    if !requirements.is_empty() {
+        let (selected, _, _) = resolve_requirements(requirements, materials);
+        if let Some(material) = selected.into_iter().find(|m| m.filename == name) {
+            return Some(material);
+        }
+    }
+    let mut matches: Vec<&MaterialView> = materials.iter().filter(|m| m.filename == name).collect();
+    matches.sort_by(|a, b| {
+        b.version_no
+            .cmp(&a.version_no)
+            .then_with(|| b.created_at.cmp(&a.created_at))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    matches.first().copied().cloned()
+}
+
 /// Validate that a material filename is a safe single path component.
 pub(crate) fn validate_material_filename(filename: &str) -> Result<(), String> {
     if filename.is_empty()
@@ -531,6 +555,23 @@ pub(crate) fn material_blob_path(
         ));
     }
     Ok(store.blob_path(sha))
+}
+
+/// Preserve the source permission bits (including executable bits) on a copy.
+/// Owner read/write are always granted so internal 0444 blobs do not make workspace
+/// copies read-only for ordinary analysis commands.
+#[cfg(unix)]
+fn apply_copy_permissions(source_meta: &fs::Metadata, destination: &Path) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    let source_mode = source_meta.permissions().mode() & 0o777;
+    let mode = source_mode | 0o600;
+    fs::set_permissions(destination, fs::Permissions::from_mode(mode))
+        .map_err(|err| format!("设置工作区副本权限失败（{}）：{err}", destination.display()))
+}
+
+#[cfg(not(unix))]
+fn apply_copy_permissions(_source_meta: &fs::Metadata, _destination: &Path) -> Result<(), String> {
+    Ok(())
 }
 
 /// Copy one original attachment into the workspace root, verifying the blob.
@@ -603,6 +644,7 @@ fn copy_blob_to_workspace(
                 material.filename, material.size, total
             ));
         }
+        apply_copy_permissions(&blob_meta, &destination)?;
         Ok(())
     })();
 
@@ -767,8 +809,114 @@ fn decode_utf8_prefix(bytes: &[u8], truncated: bool) -> Option<String> {
     None
 }
 
+fn file_sha256(path: &Path) -> Result<String, String> {
+    let mut file =
+        File::open(path).map_err(|err| format!("打开文件失败（{}）：{err}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buffer = vec![0u8; COPY_BUFFER_BYTES];
+    loop {
+        let n = file
+            .read(&mut buffer)
+            .map_err(|err| format!("读取文件失败（{}）：{err}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buffer[..n]);
+    }
+    Ok(crate::util::hex_encode(&hasher.finalize()))
+}
+
+/// Verify that the workspace copy of `material.filename` has exactly the
+/// content hash of the selected material version. Returns `Ok(false)` when the
+/// file is missing, a symlink/non-regular, a different size or a different
+/// hash.
+fn workspace_matches_material(
+    workspace_abs: &Path,
+    material: &MaterialView,
+) -> Result<bool, String> {
+    if validate_material_filename(&material.filename).is_err() {
+        return Ok(false);
+    }
+    let path = match resolve_file_under_workspace(workspace_abs, &material.filename) {
+        Ok(path) => path,
+        Err(_) => return Ok(false),
+    };
+    let meta = fs::symlink_metadata(&path)
+        .map_err(|err| format!("读取工作区文件元数据失败（{}）：{err}", material.filename))?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Ok(false);
+    }
+    if meta.len() != material.size {
+        return Ok(false);
+    }
+    Ok(file_sha256(&path)? == material.sha256)
+}
+
+fn read_blob_text_full(store: &Store, material: &MaterialView) -> Result<String, String> {
+    let blob = material_blob_path(store, material)?;
+    let meta = fs::symlink_metadata(&blob).map_err(|err| {
+        format!(
+            "所选材料版本 {}（sha256 {}）的只读原件不可用：{err}",
+            material.filename,
+            short_hash(&material.sha256)
+        )
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(format!(
+            "所选材料版本 {} 的只读原件不是普通文件",
+            material.filename
+        ));
+    }
+    if meta.len() > MAX_TEXT_FILE_BYTES {
+        return Err(format!(
+            "目标文件过大（{} 字节，超过 {} MiB 上限），无法进行文本分析：{}",
+            meta.len(),
+            MAX_TEXT_FILE_BYTES / (1024 * 1024),
+            material.filename
+        ));
+    }
+    let bytes = fs::read(&blob).map_err(|err| {
+        format!(
+            "读取所选材料版本 {} 的只读原件失败：{err}",
+            material.filename
+        )
+    })?;
+    let bytes = strip_utf8_bom(bytes);
+    String::from_utf8(bytes)
+        .map_err(|_| format!("目标文件不是有效的 UTF-8 文本：{}", material.filename))
+}
+
+/// Read the full text of a selected material version for `text_analysis`.
+/// A workspace file is trusted only when its SHA-256 matches the selected
+/// material version; otherwise the read-only blob for that exact version is
+/// used (or the failure is explicit).
+pub(crate) fn read_material_text_full(
+    store: &Store,
+    workspace_abs: &Path,
+    material: &MaterialView,
+) -> Result<String, String> {
+    match workspace_matches_material(workspace_abs, material) {
+        Ok(true) => read_workspace_text(workspace_abs, &material.filename),
+        Ok(false) => read_blob_text_full(store, material).map_err(|err| {
+            format!(
+                "工作区文件 {} 与所选材料版本 {} 不一致，且无法读取该版本只读原件：{err}",
+                material.filename,
+                short_hash(&material.sha256)
+            )
+        }),
+        Err(err) => read_blob_text_full(store, material).map_err(|blob_err| {
+            format!(
+                "校验工作区文件 {} 与所选材料版本失败（{err}），且无法读取只读原件：{blob_err}",
+                material.filename
+            )
+        }),
+    }
+}
+
 /// Read a bounded text prefix of a material for local matching / dialogue
-/// context. The workspace copy is preferred; the read-only blob is a fallback.
+/// context. The workspace copy is used only when its SHA-256 matches the
+/// selected material version; otherwise the read-only blob for that version is
+/// used.
 ///
 /// Returns `Ok(None)` when the bytes are not valid UTF-8 (no text to use) and
 /// `Err` when neither the workspace copy nor the blob could be read.
@@ -778,28 +926,35 @@ pub(crate) fn read_material_text(
     material: &MaterialView,
     max_bytes: usize,
 ) -> Result<Option<String>, String> {
-    let mut last_error: Option<String> = None;
-
-    // 1. Workspace copy.
-    if validate_material_filename(&material.filename).is_ok() {
-        match resolve_file_under_workspace(workspace_abs, &material.filename) {
+    // 1. Workspace copy, only when it is the selected material version.
+    let mut last_error: Option<String>;
+    match workspace_matches_material(workspace_abs, material) {
+        Ok(true) => match resolve_file_under_workspace(workspace_abs, &material.filename) {
             Ok(path) => match read_prefix(&path, max_bytes) {
-                Ok((bytes, truncated)) => {
-                    if let Some(text) = decode_utf8_prefix(&bytes, truncated) {
-                        return Ok(Some(text));
+                Ok((bytes, truncated)) => match decode_utf8_prefix(&bytes, truncated) {
+                    Some(text) => return Ok(Some(text)),
+                    None => {
+                        last_error = Some(format!(
+                            "工作区中的 {} 不是有效的 UTF-8 文本",
+                            material.filename
+                        ))
                     }
-                    last_error = Some(format!(
-                        "工作区中的 {} 不是有效的 UTF-8 文本",
-                        material.filename
-                    ));
-                }
+                },
                 Err(err) => last_error = Some(err),
             },
             Err(err) => last_error = Some(err),
+        },
+        Ok(false) => {
+            last_error = Some(format!(
+                "工作区中的 {} 与所选材料版本 {} 不一致",
+                material.filename,
+                short_hash(&material.sha256)
+            ));
         }
+        Err(err) => last_error = Some(err),
     }
 
-    // 2. Read-only original blob.
+    // 2. Read-only original blob for the selected version.
     if let Ok(blob) = material_blob_path(store, material) {
         if let Ok(meta) = fs::symlink_metadata(&blob) {
             if !meta.file_type().is_symlink() && meta.file_type().is_file() {

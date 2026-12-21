@@ -32,25 +32,29 @@
 mod inspect;
 mod log;
 mod prepare;
-mod shell;
+pub(crate) mod shell;
 mod tasks;
 
 use crate::config::AppConfig;
 use crate::dialogue::DialogueService;
 use crate::error::AppResult;
 use crate::fingerprint::FingerprintService;
+use crate::llm::ModelRouter;
 use crate::search::SearchService;
 use crate::snapshots::{self, SnapshotError};
 use crate::store::{
     AttemptExecutionContext, AttemptFinalization, FinalizeResult, SnapshotRecordInput, Store,
 };
-use crate::types::{AttemptStatus, Blocker, MaterialView, ReportStatus, SnapshotManifest};
+use crate::tools::ToolManager;
+use crate::types::{
+    AttemptStatus, Blocker, MaterialView, ModelUsage, ReportStatus, SnapshotManifest,
+};
 use crate::util::now_rfc3339;
 use futures_util::FutureExt;
 use log::AttemptLog;
 use prepare::{AttemptPaths, PreparedMaterials};
 use std::panic::AssertUnwindSafe;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 use std::time::Instant;
 use tokio_util::sync::CancellationToken;
 
@@ -65,6 +69,8 @@ pub(crate) struct TaskOutcome {
     pub blockers: Vec<Blocker>,
     pub error: Option<String>,
     pub external_calls: u64,
+    /// Optional model usage (tokens/cost) reported by external tasks.
+    pub usage: Option<ModelUsage>,
     /// Material versions used by this attempt (resolved by the executor).
     pub material_versions: Vec<String>,
     /// False only when the workspace itself could not be prepared safely; such
@@ -82,6 +88,7 @@ impl TaskOutcome {
             blockers: Vec::new(),
             error: None,
             external_calls: 0,
+            usage: None,
             material_versions: Vec::new(),
             allow_snapshot: true,
         }
@@ -121,6 +128,11 @@ pub struct Executor {
     pub(crate) search: Arc<SearchService>,
     pub(crate) dialogue: Arc<DialogueService>,
     pub(crate) fingerprint: Arc<FingerprintService>,
+    /// ToolsManager registry: input validation and tool metadata for dispatch.
+    pub(crate) tools: Arc<ToolManager>,
+    /// Unified model router used for low-cost exploration calls when the
+    /// `exploration` role is configured (never in mock mode).
+    exploration_router: RwLock<Option<Arc<ModelRouter>>>,
 }
 
 impl Executor {
@@ -131,13 +143,37 @@ impl Executor {
         dialogue: Arc<DialogueService>,
         fingerprint: Arc<FingerprintService>,
     ) -> Self {
+        let tools = Arc::new(ToolManager::from_config(&config));
         Self {
             store,
             config,
             search,
             dialogue,
             fingerprint,
+            tools,
+            exploration_router: RwLock::new(None),
         }
+    }
+
+    /// Attach a shared ToolsManager registry (config/API can provide the same instance).
+    pub fn with_tools(mut self, tools: Arc<ToolManager>) -> Self {
+        self.tools = tools;
+        self
+    }
+
+    /// Attach the runtime model router (used by the `exploration` role).
+    pub fn with_router(self, router: Arc<ModelRouter>) -> Self {
+        self.set_router(router);
+        self
+    }
+
+    /// Replace the runtime model router in place (config hot reload).
+    pub fn set_router(&self, router: Arc<ModelRouter>) {
+        let mut guard = self
+            .exploration_router
+            .write()
+            .unwrap_or_else(|e| e.into_inner());
+        *guard = Some(router);
     }
 
     /// Execute one claimed attempt and finalize it exactly once.
@@ -474,6 +510,11 @@ impl Executor {
             return outcome;
         }
 
+        let exploration_router = self
+            .exploration_router
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut outcome = {
             let mut tc = tasks::TaskExec {
                 store: self.store.as_ref(),
@@ -481,6 +522,8 @@ impl Executor {
                 search: self.search.as_ref(),
                 dialogue: self.dialogue.as_ref(),
                 fingerprint: self.fingerprint.as_ref(),
+                tools: self.tools.as_ref(),
+                exploration_router: exploration_router.as_deref(),
                 ctx,
                 paths,
                 used_materials: &used_materials,
@@ -589,6 +632,24 @@ impl Executor {
                     force_cancelled(outcome, log, "快照写入期间收到取消请求");
                     return None;
                 }
+                if err.code == "snapshot_too_large" {
+                    // Large workspaces (e.g. VM disk images) exceed the snapshot
+                    // budget. Keep the task result instead of turning it into a
+                    // false failure; only recovery via snapshot is unavailable.
+                    log.line("[snapshot] 工作区超过快照大小上限，跳过快照（原任务结果保留）");
+                    outcome.unknown.push(
+                        "快照未生成：工作区超过快照大小上限，无法从该次运行恢复；结果仍已保留"
+                            .to_string(),
+                    );
+                    tracing::info!(
+                        problem_id = %ctx.problem.id,
+                        task_id = %ctx.task.id,
+                        attempt_id = %ctx.attempt.id,
+                        code = %err.code,
+                        "workspace exceeds snapshot size limit; skipping snapshot and keeping result"
+                    );
+                    return None;
+                }
                 let previous_status = outcome.status;
                 let previous_summary = outcome.summary.clone();
                 let previous_error = outcome.error.take();
@@ -635,6 +696,7 @@ impl Executor {
     ) -> AppResult<FinalizeResult> {
         let status = outcome.status;
         let external_calls = outcome.external_calls;
+        let usage = outcome.usage.clone();
         log.line(&format!("[finalize] 状态：{}", status.as_str()));
         log.line(&format!(
             "[finalize] 摘要：{}",
@@ -668,7 +730,7 @@ impl Executor {
             error: outcome.error,
             snapshot,
             report_id: None,
-            usage: None,
+            usage,
             external_calls,
         };
         match self.store.finalize_attempt(fin).await {

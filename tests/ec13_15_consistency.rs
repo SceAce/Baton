@@ -518,6 +518,7 @@ async fn ec14_fingerprint_search_and_dialogue_share_one_source() {
             api_key: None,
             timeout_secs: 10,
             max_results: 5,
+            ..SearchConfig::default()
         };
         cfg.dialogue = DialogueConfig {
             base_url: Some(mock_base.clone()),

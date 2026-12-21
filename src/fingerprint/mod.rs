@@ -1,7 +1,7 @@
 //! F — Fingerprint module.
 //!
 //! Matches one material version against the local CTF knowledge base and returns
-//! explainable candidate references. Two backends are supported:
+//! explainable candidate references. Three backends are supported:
 //!
 //! * `local` — deterministic keyword/phrase scoring over filename, probe
 //!   metadata (`kind`) and (local-only) text content (`local-keyword`).
@@ -9,50 +9,203 @@
 //!   (`embedding:<model>`). Outbound text is sanitized with
 //!   [`crate::privacy::sanitize_text`] and raw attachment text is only included
 //!   when the caller marked the material as shareable.
+//! * `local_model` — local embedding endpoint for the query only, with a
+//!   precomputed JSONL vector index (`local-model:<model>`). The local model may
+//!   read unshared `local_text` but still sanitizes it before embedding.
 //!
 //! A normal "nothing relevant" result is `NoMatch` with an empty candidate
 //! list. Configuration problems, timeouts and service/format errors are
-//! reported as their own statuses and never silently fall back to the local
-//! matcher.
+//! reported as their own statuses and never silently fall back to another
+//! backend.
 
 mod embedding;
 mod local;
+mod local_model;
 
 use crate::config::{FingerprintConfig, FingerprintMode};
+use crate::llm::{ModelRouter, Role, RouterErrorKind};
 use crate::types::{FingerprintInput, FingerprintResult, ModuleStatus, SharePolicy};
+use std::fmt;
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Instant;
 
-pub struct FingerprintService {
+struct FingerprintInner {
     config: FingerprintConfig,
+    router: Option<Arc<ModelRouter>>,
     client: Option<reqwest::Client>,
+    index_cache: Arc<Mutex<Option<local_model::CachedIndex>>>,
+}
+
+fn non_empty(value: Option<&str>) -> Option<&str> {
+    value.map(str::trim).filter(|value| !value.is_empty())
+}
+
+fn build_inner(config: &FingerprintConfig, router: Option<Arc<ModelRouter>>) -> FingerprintInner {
+    let client = if config.mode == FingerprintMode::Embedding {
+        reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .ok()
+    } else {
+        None
+    };
+    FingerprintInner {
+        config: config.clone(),
+        router,
+        client,
+        index_cache: Arc::new(Mutex::new(None)),
+    }
+}
+
+/// Fill embedding endpoint fields from the router's `embedding` role when the
+/// fingerprint config does not carry explicit values.
+fn effective_embedding_config(
+    config: &FingerprintConfig,
+    router: &Option<Arc<ModelRouter>>,
+) -> FingerprintConfig {
+    let mut effective = config.clone();
+    if matches!(
+        effective.mode,
+        FingerprintMode::Embedding | FingerprintMode::LocalModel
+    ) {
+        let needs_fields = non_empty(effective.base_url.as_deref()).is_none()
+            || non_empty(effective.model.as_deref()).is_none()
+            || (non_empty(effective.api_key.as_deref()).is_none()
+                && non_empty(effective.api_key_env.as_deref()).is_none());
+        if needs_fields {
+            if let Some(router) = router {
+                if let Ok(target) = router.resolve_role(Role::Embedding) {
+                    if let Some(member) = target.members.first() {
+                        if non_empty(effective.base_url.as_deref()).is_none() {
+                            effective.base_url = Some(member.provider.base_url.clone());
+                        }
+                        if non_empty(effective.model.as_deref()).is_none() {
+                            effective.model = Some(member.model.model.clone());
+                        }
+                        if non_empty(effective.api_key.as_deref()).is_none()
+                            && non_empty(effective.api_key_env.as_deref()).is_none()
+                        {
+                            effective.api_key = member.provider.api_key.clone();
+                            effective.api_key_env = member.provider.api_key_env.clone();
+                        }
+                    }
+                }
+            }
+        }
+    }
+    effective
+}
+
+/// Whether the router's `embedding` role resolves to the same endpoint/model
+/// as the effective fingerprint config. Used to attach configured pricing
+/// without changing the selected backend's HTTP behavior.
+fn router_matches_embedding(router: &ModelRouter, config: &FingerprintConfig) -> bool {
+    let Ok(target) = router.resolve_role(Role::Embedding) else {
+        return false;
+    };
+    let Some(member) = target.members.first() else {
+        return false;
+    };
+    let same_model = member.model.model.trim() == config.model.as_deref().unwrap_or("").trim();
+    let same_base = member.provider.base_url.trim().trim_end_matches('/')
+        == config
+            .base_url
+            .as_deref()
+            .unwrap_or("")
+            .trim()
+            .trim_end_matches('/');
+    same_model && same_base
+}
+
+fn embedding_costs(router: &Option<Arc<ModelRouter>>, config: &FingerprintConfig) -> (f64, f64) {
+    let Some(router) = router else {
+        return (0.0, 0.0);
+    };
+    if !router_matches_embedding(router, config) {
+        return (0.0, 0.0);
+    }
+    router
+        .resolve_role(Role::Embedding)
+        .ok()
+        .and_then(|target| target.members.first().cloned())
+        .map(|member| {
+            (
+                member.model.input_cost_per_1k,
+                member.model.output_cost_per_1k,
+            )
+        })
+        .unwrap_or((0.0, 0.0))
+}
+
+type FingerprintSnapshot = (
+    FingerprintConfig,
+    Option<Arc<ModelRouter>>,
+    Option<reqwest::Client>,
+    Arc<Mutex<Option<local_model::CachedIndex>>>,
+);
+
+/// Fingerprint service with hot-reconfigurable configuration and an in-memory
+/// index cache for `local_model` mode.
+#[derive(Clone)]
+pub struct FingerprintService {
+    inner: Arc<RwLock<FingerprintInner>>,
+}
+
+impl fmt::Debug for FingerprintService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let inner = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        f.debug_struct("FingerprintService")
+            .field("config", &inner.config)
+            .field("backend", &self.backend_name())
+            .finish()
+    }
 }
 
 impl FingerprintService {
-    /// Build a service from configuration. The embedding HTTP client is created
-    /// once (redirects disabled so shared content is never forwarded to another
-    /// host); failure to create it is reported when matching, not here.
+    /// Build a service from configuration. Redirects are disabled for the
+    /// embedding HTTP client so shared content is never forwarded elsewhere.
     pub fn new(config: &FingerprintConfig) -> Self {
-        let client = if config.mode == FingerprintMode::Embedding {
-            reqwest::Client::builder()
-                .redirect(reqwest::redirect::Policy::none())
-                .build()
-                .ok()
-        } else {
-            None
-        };
         Self {
-            config: config.clone(),
-            client,
+            inner: Arc::new(RwLock::new(build_inner(config, None))),
         }
+    }
+
+    /// Build a service that can resolve the `embedding` role from `router`.
+    pub fn with_router(config: &FingerprintConfig, router: Arc<ModelRouter>) -> Self {
+        Self {
+            inner: Arc::new(RwLock::new(build_inner(config, Some(router)))),
+        }
+    }
+
+    /// Hot-reconfigure the service; any cached index is cleared.
+    pub fn reconfigure(&self, config: &FingerprintConfig, router: Option<Arc<ModelRouter>>) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        *guard = build_inner(config, router);
+    }
+
+    fn snapshot(&self) -> FingerprintSnapshot {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let effective = effective_embedding_config(&guard.config, &guard.router);
+        (
+            effective,
+            guard.router.clone(),
+            guard.client.clone(),
+            guard.index_cache.clone(),
+        )
     }
 
     /// Identifier of the active backend, included in every result.
     pub fn backend_name(&self) -> String {
-        match self.config.mode {
+        let (config, _router, _client, _cache) = self.snapshot();
+        match config.mode {
             FingerprintMode::Local => "local-keyword".to_string(),
-            FingerprintMode::Embedding => match self.configured_model() {
+            FingerprintMode::Embedding => match non_empty(config.model.as_deref()) {
                 Some(model) => format!("embedding:{model}"),
                 None => "embedding:unconfigured".to_string(),
+            },
+            FingerprintMode::LocalModel => match non_empty(config.model.as_deref()) {
+                Some(model) => format!("local-model:{model}"),
+                None => "local-model:unconfigured".to_string(),
             },
             FingerprintMode::Unconfigured => "unconfigured".to_string(),
         }
@@ -62,39 +215,130 @@ impl FingerprintService {
     ///
     /// Local matching needs no external configuration; a missing custom KB is
     /// reported as an `Error` result from [`Self::match_material`]. Embedding
-    /// mode requires both `base_url` and `model`; an API key is optional.
+    /// and local-model modes require `base_url` and `model`; an API key is
+    /// optional.
     pub fn is_configured(&self) -> bool {
-        match self.config.mode {
+        let (config, _router, _client, _cache) = self.snapshot();
+        match config.mode {
             FingerprintMode::Local => true,
-            FingerprintMode::Embedding => {
-                self.configured_base_url().is_some() && self.configured_model().is_some()
+            FingerprintMode::Embedding | FingerprintMode::LocalModel => {
+                non_empty(config.base_url.as_deref()).is_some()
+                    && non_empty(config.model.as_deref()).is_some()
             }
             FingerprintMode::Unconfigured => false,
         }
     }
 
-    fn configured_base_url(&self) -> Option<&str> {
-        self.config
-            .base_url
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+    /// Lightweight configuration/connectivity probe used by
+    /// `POST /api/config/test` (`target = "fingerprint"`). It never mutates state
+    /// and never falls back to a different backend.
+    pub async fn test_connection(&self) -> Result<String, (ModuleStatus, String)> {
+        let (config, _router, _client, cache) = self.snapshot();
+        match config.mode {
+            FingerprintMode::Unconfigured => Err((
+                ModuleStatus::Unconfigured,
+                "指纹服务未配置（mode=unconfigured）".to_string(),
+            )),
+            FingerprintMode::Local => {
+                let entries = local::load_kb(&config).map_err(|error| {
+                    (ModuleStatus::Error, format!("无法加载指纹知识库：{error}"))
+                })?;
+                Ok(format!("本地指纹知识库可用（{} 条）", entries.len()))
+            }
+            FingerprintMode::Embedding | FingerprintMode::LocalModel => {
+                if !self.is_configured() {
+                    return Err((
+                        ModuleStatus::Unconfigured,
+                        "指纹服务未配置：需要同时配置 base_url 与 model".to_string(),
+                    ));
+                }
+                let expected_dimension = if config.mode == FingerprintMode::LocalModel {
+                    let index = local_model::cached_index(&config, &cache).map_err(|error| {
+                        (
+                            ModuleStatus::Error,
+                            format!("无法加载本地模型指纹索引：{error}"),
+                        )
+                    })?;
+                    let entries = local::load_kb(&config).map_err(|error| {
+                        (ModuleStatus::Error, format!("无法加载指纹知识库：{error}"))
+                    })?;
+                    let ids: std::collections::HashSet<&str> =
+                        entries.iter().map(|entry| entry.id.as_str()).collect();
+                    for item in &index.entries {
+                        if !ids.contains(item.kb_id.as_str()) {
+                            return Err((
+                                ModuleStatus::Error,
+                                format!("索引引用了不存在的知识库条目：{}", item.kb_id),
+                            ));
+                        }
+                    }
+                    if let Some(model) = non_empty(config.model.as_deref()) {
+                        local_model::validate_model_matches(&index.entries, model)
+                            .map_err(|error| (ModuleStatus::Error, error))?;
+                    }
+                    Some(index.dimension)
+                } else {
+                    None
+                };
+                let router = crate::llm::router_from_fingerprint_config(&config);
+                let inputs = vec!["baton fingerprint connectivity test".to_string()];
+                let result =
+                    router
+                        .embeddings(Role::Embedding, &inputs)
+                        .await
+                        .map_err(|error| {
+                            let status = match error.kind {
+                                RouterErrorKind::Unconfigured => ModuleStatus::Unconfigured,
+                                RouterErrorKind::Timeout { .. } => ModuleStatus::Timeout,
+                                _ => ModuleStatus::Error,
+                            };
+                            let message = match error.kind {
+                                RouterErrorKind::Timeout { timeout_secs } => {
+                                    format!("指纹嵌入服务请求超时（超过 {timeout_secs} 秒）")
+                                }
+                                RouterErrorKind::Unconfigured => {
+                                    format!("指纹嵌入服务未配置：{}", error.message)
+                                }
+                                _ => format!("指纹嵌入服务连接失败：{}", error.message),
+                            };
+                            (status, message)
+                        })?;
+                let dimension = result
+                    .vectors
+                    .first()
+                    .map(|vector| vector.len())
+                    .unwrap_or(0);
+                if dimension == 0 {
+                    return Err((ModuleStatus::Error, "指纹嵌入服务返回空向量".to_string()));
+                }
+                if let Some(expected) = expected_dimension {
+                    if expected != 0 && dimension != expected {
+                        return Err((
+                            ModuleStatus::Error,
+                            format!(
+                                "嵌入向量维度与索引不一致（查询 {dimension} 维，索引 {expected} 维）"
+                            ),
+                        ));
+                    }
+                }
+                let suffix = expected_dimension
+                    .map(|expected| format!("，索引 {expected} 维"))
+                    .unwrap_or_default();
+                Ok(format!("指纹嵌入服务连接正常（维度 {dimension}{suffix}）"))
+            }
+        }
     }
 
-    fn configured_model(&self) -> Option<&str> {
-        self.config
-            .model
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
+    /// Whether the active backend sends requests outside the process. Used by
+    /// the engine to enforce `max_cost_usd` before automatic report matching.
+    pub fn uses_external_backend(&self) -> bool {
+        matches!(
+            self.snapshot().0.mode,
+            FingerprintMode::Embedding | FingerprintMode::LocalModel
+        )
     }
 
     /// Match one material version against the knowledge base.
-    ///
-    /// `local_text` is only read by the local matcher. In embedding mode it is
-    /// included in the outbound query only when `input.share_allowed` is true,
-    /// and every outbound string is passed through
-    /// [`crate::privacy::sanitize_text`] with the supplied policy.
     pub async fn match_material(
         &self,
         input: &FingerprintInput,
@@ -102,8 +346,9 @@ impl FingerprintService {
     ) -> FingerprintResult {
         let started = Instant::now();
         let backend = self.backend_name();
-        let mut result = match self.config.mode {
-            FingerprintMode::Local => local::match_local(&self.config, input),
+        let (config, router, client, cache) = self.snapshot();
+        let mut result = match config.mode {
+            FingerprintMode::Local => local::match_local(&config, input),
             FingerprintMode::Embedding => {
                 if !self.is_configured() {
                     FingerprintResult::failure(
@@ -112,9 +357,18 @@ impl FingerprintService {
                         "指纹嵌入服务未配置：embedding 模式需要同时配置 base_url 与 model",
                     )
                 } else {
-                    match &self.client {
+                    match &client {
                         Some(client) => {
-                            embedding::match_embedding(&self.config, client, input, policy).await
+                            let (input_cost, output_cost) = embedding_costs(&router, &config);
+                            embedding::match_embedding(
+                                &config,
+                                client,
+                                input,
+                                policy,
+                                input_cost,
+                                output_cost,
+                            )
+                            .await
                         }
                         None => FingerprintResult::failure(
                             ModuleStatus::Error,
@@ -122,6 +376,93 @@ impl FingerprintService {
                             "无法初始化嵌入服务 HTTP 客户端",
                         ),
                     }
+                }
+            }
+            FingerprintMode::LocalModel => {
+                if !self.is_configured() {
+                    FingerprintResult::failure(
+                        ModuleStatus::Unconfigured,
+                        &backend,
+                        "本地模型指纹未配置：local_model 模式需要同时配置 base_url 与 model",
+                    )
+                } else {
+                    local_model::match_local_model(
+                        &config,
+                        router.as_deref(),
+                        input,
+                        policy,
+                        &cache,
+                    )
+                    .await
+                }
+            }
+            FingerprintMode::Unconfigured => FingerprintResult::failure(
+                ModuleStatus::Unconfigured,
+                &backend,
+                "指纹服务未配置（mode=unconfigured）",
+            ),
+        };
+        result.backend = backend;
+        result.duration_ms = started.elapsed().as_millis() as u64;
+        result
+    }
+
+    /// Match free text (for example an executor report) against the knowledge
+    /// base. Backend selection, thresholds, candidate limits, status semantics,
+    /// privacy sanitization and error mapping mirror [`Self::match_material`];
+    /// candidates carry no `material_version_id` because report text is not a
+    /// material version. No backend silently falls back to another one.
+    pub async fn match_text(&self, text: &str, policy: &SharePolicy) -> FingerprintResult {
+        let started = Instant::now();
+        let backend = self.backend_name();
+        let (config, router, client, cache) = self.snapshot();
+        let mut result = match config.mode {
+            FingerprintMode::Local => local::match_text_local(&config, text),
+            FingerprintMode::Embedding => {
+                if !self.is_configured() {
+                    FingerprintResult::failure(
+                        ModuleStatus::Unconfigured,
+                        &backend,
+                        "指纹嵌入服务未配置：embedding 模式需要同时配置 base_url 与 model",
+                    )
+                } else {
+                    match &client {
+                        Some(client) => {
+                            let (input_cost, output_cost) = embedding_costs(&router, &config);
+                            embedding::match_embedding_text(
+                                &config,
+                                client,
+                                text,
+                                policy,
+                                input_cost,
+                                output_cost,
+                            )
+                            .await
+                        }
+                        None => FingerprintResult::failure(
+                            ModuleStatus::Error,
+                            &backend,
+                            "无法初始化嵌入服务 HTTP 客户端",
+                        ),
+                    }
+                }
+            }
+            FingerprintMode::LocalModel => {
+                if !self.is_configured() {
+                    FingerprintResult::failure(
+                        ModuleStatus::Unconfigured,
+                        &backend,
+                        "本地模型指纹未配置：local_model 模式需要同时配置 base_url 与 model",
+                    )
+                } else {
+                    local_model::match_local_model_text(
+                        &config,
+                        router.as_deref(),
+                        text,
+                        policy,
+                        &cache,
+                    )
+                    .await
                 }
             }
             FingerprintMode::Unconfigured => FingerprintResult::failure(

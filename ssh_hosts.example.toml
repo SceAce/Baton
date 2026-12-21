@@ -1,0 +1,45 @@
+# Baton SSH 主机与本地 sudo 凭据示例配置
+# 通常放在 ~/.config/baton/ssh_hosts.toml（与主配置 config.toml 同目录，权限 0600）；
+# 可通过环境变量 BATON_SSH_HOSTS_CONFIG 覆盖路径。
+# 密码/口令/sudo 密码均为只写字段：API 只返回 *_configured 布尔值，导出与错误体不包含明文。
+# SSH 客户端可用 BATON_SSH_BIN 覆盖（默认优先 /usr/bin/ssh，否则 PATH 中的 ssh）。
+# 完整字段说明见 docs/TOOLS.md。
+
+[local]
+# 本机 use_sudo=true 的 CLI 工具通过 `sudo -S -p '' sh -c '<cmd>'`
+# 从 stdin 读取此密码；未配置时本地 sudo 工具会在启动 sudo 前明确失败。
+# sudo_password = "replace-me"
+
+# 主机 ID 需匹配 ^[a-z][a-z0-9_-]{0,47}$；保留名 local 专用于本机 sudo，不能用作主机 ID。
+# workdir：远程 CLI 与 ssh_stdio MCP 的工作目录，默认 /tmp/baton-work；
+#          执行形式为 mkdir -p <workdir> && cd <workdir> && <cmd>。
+# strict_host_key_checking：accept-new（默认，首次自动接受新主机密钥）| yes（严格）| no（不校验，不推荐）。
+[hosts.devbox]
+title = "Devbox"
+host = "192.168.1.20"
+port = 22
+user = "ctf"
+auth = "password"                 # "password" | "key"
+# password = "replace-me"          # auth=password 时使用（write-only）；
+#                                  # 允许留空保存，但测试/执行会在启动 ssh 前报“未配置密码”
+# auth = "key"                     # 私钥认证时需提供 private_key_path（支持 ~/ 展开）
+# private_key_path = "~/.ssh/id_ed25519"
+# key_passphrase = "replace-me"    # 可选（write-only）；未配置时使用 BatchMode=yes
+# sudo_password = "replace-me"     # 可选（write-only）；远程 use_sudo 时优先使用，缺省回退 password
+workdir = "/tmp/baton-work"
+strict_host_key_checking = "accept-new"
+enabled = true
+
+# 私钥认证示例（占位；请按实际私钥路径与主机修改后启用）
+[hosts.keybox]
+title = "Keybox"
+host = "192.168.1.21"
+port = 22
+user = "ctf"
+auth = "key"
+private_key_path = "~/.ssh/id_ed25519"
+# key_passphrase = "replace-me"    # 可选（write-only）
+# sudo_password = "replace-me"     # 可选（write-only）
+workdir = "/tmp/baton-work"
+strict_host_key_checking = "yes"
+enabled = false

@@ -20,6 +20,9 @@ struct Cli {
     /// 数据目录（默认 ./baton-data，可用 BATON_DATA_DIR 配置）
     #[arg(long)]
     data_dir: Option<PathBuf>,
+    /// TOML 配置文件路径（默认 ~/.config/baton/config.toml，可用 BATON_CONFIG 覆盖）
+    #[arg(long, value_name = "PATH")]
+    config: Option<PathBuf>,
     /// 显式启用离线确定性 Mock 主决策模型（真实模式绝不静默回退）
     #[arg(long)]
     mock: bool,
@@ -90,7 +93,13 @@ async fn main() {
         std::process::exit(code);
     }
 
-    let mut config = AppConfig::from_env();
+    let mut config = match AppConfig::try_load(cli.config) {
+        Ok(config) => config,
+        Err(err) => {
+            eprintln!("加载配置失败：{err}");
+            std::process::exit(1);
+        }
+    };
     if let Some(bind) = cli.bind {
         config.bind = bind;
     }
@@ -120,11 +129,12 @@ async fn main() {
                 .unwrap_or_else(|_| config.bind.parse().unwrap());
             println!("Baton V1 已启动：http://{addr}");
             println!("数据目录：{}", config.data_dir.display());
+            println!("配置文件：{}", config.config_file_path().display());
             println!(
                 "模块模式：workflow={workflow_mode} fingerprint={fingerprint_mode} search={search_mode} dialogue={dialogue_mode}"
             );
             if !config.workflow.is_configured() {
-                println!("提示：主决策模型未配置。可设置 BATON_WORKFLOW_* 环境变量，或显式使用 --mock 运行离线演示。");
+                println!("提示：主决策模型未配置。可编辑配置文件、设置 BATON_WORKFLOW_* 环境变量，或显式使用 --mock 运行离线演示。");
             }
             let serve_result = axum::serve(listener, app)
                 .with_graceful_shutdown(shutdown_signal())

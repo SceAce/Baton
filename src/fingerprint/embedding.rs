@@ -15,7 +15,8 @@ use super::local::{load_kb, KbEntry};
 use crate::config::FingerprintConfig;
 use crate::privacy::sanitize_text;
 use crate::types::{
-    FingerprintCandidate, FingerprintInput, FingerprintResult, ModuleStatus, SharePolicy,
+    FingerprintCandidate, FingerprintInput, FingerprintResult, ModelUsage, ModuleStatus,
+    SharePolicy,
 };
 use crate::util;
 use serde_json::{json, Value};
@@ -316,14 +317,115 @@ fn sort_and_truncate(
     candidates
 }
 
-/// Embedding backend entry point. The caller has already checked that
-/// `base_url` and `model` are present; this function never falls back to the
-/// local matcher.
+fn mark_http(mut result: FingerprintResult) -> FingerprintResult {
+    result.external_calls = 1;
+    result
+}
+
+fn usage_from_response(
+    bytes: &[u8],
+    model: &str,
+    input_cost_per_1k: f64,
+    output_cost_per_1k: f64,
+) -> Option<ModelUsage> {
+    let root: Value = serde_json::from_slice(bytes).ok()?;
+    let usage = root.get("usage")?.as_object()?;
+    let prompt = usage
+        .get("prompt_tokens")
+        .and_then(Value::as_u64)
+        .or_else(|| usage.get("total_tokens").and_then(Value::as_u64));
+    let completion = usage.get("completion_tokens").and_then(Value::as_u64);
+    if prompt.is_none() && completion.is_none() {
+        return None;
+    }
+    let cost = crate::llm::compute_cost(
+        prompt.unwrap_or(0),
+        completion.unwrap_or(0),
+        input_cost_per_1k,
+        output_cost_per_1k,
+    );
+    Some(ModelUsage {
+        provider: Some("embedding".to_string()),
+        model: Some(model.to_string()),
+        role: Some("embedding".to_string()),
+        prompt_tokens: prompt,
+        completion_tokens: completion,
+        cost_usd: cost,
+        calls: 1,
+        ..ModelUsage::default()
+    })
+}
+
+/// Sanitize and truncate free text (for example an executor report) before it
+/// is used as an embedding query. Sanitization happens *before* truncation so
+/// a secret cannot survive by being cut at the boundary.
+pub(super) fn sanitize_query_text(policy: &SharePolicy, text: &str) -> String {
+    let sanitized = sanitize_text(policy, text);
+    if sanitized.chars().count() <= MAX_LOCAL_TEXT_CHARS {
+        return sanitized;
+    }
+    let mut out: String = sanitized
+        .chars()
+        .take(MAX_LOCAL_TEXT_CHARS.saturating_sub(1))
+        .collect();
+    out.push('…');
+    out
+}
+
+/// Embedding backend entry point for one material. The caller has already
+/// checked that `base_url` and `model` are present; this function never falls
+/// back to the local matcher.
 pub(super) async fn match_embedding(
     config: &FingerprintConfig,
     client: &reqwest::Client,
     input: &FingerprintInput,
     policy: &SharePolicy,
+    input_cost_per_1k: f64,
+    output_cost_per_1k: f64,
+) -> FingerprintResult {
+    let query_text = build_query_text(input, policy);
+    match_embedding_query(
+        config,
+        client,
+        query_text,
+        Some(input.material_id.as_str()),
+        policy,
+        input_cost_per_1k,
+        output_cost_per_1k,
+    )
+    .await
+}
+
+/// Embedding backend entry point for free text (executor report fingerprint).
+pub(super) async fn match_embedding_text(
+    config: &FingerprintConfig,
+    client: &reqwest::Client,
+    text: &str,
+    policy: &SharePolicy,
+    input_cost_per_1k: f64,
+    output_cost_per_1k: f64,
+) -> FingerprintResult {
+    let query_text = sanitize_query_text(policy, text);
+    match_embedding_query(
+        config,
+        client,
+        query_text,
+        None,
+        policy,
+        input_cost_per_1k,
+        output_cost_per_1k,
+    )
+    .await
+}
+
+async fn match_embedding_query(
+    config: &FingerprintConfig,
+    client: &reqwest::Client,
+    query_text: String,
+    material_version_id: Option<&str>,
+    policy: &SharePolicy,
+    input_cost_per_1k: f64,
+    output_cost_per_1k: f64,
 ) -> FingerprintResult {
     let model = config.model.as_deref().unwrap_or("").trim();
     let backend = if model.is_empty() {
@@ -338,6 +440,17 @@ pub(super) async fn match_embedding(
             &backend,
             "指纹嵌入服务未配置：embedding 模式需要同时配置 base_url 与 model",
         );
+    }
+    if query_text.trim().is_empty() {
+        return FingerprintResult {
+            status: ModuleStatus::NoMatch,
+            candidates: Vec::new(),
+            backend,
+            error: None,
+            duration_ms: 0,
+            usage: None,
+            external_calls: 0,
+        };
     }
 
     let endpoint = match normalize_embeddings_url(base_url) {
@@ -363,7 +476,7 @@ pub(super) async fn match_embedding(
 
     // Batch: query first, then one text per KB entry in file order.
     let mut inputs: Vec<String> = Vec::with_capacity(entries.len() + 1);
-    inputs.push(build_query_text(input, policy));
+    inputs.push(query_text);
     for entry in &entries {
         inputs.push(kb_embedding_text(entry, policy));
     }
@@ -379,12 +492,7 @@ pub(super) async fn match_embedding(
         .post(&endpoint)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
         .body(body);
-    if let Some(api_key) = config
-        .api_key
-        .as_deref()
-        .map(str::trim)
-        .filter(|key| !key.is_empty())
-    {
+    if let Some(api_key) = config.resolved_api_key() {
         request = request.header(reqwest::header::AUTHORIZATION, format!("Bearer {api_key}"));
     }
 
@@ -400,43 +508,55 @@ pub(super) async fn match_embedding(
 
     let response_bytes = match tokio::time::timeout(Duration::from_secs(timeout_secs), send).await {
         Err(_) => {
-            return FingerprintResult::failure(
+            return mark_http(FingerprintResult::failure(
                 ModuleStatus::Timeout,
                 &backend,
                 format!("嵌入服务请求超时（{timeout_secs} 秒）"),
-            );
+            ));
         }
         Ok(Err(EmbedFailure::Http(code))) => {
-            return FingerprintResult::failure(
+            return mark_http(FingerprintResult::failure(
                 ModuleStatus::Error,
                 &backend,
                 format!("嵌入服务返回错误状态 HTTP {code}"),
-            );
+            ));
         }
         Ok(Err(EmbedFailure::Network(error))) => {
             // Never include reqwest's Display output: it may echo the URL or
             // other request details.
             if error.is_timeout() {
-                return FingerprintResult::failure(
+                return mark_http(FingerprintResult::failure(
                     ModuleStatus::Timeout,
                     &backend,
                     "嵌入服务请求超时",
-                );
+                ));
             }
             let message = if error.is_connect() {
                 "无法连接嵌入服务（网络错误）"
             } else {
                 "嵌入服务请求失败（网络错误）"
             };
-            return FingerprintResult::failure(ModuleStatus::Error, &backend, message);
+            return mark_http(FingerprintResult::failure(
+                ModuleStatus::Error,
+                &backend,
+                message,
+            ));
         }
         Ok(Ok(bytes)) => bytes,
     };
 
+    let usage = usage_from_response(
+        &response_bytes,
+        model,
+        input_cost_per_1k,
+        output_cost_per_1k,
+    );
     let vectors = match parse_embeddings(&response_bytes, expected) {
         Ok(vectors) => vectors,
         Err(message) => {
-            return FingerprintResult::failure(ModuleStatus::Error, &backend, message);
+            let mut result = FingerprintResult::failure(ModuleStatus::Error, &backend, message);
+            result.usage = usage;
+            return mark_http(result);
         }
     };
 
@@ -453,7 +573,7 @@ pub(super) async fn match_embedding(
             score,
             source: entry.source.clone(),
             excerpt: entry.excerpt.clone(),
-            material_version_id: Some(input.material_id.clone()),
+            material_version_id: material_version_id.map(str::to_string),
             matched_fields: vec!["embedding".to_string()],
         });
     }
@@ -469,5 +589,7 @@ pub(super) async fn match_embedding(
         backend,
         error: None,
         duration_ms: 0,
+        usage,
+        external_calls: 1,
     }
 }

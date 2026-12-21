@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS problems (
   input_revision INTEGER NOT NULL DEFAULT 1,
   decided_revision INTEGER NOT NULL DEFAULT 0,
   retry_granted INTEGER NOT NULL DEFAULT 0,
+  model_retry_count INTEGER NOT NULL DEFAULT 0,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   last_event_seq INTEGER NOT NULL DEFAULT 0,
@@ -404,6 +405,30 @@ fn problem_limit_reached_tx(tx: &Transaction<'_>, problem_id: &str) -> AppResult
     Ok(cost_reached || time_reached)
 }
 
+/// Bring an existing `baton.db` up to the current schema without losing data.
+///
+/// `CREATE TABLE IF NOT EXISTS` cannot add columns to an existing table, so
+/// additive columns are checked with `PRAGMA table_info` and added with
+/// `ALTER TABLE`. Each migration is idempotent and safe across restarts.
+fn migrate_problem_columns(conn: &Connection) -> AppResult<()> {
+    let columns: Vec<String> = {
+        let mut stmt = conn.prepare("PRAGMA table_info(problems)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out
+    };
+    if !columns.iter().any(|name| name == "model_retry_count") {
+        conn.execute(
+            "ALTER TABLE problems ADD COLUMN model_retry_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
 impl Store {
     pub fn open(data_dir: &Path, event_retention: Option<usize>) -> AppResult<Arc<Self>> {
         std::fs::create_dir_all(data_dir)?;
@@ -414,6 +439,7 @@ impl Store {
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.busy_timeout(std::time::Duration::from_secs(5))?;
         conn.execute_batch(SCHEMA)?;
+        migrate_problem_columns(&conn)?;
         let (event_tx, _) = broadcast::channel(1024);
         Ok(Arc::new(Self {
             conn: Mutex::new(conn),
@@ -608,6 +634,26 @@ impl Store {
                 out.push(row?);
             }
             Ok(out)
+        })
+        .await
+    }
+
+    /// Number of automatic model-failure retries consumed since the last
+    /// successful commit or explicit human action. Persisted in `problems`
+    /// so retry exhaustion still pauses for the human after a restart.
+    pub async fn model_retry_count(&self, problem_id: &str) -> AppResult<i64> {
+        let pid = problem_id.to_string();
+        self.read(move |conn| {
+            let count: Option<i64> = conn
+                .query_row(
+                    "SELECT model_retry_count FROM problems WHERE id=?1",
+                    params![pid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            count
+                .map(|value| value.max(0))
+                .ok_or_else(|| AppError::not_found("problem_not_found", "题目不存在"))
         })
         .await
     }
@@ -878,6 +924,59 @@ impl Store {
         .await
     }
 
+    /// Insert an automatic report fingerprint unless one already exists for
+    /// the same problem + attempt. Returns `true` when a new row was written.
+    pub async fn add_report_fingerprint_if_absent(&self, fp: &FingerprintView) -> AppResult<bool> {
+        let fp = fp.clone();
+        self.with_tx(move |tx| {
+            let exists: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM fingerprints WHERE problem_id=?1 AND kind='report' AND attempt_id IS ?2",
+                params![fp.problem_id, fp.attempt_id],
+                |r| r.get(0),
+            )?;
+            if exists > 0 {
+                return Ok(false);
+            }
+            tx.execute(
+                "INSERT INTO fingerprints(id, problem_id, material_id, kind, task_id, attempt_id, status, backend, candidates_json, error, query_json, created_at)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12)",
+                params![
+                    fp.id,
+                    fp.problem_id,
+                    fp.material_id,
+                    fp.kind,
+                    fp.task_id,
+                    fp.attempt_id,
+                    fp.status.as_str(),
+                    fp.backend,
+                    serde_json::to_string(&fp.candidates).unwrap_or_else(|_| "[]".into()),
+                    fp.error,
+                    Value::Null.to_string(),
+                    fp.created_at,
+                ],
+            )?;
+            Ok(true)
+        })
+        .await
+    }
+
+    /// Record usage/cost/external calls for work performed outside a task
+    /// attempt (for example initial fingerprints computed during upload).
+    pub async fn record_usage(
+        &self,
+        problem_id: &str,
+        usage: Option<&ModelUsage>,
+        external_calls: u64,
+    ) -> AppResult<()> {
+        let pid = problem_id.to_string();
+        let usage = usage.cloned();
+        self.with_tx(move |tx| {
+            let now = now_rfc3339();
+            add_usage_tx(tx, &pid, usage.as_ref(), external_calls, &now)
+        })
+        .await
+    }
+
     // ------------------------------------------------------------------
     // Snapshots
     // ------------------------------------------------------------------
@@ -957,61 +1056,87 @@ impl Store {
         problem_id: &str,
         capabilities: CapabilitiesView,
     ) -> AppResult<ProblemState> {
+        self.load_state_with_record(problem_id, capabilities)
+            .await?
+            .map(|(_record, state)| state)
+            .ok_or_else(|| AppError::not_found("problem_not_found", "题目不存在"))
+    }
+
+    /// Atomically load a problem record together with its full state snapshot
+    /// from one connection lock. Decision rounds use this so the captured
+    /// `input_revision` always matches the reports/messages/materials in the
+    /// context (no new input can slip between the two reads).
+    pub async fn load_state_with_record(
+        &self,
+        problem_id: &str,
+        capabilities: CapabilitiesView,
+    ) -> AppResult<Option<(ProblemRecord, ProblemState)>> {
         let pid = problem_id.to_string();
-        let Some(record) = self.get_problem_record(problem_id).await? else {
-            return Err(AppError::not_found("problem_not_found", "题目不存在"));
-        };
-        let data = self.read(move |conn| load_problem_data(conn, &pid)).await?;
-        let now = now_rfc3339();
-        let budget = build_budget_view(&record, &now);
-        let missing_materials = build_missing_groups(problem_id, &data);
-        let candidates = build_candidate_views(problem_id, &data);
-        let tasks = build_task_views(&data);
-        let conflicts = build_conflict_views(&data);
-        let sources = build_source_references(&data);
-        let progress = build_progress(&data, &candidates, &tasks);
-        let problem_view = ProblemView {
-            id: record.id.clone(),
-            title: record.title.clone(),
-            target: record.target.clone(),
-            target_revision: record.target_revision,
-            status: record.status,
-            control_version: record.control_version,
-            control_epoch: record.control_epoch,
-            waiting_reason: record.waiting.clone(),
-            outcome: record.outcome,
-            completion: record.completion.clone(),
-            private_markers: record.private_markers.clone(),
-            created_at: record.created_at.clone(),
-            updated_at: record.updated_at.clone(),
-        };
-        Ok(ProblemState {
-            problem: problem_view,
-            materials: data.materials,
-            fingerprints: data.fingerprints,
-            tasks,
-            reports: data.reports,
-            candidates,
-            conclusions: data.conclusions,
-            messages: data.messages,
-            runs: data.runs,
-            snapshots: data.snapshots,
-            missing_materials,
-            conflicts,
-            sources,
-            state: FactStateView {
-                facts: record.state.facts.clone(),
-                assumptions: record.state.assumptions.clone(),
-                excluded: record.state.excluded.clone(),
-            },
-            usage: record.usage.clone(),
-            budget,
-            progress,
-            capabilities,
-            last_event_seq: record.last_event_seq,
-            min_event_seq: record.min_event_seq,
-            server_time: now,
+        self.read(move |conn| {
+            let record = conn
+                .query_row(
+                    "SELECT * FROM problems WHERE id=?1",
+                    params![pid],
+                    problem_from_row,
+                )
+                .optional()?;
+            let Some(record) = record else {
+                return Ok(None);
+            };
+            let data = load_problem_data(conn, &pid)?;
+            let now = now_rfc3339();
+            let budget = build_budget_view(&record, &now);
+            let missing_materials = build_missing_groups(&pid, &data);
+            let candidates = build_candidate_views(&pid, &data);
+            let tasks = build_task_views(&data);
+            let conflicts = build_conflict_views(&data);
+            let sources = build_source_references(&data);
+            let progress = build_progress(&data, &candidates, &tasks);
+            let problem_view = ProblemView {
+                id: record.id.clone(),
+                title: record.title.clone(),
+                target: record.target.clone(),
+                target_revision: record.target_revision,
+                status: record.status,
+                control_version: record.control_version,
+                control_epoch: record.control_epoch,
+                waiting_reason: record.waiting.clone(),
+                outcome: record.outcome,
+                completion: record.completion.clone(),
+                private_markers: record.private_markers.clone(),
+                created_at: record.created_at.clone(),
+                updated_at: record.updated_at.clone(),
+            };
+            let state = ProblemState {
+                problem: problem_view,
+                materials: data.materials,
+                fingerprints: data.fingerprints,
+                tasks,
+                reports: data.reports,
+                candidates,
+                conclusions: data.conclusions,
+                messages: data.messages,
+                runs: data.runs,
+                snapshots: data.snapshots,
+                missing_materials,
+                conflicts,
+                sources,
+                state: FactStateView {
+                    facts: record.state.facts.clone(),
+                    assumptions: record.state.assumptions.clone(),
+                    excluded: record.state.excluded.clone(),
+                },
+                usage: record.usage.clone(),
+                budget,
+                progress,
+                capabilities: capabilities.clone(),
+                last_event_seq: record.last_event_seq,
+                min_event_seq: record.min_event_seq,
+                server_time: now,
+            };
+            Ok(Some((record, state)))
         })
+        .await
     }
 
     pub async fn list_problem_summaries(&self) -> AppResult<Vec<ProblemSummaryView>> {
@@ -1886,7 +2011,7 @@ impl Store {
         self.read(move |conn| {
             let row = conn
                 .query_row(
-                    "SELECT status, input_revision, decided_revision, retry_granted, target_revision, control_version, control_epoch
+                    "SELECT status, input_revision, decided_revision, retry_granted, target_revision, control_version, control_epoch, model_retry_count
                      FROM problems WHERE id=?1",
                     params![pid],
                     |r| {
@@ -1898,11 +2023,12 @@ impl Store {
                             r.get::<_, i64>(4)?,
                             r.get::<_, i64>(5)?,
                             r.get::<_, i64>(6)?,
+                            r.get::<_, i64>(7)?,
                         ))
                     },
                 )
                 .optional()?;
-            let Some((status_s, input_revision, decided_revision, retry_granted, target_revision, control_version, control_epoch)) = row else {
+            let Some((status_s, input_revision, decided_revision, retry_granted, target_revision, control_version, control_epoch, model_retry_count)) = row else {
                 return Ok(None);
             };
             let mut pending_reports = Vec::new();
@@ -1958,6 +2084,7 @@ impl Store {
                 input_revision,
                 decided_revision,
                 retry_granted,
+                model_retry_count: model_retry_count.max(0),
                 target_revision,
                 control_version,
                 control_epoch,
@@ -2234,6 +2361,7 @@ pub fn parse_task_kind(s: &str) -> Option<TaskKind> {
         "search" => TaskKind::Search,
         "fingerprint" => TaskKind::Fingerprint,
         "dialogue" => TaskKind::Dialogue,
+        "custom" => TaskKind::Custom,
         _ => return None,
     })
 }
@@ -2531,12 +2659,18 @@ fn load_problem_data(conn: &Connection, problem_id: &str) -> AppResult<LoadedDat
     let mut runs = Vec::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT id, problem_id, round_no, status, mode, target_revision, input_revision, report_ids_json, message_ids_json, error_code, error_message, started_at, finished_at
+            "SELECT id, problem_id, round_no, status, mode, target_revision, input_revision, report_ids_json, message_ids_json, error_code, error_message, started_at, finished_at, usage_json
              FROM decision_runs WHERE problem_id=?1 ORDER BY round_no ASC",
         )?;
         let rows = stmt.query_map(params![problem_id], |r| {
             let report_ids: String = r.get(7)?;
             let message_ids: String = r.get(8)?;
+            let usage_json: Option<String> = r.get(13)?;
+            let attempts = usage_json
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<ModelUsage>(raw).ok())
+                .map(|usage| usage.attempts)
+                .unwrap_or_default();
             Ok(DecisionRunView {
                 id: r.get(0)?,
                 problem_id: r.get(1)?,
@@ -2549,6 +2683,7 @@ fn load_problem_data(conn: &Connection, problem_id: &str) -> AppResult<LoadedDat
                 message_ids: serde_json::from_str(&message_ids).unwrap_or_default(),
                 error_code: r.get(9)?,
                 error_message: r.get(10)?,
+                attempts,
                 started_at: r.get(11)?,
                 finished_at: r.get(12)?,
             })
@@ -2928,6 +3063,7 @@ pub struct CoordinatorSnapshot {
     pub input_revision: i64,
     pub decided_revision: i64,
     pub retry_granted: bool,
+    pub model_retry_count: i64,
     pub target_revision: i64,
     pub control_version: i64,
     pub control_epoch: i64,
@@ -3053,6 +3189,59 @@ fn material_from_row(r: &Row<'_>) -> rusqlite::Result<MaterialView> {
         probe: serde_json::from_str(&probe_json).unwrap_or_default(),
         created_at: r.get(11)?,
     })
+}
+
+/// Merge one usage record into `problems.usage_json` (preserving the existing
+/// token schema and any unknown fields), accumulate cost and external calls.
+pub(crate) fn add_usage_tx(
+    tx: &Transaction<'_>,
+    problem_id: &str,
+    usage: Option<&ModelUsage>,
+    external_calls: u64,
+    now: &str,
+) -> AppResult<()> {
+    let old_json: String = tx.query_row(
+        "SELECT usage_json FROM problems WHERE id=?1",
+        params![problem_id],
+        |r| r.get(0),
+    )?;
+    let mut map = match serde_json::from_str::<Value>(&old_json) {
+        Ok(Value::Object(map)) => map,
+        _ => serde_json::Map::new(),
+    };
+    if let Some(usage) = usage {
+        let old_prompt = map
+            .get("prompt_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let old_completion = map
+            .get("completion_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        map.insert(
+            "prompt_tokens".to_string(),
+            json!(old_prompt.saturating_add(usage.prompt_tokens.unwrap_or(0))),
+        );
+        map.insert(
+            "completion_tokens".to_string(),
+            json!(old_completion.saturating_add(usage.completion_tokens.unwrap_or(0))),
+        );
+    }
+    let cost = usage
+        .map(|u| u.cost_usd)
+        .filter(|cost| cost.is_finite() && *cost > 0.0)
+        .unwrap_or(0.0);
+    tx.execute(
+        "UPDATE problems SET usage_json=?1, cost_spent_usd=cost_spent_usd+?2, external_calls=external_calls+?3, updated_at=?4 WHERE id=?5",
+        params![
+            Value::Object(map).to_string(),
+            cost,
+            external_calls as i64,
+            now,
+            problem_id,
+        ],
+    )?;
+    Ok(())
 }
 
 fn finalize_attempt_tx(
@@ -3187,22 +3376,18 @@ fn finalize_attempt_tx(
             params![fin.status.task_status().as_str(), now, fin.task_id],
         )?;
         tx.execute(
-            "UPDATE problems SET input_revision = input_revision + 1, usage_json = CASE WHEN ?1 IS NULL THEN usage_json ELSE ?1 END, cost_spent_usd = cost_spent_usd + ?2, external_calls = external_calls + ?3, updated_at = ?4 WHERE id = ?5",
-            params![
-                fin.usage
-                    .as_ref()
-                    .map(|u| {
-                        serde_json::to_string(&json!({
-                            "prompt_tokens": u.prompt_tokens.unwrap_or(0),
-                            "completion_tokens": u.completion_tokens.unwrap_or(0),
-                        }))
-                        .unwrap_or_else(|_| "{}".into())
-                    }),
-                fin.usage.as_ref().map(|u| u.cost_usd).unwrap_or(0.0),
-                fin.external_calls as i64,
-                now,
-                fin.problem_id,
-            ],
+            "UPDATE problems SET input_revision = input_revision + 1, updated_at=?1 WHERE id=?2",
+            params![now, fin.problem_id],
+        )?;
+        // Merge task usage with any existing (for example workflow) token
+        // usage instead of overwriting `usage_json`; accumulate cost and
+        // external calls monotonically.
+        add_usage_tx(
+            tx,
+            &fin.problem_id,
+            fin.usage.as_ref(),
+            fin.external_calls,
+            &now,
         )?;
     } else {
         tx.execute(
@@ -3369,6 +3554,14 @@ fn parse_claim_key_value(entry: &str) -> Option<(String, String)> {
     if key.len() < 2 || key.chars().count() > 48 {
         return None;
     }
+    // Structured claim keys start like identifiers (letters or `_`): this
+    // rejects JSON fragments (`"answer": ...`), numeric timestamps/ratios
+    // (`12: 34`) and ordinary prose with punctuation in the key.
+    let mut key_chars = key.chars();
+    let first = key_chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
     if !key
         .chars()
         .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.'))
@@ -3387,17 +3580,53 @@ fn parse_claim_key_value(entry: &str) -> Option<(String, String)> {
     if value.starts_with("http://") || value.starts_with("https://") {
         return None;
     }
+    // JSON fragments/objects are data snippets, not flat conclusions.
+    if value.starts_with('{') || value.starts_with('[') {
+        return None;
+    }
     Some((key, value.to_string()))
+}
+
+fn http_status_re() -> &'static regex::Regex {
+    static RE: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
+    RE.get_or_init(|| {
+        // Matches `HTTP/1.0 200 OK`, `HTTP/1.1 400 Bad Request`, `HTTP/2 204`
+        // and similar status lines, including ones embedded mid-line.
+        regex::Regex::new(r"(?i)\bHTTP/(?:1\.[01]|2(?:\.0)?|3)\s+\d{3}\b")
+            .expect("http status regex")
+    })
+}
+
+fn contains_http_status_line(line: &str) -> bool {
+    http_status_re().is_match(line)
 }
 
 /// Extract structured claims from a report known entry. Multi-line values (for
 /// example shell `stdout: answer=left` captures) are inspected line by line so
 /// two tasks that print contradictory `key=value` claims are flagged.
+///
+/// Raw HTTP responses (`curl -i` output, scripted requests, ...) are skipped
+/// from the status line through the blank line ending the header block, so
+/// per-request headers such as `content-length` are never mistaken for
+/// contradictory conclusions. Multiple responses in one entry are handled;
+/// body lines after the blank line are parsed normally.
 fn extract_report_claims(entry: &str) -> Vec<(String, String)> {
+    let normalized = entry.replace("\r\n", "\n").replace('\r', "\n");
     let mut out = Vec::new();
-    for line in entry.lines() {
-        let line = strip_shell_claim_line(line);
+    let mut in_http_headers = false;
+    for raw_line in normalized.lines() {
+        let line = strip_shell_claim_line(raw_line);
+        if in_http_headers {
+            if line.is_empty() {
+                in_http_headers = false;
+            }
+            continue;
+        }
         if line.is_empty() {
+            continue;
+        }
+        if contains_http_status_line(line) {
+            in_http_headers = true;
             continue;
         }
         if let Some(claim) = parse_claim_key_value(line) {
@@ -3432,7 +3661,106 @@ fn claim_key_is_metadata(key: &str) -> bool {
             | "report_id"
             | "source"
             | "url"
+            | "mode"
+            | "line_count"
+            | "token_count"
+            | "distinct_tokens"
+            | "distinct_lines"
+            | "distinct_nonempty_lines"
+            | "char_count"
+            | "word_count"
+            | "entry_count"
+            | "file_count"
+            | "page_count"
+            | "width"
+            | "height"
+            | "bytes"
+            | "version_no"
+            | "attempt_no"
+            | "count"
+            | "length"
+            | "len"
+            | "content_length"
+            | "content_type"
+            | "status_code"
+            | "total"
+            | "total_count"
+            | "lines"
+            | "words"
+            | "chars"
+            | "note"
+            | "notes"
+            | "summary"
+            | "description"
+            | "message"
+            | "detail"
+            | "details"
+            | "warning"
+            | "warnings"
+            | "hint"
+            | "hints"
+            | "info"
+            | "comment"
+            | "comments"
+            | "log"
+            | "logs"
+            | "content-length"
+            | "content-type"
+            | "content-encoding"
+            | "content-language"
+            | "content-disposition"
+            | "content-security-policy"
+            | "transfer-encoding"
+            | "connection"
+            | "keep-alive"
+            | "server"
+            | "date"
+            | "etag"
+            | "last-modified"
+            | "expires"
+            | "age"
+            | "cache-control"
+            | "pragma"
+            | "vary"
+            | "via"
+            | "location"
+            | "set-cookie"
+            | "accept-ranges"
+            | "accept"
+            | "accept-encoding"
+            | "accept-language"
+            | "allow"
+            | "upgrade"
+            | "host"
+            | "origin"
+            | "referer"
+            | "user-agent"
+            | "authorization"
+            | "cookie"
+            | "link"
+            | "te"
+            | "trailer"
+            | "forwarded"
+            | "priority"
+            | "content-range"
+            | "if-match"
+            | "if-none-match"
+            | "if-modified-since"
+            | "if-unmodified-since"
+            | "if-range"
+            | "dnt"
+            | "strict-transport-security"
+            | "referrer-policy"
+            | "www-authenticate"
+            | "proxy-authenticate"
+            | "retry-after"
+            | "alt-svc"
+            | "expect-ct"
     ) || key.ends_with("_id")
+        || key.starts_with("x-")
+        || key.starts_with("sec-")
+        || key.starts_with("access-control-")
+        || key.starts_with("cross-origin-")
 }
 
 fn build_conflict_views(data: &LoadedData) -> Vec<ConflictView> {
@@ -3862,6 +4190,187 @@ mod tests {
         let events = store.list_events("p1", 0).await.unwrap();
         assert_eq!(events.events.len(), 1);
         assert_eq!(events.events[0].seq, 1);
+    }
+
+    #[test]
+    fn http_response_headers_are_not_report_claims() {
+        let entry = "stdout: HTTP/1.1 200 OK\ncontent-length: 10\ncontent-type: text/plain\nx-trace-id: abc\n\nHTTP/1.1 404 Not Found\ncontent-length: 283\nset-cookie: sid=1\n\n";
+        assert!(
+            extract_report_claims(entry).is_empty(),
+            "HTTP headers must never become claims: {:?}",
+            extract_report_claims(entry)
+        );
+
+        // Status line embedded mid-line with headers on the same line.
+        let inline = "stdout: response HTTP/2 204 No Content content-length: 10 x-request-id: 7";
+        assert!(extract_report_claims(inline).is_empty());
+
+        // Lone carriage returns and multiple responses in one entry.
+        let cr_only =
+            "HTTP/1.1 200 OK\rcontent-length: 10\r\rHTTP/1.0 500 Error\rcontent-length: 283\r\r";
+        assert!(extract_report_claims(cr_only).is_empty());
+
+        // A body after the blank line is still parsed normally.
+        let body =
+            "stdout: HTTP/1.1 200 OK\ncontent-length: 10\nx-powered-by: test\n\nanswer=left\n";
+        assert_eq!(
+            extract_report_claims(body),
+            vec![("answer".to_string(), "left".to_string())]
+        );
+
+        // Header names are also metadata when they appear without a status line.
+        for key in [
+            "content-length",
+            "content-type",
+            "transfer-encoding",
+            "server",
+            "date",
+            "etag",
+            "cache-control",
+            "strict-transport-security",
+            "location",
+            "set-cookie",
+            "accept-ranges",
+            "x-powered-by",
+            "sec-fetch-mode",
+            "access-control-allow-origin",
+        ] {
+            assert!(claim_key_is_metadata(key), "{key} should be metadata");
+            assert!(
+                extract_report_claims(&format!("{key}: value")).len() == 1
+                    && claim_key_is_metadata(&extract_report_claims(&format!("{key}: value"))[0].0)
+            );
+        }
+        assert!(!claim_key_is_metadata("answer"));
+
+        // Prose, JSON fragments, numeric-only keys and URLs are not claims.
+        for line in [
+            "The answer is left",
+            "{\"answer\": \"left\"}",
+            "\"answer\": \"left\",",
+            "answer: {\"nested\": 1}",
+            "12: 34",
+            "http://example.invalid/answer",
+            "1+1=2",
+        ] {
+            assert!(
+                extract_report_claims(line).is_empty(),
+                "line should not parse as a structured claim: {line}"
+            );
+        }
+        // Real structured conclusions and statistics remain recognized.
+        assert_eq!(
+            extract_report_claims("stdout: answer=left"),
+            vec![("answer".to_string(), "left".to_string())]
+        );
+        assert_eq!(
+            extract_report_claims("answer: right"),
+            vec![("answer".to_string(), "right".to_string())]
+        );
+        for key in [
+            "line_count",
+            "content_length",
+            "length",
+            "count",
+            "note",
+            "summary",
+        ] {
+            assert!(claim_key_is_metadata(key), "{key} should be metadata");
+        }
+    }
+
+    #[tokio::test]
+    async fn legacy_problems_table_is_migrated_with_model_retry_count() {
+        let dir = TempDir::new().unwrap();
+        {
+            let conn = Connection::open(dir.path().join("baton.db")).unwrap();
+            conn.execute_batch(
+                r#"
+CREATE TABLE problems (
+  id TEXT PRIMARY KEY,
+  request_id TEXT UNIQUE,
+  request_hash TEXT,
+  title TEXT NOT NULL,
+  target TEXT NOT NULL,
+  target_revision INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL,
+  control_version INTEGER NOT NULL DEFAULT 1,
+  control_epoch INTEGER NOT NULL DEFAULT 0,
+  waiting_json TEXT,
+  outcome TEXT,
+  completion_json TEXT,
+  private_markers_json TEXT NOT NULL DEFAULT '[]',
+  budget_json TEXT NOT NULL DEFAULT '{}',
+  usage_json TEXT NOT NULL DEFAULT '{}',
+  cost_spent_usd REAL NOT NULL DEFAULT 0,
+  workflow_calls INTEGER NOT NULL DEFAULT 0,
+  external_calls INTEGER NOT NULL DEFAULT 0,
+  state_json TEXT NOT NULL DEFAULT '{"facts":[],"assumptions":[],"excluded":[]}',
+  input_revision INTEGER NOT NULL DEFAULT 1,
+  decided_revision INTEGER NOT NULL DEFAULT 0,
+  retry_granted INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  last_event_seq INTEGER NOT NULL DEFAULT 0,
+  min_event_seq INTEGER NOT NULL DEFAULT 1
+);
+"#,
+            )
+            .unwrap();
+            let ts = now_rfc3339();
+            conn.execute(
+                "INSERT INTO problems(id, title, target, status, created_at, updated_at)
+                 VALUES ('legacy', '旧库题目', '旧目标', 'waiting_user', ?1, ?1)",
+                rusqlite::params![ts],
+            )
+            .unwrap();
+        }
+        let store = Store::open(dir.path(), None).unwrap();
+        let columns: Vec<String> = {
+            let conn = Connection::open(dir.path().join("baton.db")).unwrap();
+            let mut stmt = conn.prepare("PRAGMA table_info(problems)").unwrap();
+            let rows = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            rows
+        };
+        assert!(
+            columns.iter().any(|c| c == "model_retry_count"),
+            "migration must add model_retry_count: {columns:?}"
+        );
+        let legacy = store
+            .get_problem_record("legacy")
+            .await
+            .unwrap()
+            .expect("legacy row still readable");
+        assert_eq!(store.model_retry_count("legacy").await.unwrap(), 0);
+        assert_eq!(legacy.title, "旧库题目");
+
+        store
+            .with_tx(|tx| {
+                tx.execute(
+                    "UPDATE problems SET model_retry_count=4 WHERE id='legacy'",
+                    [],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        drop(store);
+        let reopened = Store::open(dir.path(), None).unwrap();
+        let after = reopened
+            .get_problem_record("legacy")
+            .await
+            .unwrap()
+            .expect("legacy row after reopen");
+        assert_eq!(after.id, "legacy");
+        let after_count = reopened.model_retry_count("legacy").await.unwrap();
+        assert_eq!(
+            after_count, 4,
+            "retry count must survive reopening the same data dir"
+        );
     }
 
     #[tokio::test]

@@ -1,0 +1,131 @@
+# Baton 工具层示例配置
+# 通常放在 ~/.config/baton/tools.toml（与主配置 config.toml 同目录，权限 0600）。
+# 可通过环境变量 BATON_TOOLS_CONFIG 覆盖路径。
+# SSH 主机与本地 sudo 凭据保存在单独的 ssh_hosts.toml 中（见 ssh_hosts.example.toml）。
+# 本文件可能包含 MCP 的 env / headers 等敏感值，请勿提交真实密钥。
+# 完整字段说明见 docs/TOOLS.md。
+#
+# 说明：
+# - 本文件不包含主配置里的 [tool_settings] / [custom_tools]（旧字段已不再生效）。
+# - CLI 工具 ID 需匹配 ^[a-z][a-z0-9_-]{0,47}$，不能与内置工具重名，也不能以 mcp__ 开头。
+# - args_template 用 {field} 声明输入；字段名匹配 [A-Za-z_][A-Za-z0-9_]*，禁用 _tool、
+#   空占位符 {}、嵌套或未闭合花括号。运行时每个占位符值都会做 POSIX shell 单引号转义。
+# - 工具与 MCP 变更通过 API/WebUI 保存后立即生效并原子写入 0600 文件，无需重启。
+
+[settings]
+# 禁用内置工具（text_analysis / inspect / shell / search / fingerprint / dialogue）
+disabled_builtins = []
+# 禁用具体 MCP 工具（格式 mcp__<server_id>__<tool_name>，例如 "mcp__filesystem__write_file"）
+disabled_mcp_tools = []
+
+# ---------------------------------------------------------------------------
+# CLI 安全工具：本地执行（local）
+# ---------------------------------------------------------------------------
+[cli_tools.checksec]
+title = "Checksec 检查"
+description = "检查 ELF 二进制保护机制"
+scope = "local"
+# 路径为示例占位，请用 which checksec 或 AI 采集确认真实路径
+path = "/usr/bin/checksec"
+args_template = "--file={filename} --output={format}"
+# prompt_usage 省略时按占位符 + description 自动生成
+# prompt_usage = "{\"filename\":\"目标 ELF 文件\",\"format\":\"json\"}；检查 ELF 保护机制"
+timeout_secs = 30
+# requires_materials 为工具元数据（Prompt/UI 展示）；本地 CLI 工具在本次尝试的工作区执行
+requires_materials = true
+# use_sudo = true 时：本地使用 ssh_hosts.toml [local].sudo_password，通过 sudo -S 从 stdin 读取
+use_sudo = false
+enabled = true
+tags = ["binary", "pwn"]
+
+# 本地 sudo 提权示例（需在 ssh_hosts.toml [local] 配置 sudo_password）
+# [cli_tools.local_root_tool]
+# title = "本地提权示例"
+# description = "通过 sudo 执行需要特权的本地命令"
+# scope = "local"
+# path = "/usr/bin/some-root-tool"
+# args_template = "{target}"
+# timeout_secs = 60
+# requires_materials = false
+# use_sudo = true
+# enabled = false
+# tags = ["sudo", "local"]
+
+# python 脚本形式：path 指向解释器，脚本路径与参数写在 args_template
+[cli_tools.py_strip]
+title = "Python 去除符号"
+description = "使用自定义 Python 脚本处理二进制"
+scope = "local"
+path = "/usr/bin/python3"
+args_template = "/opt/tools/strip.py {file}"
+timeout_secs = 60
+requires_materials = true
+use_sudo = false
+enabled = true
+tags = ["python", "binary"]
+
+# ---------------------------------------------------------------------------
+# CLI 安全工具：远程执行（remote，经 SSH 主机）
+# ---------------------------------------------------------------------------
+# 远程主机定义见 ssh_hosts.example.toml；主机 ID 不能使用保留名 local。
+# 远程工具在主机 workdir 中执行（mkdir -p <workdir> && cd <workdir> && ...）。
+# 注意：远程执行不会自动上传本地附件，目标文件需预先存在于远程 workdir。
+[cli_tools.remote_nmap]
+title = "远程 Nmap"
+description = "在远程主机上执行 nmap 扫描"
+scope = "remote"
+path = "/usr/bin/nmap"
+args_template = "-sV -Pn -p {ports} {target}"
+ssh_host = "devbox"
+timeout_secs = 120
+requires_materials = false
+# 远程 sudo：优先使用主机的 sudo_password，缺省回退登录 password，密码经 stdin 传给 sudo -S
+use_sudo = false
+enabled = false
+tags = ["network", "remote"]
+
+# ---------------------------------------------------------------------------
+# MCP servers：本地 stdio / 远程 HTTP、SSE、SSH stdio
+# env / headers 的值是只写敏感字段：GET /api/mcp-servers 与导出只返回键名。
+# 每次发现或调用都会新建进程/连接（当前无连接池）；timeout_secs 范围 1-120，默认 15。
+# ---------------------------------------------------------------------------
+[mcp_servers.filesystem]
+title = "Filesystem MCP"
+description = "本地文件系统 MCP（示例，路径与包名请按本机实际安装确认）"
+transport = "stdio"
+enabled = false
+# 路径为示例占位；可用 which npx 确认真实位置
+path = "/usr/bin/npx"
+args = ["-y", "@modelcontextprotocol/server-filesystem", "/tmp/work"]
+cwd = "/tmp"
+# env = { EXAMPLE_TOKEN = "replace-me" }
+timeout_secs = 15
+
+# [mcp_servers.remote_http]
+# title = "Remote HTTP MCP"
+# description = "远程 HTTP MCP（示例，URL 仅作占位）"
+# transport = "http"
+# enabled = false
+# url = "http://127.0.0.1:3000/mcp"
+# headers = { Authorization = "Bearer replace-me" }
+# timeout_secs = 15
+
+# [mcp_servers.remote_sse]
+# title = "Remote SSE MCP"
+# description = "远程 SSE MCP（示例，URL 仅作占位）"
+# transport = "sse"
+# enabled = false
+# url = "http://127.0.0.1:3000/sse"
+# headers = { Authorization = "Bearer replace-me" }
+# timeout_secs = 15
+
+# [mcp_servers.remote_ssh]
+# title = "SSH stdio MCP"
+# description = "通过 SSH 在远程主机启动 stdio MCP server（次级选项）"
+# transport = "ssh_stdio"
+# enabled = false
+# path = "/opt/mcp/server"
+# args = []
+# ssh_host = "devbox"
+# cwd = "/tmp/baton-work"   # 可选；缺省使用主机 workdir
+# timeout_secs = 15

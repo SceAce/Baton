@@ -16,16 +16,92 @@ use crate::util::{
 };
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::json;
+use sha2::{Digest, Sha256};
 use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-#[derive(Clone, Debug)]
+/// Bounded header prefix kept in memory for large-file classification.
+const PROBE_HEADER_BYTES: usize = 1024 * 1024;
+/// Streaming buffer for hashing and blob copies.
+const STREAM_BUFFER_BYTES: usize = 64 * 1024;
+
+/// One uploaded file. Small files may be held in memory; large HTTP uploads
+/// are streamed to a temporary file which is removed automatically on drop.
+#[derive(Debug)]
 pub struct UploadFile {
     pub filename: String,
-    pub bytes: Vec<u8>,
+    source: UploadFileSource,
 }
 
-#[derive(Clone, Debug, Default)]
+#[derive(Debug)]
+enum UploadFileSource {
+    Bytes(Vec<u8>),
+    TempFile(TempUploadFile),
+}
+
+#[derive(Debug)]
+struct TempUploadFile {
+    path: PathBuf,
+    size: u64,
+}
+
+impl TempUploadFile {
+    fn new(path: PathBuf, size: u64) -> Self {
+        Self { path, size }
+    }
+
+    fn path(&self) -> &Path {
+        &self.path
+    }
+
+    fn size(&self) -> u64 {
+        self.size
+    }
+}
+
+impl Drop for TempUploadFile {
+    fn drop(&mut self) {
+        if let Err(err) = std::fs::remove_file(&self.path) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                tracing::debug!(
+                    path = %self.path.display(),
+                    error = %err,
+                    "failed to remove upload temp file"
+                );
+            }
+        }
+    }
+}
+
+impl UploadFile {
+    /// Build an in-memory upload (used by internal callers and tests).
+    pub fn from_bytes(filename: impl Into<String>, bytes: impl Into<Vec<u8>>) -> Self {
+        Self {
+            filename: filename.into(),
+            source: UploadFileSource::Bytes(bytes.into()),
+        }
+    }
+
+    /// Adopt a temporary file created by the HTTP upload layer. The file is
+    /// deleted when this upload (or the prepared material holding it) drops.
+    pub fn from_temp_file(filename: impl Into<String>, path: PathBuf, size: u64) -> Self {
+        Self {
+            filename: filename.into(),
+            source: UploadFileSource::TempFile(TempUploadFile::new(path, size)),
+        }
+    }
+
+    fn size(&self) -> u64 {
+        match &self.source {
+            UploadFileSource::Bytes(bytes) => bytes.len() as u64,
+            UploadFileSource::TempFile(temp) => temp.size(),
+        }
+    }
+}
+
+#[derive(Debug, Default)]
 pub struct CreateProblemParams {
     pub request_id: Option<String>,
     pub target: String,
@@ -37,9 +113,14 @@ pub struct CreateProblemParams {
     pub max_wall_seconds: Option<u64>,
 }
 
+enum PreparedPayload {
+    Bytes(Vec<u8>),
+    TempFile(TempUploadFile),
+}
+
 struct PreparedFile {
     material: NewMaterial,
-    bytes: Vec<u8>,
+    payload: PreparedPayload,
 }
 
 fn map_file_reject(reject: FileReject) -> AppError {
@@ -160,10 +241,204 @@ async fn write_blob_atomic(state: &Arc<AppState>, sha256: &str, bytes: &[u8]) ->
     }
 }
 
+/// Stream a large uploaded temp file into `blobs/<sha256>` without loading it
+/// into memory, verifying size and SHA-256 while copying.
+async fn write_blob_from_file(
+    state: &Arc<AppState>,
+    sha256: &str,
+    expected_size: u64,
+    source: &Path,
+) -> AppResult<()> {
+    let dir = state.data_dir().join("blobs");
+    tokio::fs::create_dir_all(&dir).await?;
+    let target = state.store.blob_path(sha256);
+    if target.exists() {
+        return Ok(());
+    }
+    let tmp = dir.join(format!(".tmp-{}", new_id("blob")));
+    let tmp_cleanup = tmp.clone();
+    let source = source.to_path_buf();
+    let expected_sha = sha256.to_string();
+    let target_for_copy = target.clone();
+    let join = tokio::task::spawn_blocking(move || -> Result<(), String> {
+        let mut reader =
+            std::fs::File::open(&source).map_err(|err| format!("打开上传临时文件失败：{err}"))?;
+        let mut writer =
+            std::fs::File::create(&tmp).map_err(|err| format!("创建附件临时副本失败：{err}"))?;
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; STREAM_BUFFER_BYTES];
+        let mut total: u64 = 0;
+        loop {
+            let n = reader
+                .read(&mut buffer)
+                .map_err(|err| format!("读取上传临时文件失败：{err}"))?;
+            if n == 0 {
+                break;
+            }
+            total = total
+                .checked_add(n as u64)
+                .ok_or_else(|| "保存附件副本失败：文件大小溢出".to_string())?;
+            hasher.update(&buffer[..n]);
+            writer
+                .write_all(&buffer[..n])
+                .map_err(|err| format!("写入附件临时副本失败：{err}"))?;
+        }
+        writer
+            .sync_all()
+            .map_err(|err| format!("同步附件临时副本失败：{err}"))?;
+        drop(writer);
+        if total != expected_size {
+            return Err(format!(
+                "保存附件副本失败：大小校验不一致（记录 {} 字节，实际 {} 字节）",
+                expected_size, total
+            ));
+        }
+        let actual_sha = crate::util::hex_encode(&hasher.finalize());
+        if actual_sha != expected_sha {
+            return Err("保存附件副本失败：sha256 校验不一致".to_string());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o444));
+        }
+        match std::fs::rename(&tmp, &target_for_copy) {
+            Ok(()) => Ok(()),
+            Err(err) => {
+                let _ = std::fs::remove_file(&tmp);
+                if target_for_copy.exists() {
+                    Ok(())
+                } else {
+                    Err(format!("保存附件副本失败：{err}"))
+                }
+            }
+        }
+    })
+    .await;
+    let outcome = match join {
+        Ok(result) => result,
+        Err(err) => Err(format!("保存附件副本任务失败：{err}")),
+    };
+    match outcome {
+        Ok(()) => Ok(()),
+        Err(message) => {
+            let _ = tokio::fs::remove_file(&tmp_cleanup).await;
+            Err(AppError::internal(message))
+        }
+    }
+}
+
+/// Read at most [`PROBE_HEADER_BYTES`] and compute the streaming SHA-256 and
+/// real size of a temp file in one blocking pass.
+async fn read_head_and_hash(path: &Path) -> AppResult<(Vec<u8>, u64, String)> {
+    let source = path.to_path_buf();
+    let join = tokio::task::spawn_blocking(move || -> std::io::Result<(Vec<u8>, u64, String)> {
+        let mut file = std::fs::File::open(&source)?;
+        let mut head = Vec::with_capacity(PROBE_HEADER_BYTES.min(STREAM_BUFFER_BYTES));
+        let mut hasher = Sha256::new();
+        let mut buffer = vec![0u8; STREAM_BUFFER_BYTES];
+        let mut total: u64 = 0;
+        loop {
+            let n = file.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            if head.len() < PROBE_HEADER_BYTES {
+                let take = (PROBE_HEADER_BYTES - head.len()).min(n);
+                head.extend_from_slice(&buffer[..take]);
+            }
+            total = total.checked_add(n as u64).ok_or_else(|| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "文件大小溢出")
+            })?;
+            hasher.update(&buffer[..n]);
+        }
+        Ok((head, total, crate::util::hex_encode(&hasher.finalize())))
+    })
+    .await
+    .map_err(|err| AppError::internal(format!("读取上传文件任务失败：{err}")))?;
+    join.map_err(|err| AppError::internal(format!("读取上传文件失败：{err}")))
+}
+
+fn small_prepared_file(
+    filename: &str,
+    bytes: Vec<u8>,
+    target: &str,
+    allow_external: bool,
+    max_upload_bytes: usize,
+) -> AppResult<PreparedFile> {
+    let meta = probe::classify_metadata(filename, &bytes, bytes.len() as u64, max_upload_bytes)
+        .map_err(map_file_reject)?;
+    let material_id = new_id("mat");
+    let probe_result = probe::probe_material(&ProbeInput {
+        material_id: &material_id,
+        filename: &meta.filename,
+        kind: meta.kind,
+        mime: &meta.mime,
+        bytes: &bytes,
+        target: Some(target),
+        provided_info: Vec::new(),
+    });
+    let size = bytes.len() as u64;
+    let material = NewMaterial {
+        id: material_id,
+        filename: meta.filename,
+        sha256: probe_result.sha256.clone(),
+        size,
+        kind: meta.kind,
+        mime: meta.mime,
+        encoding: probe_result.encoding.clone(),
+        share_allowed: allow_external,
+        probe: probe_result,
+    };
+    Ok(PreparedFile {
+        material,
+        payload: PreparedPayload::Bytes(bytes),
+    })
+}
+
+async fn large_prepared_file(
+    filename: &str,
+    temp: TempUploadFile,
+    target: &str,
+    allow_external: bool,
+    max_upload_bytes: usize,
+) -> AppResult<PreparedFile> {
+    let (head, size, sha256) = read_head_and_hash(temp.path()).await?;
+    let meta = probe::classify_metadata(filename, &head, size, max_upload_bytes)
+        .map_err(map_file_reject)?;
+    let material_id = new_id("mat");
+    let probe_result = probe::probe_material_large(&probe::LargeProbeInput {
+        material_id: &material_id,
+        filename: &meta.filename,
+        kind: meta.kind,
+        mime: &meta.mime,
+        head: &head,
+        size,
+        sha256: &sha256,
+        target: Some(target),
+        provided_info: Vec::new(),
+    });
+    let material = NewMaterial {
+        id: material_id,
+        filename: meta.filename,
+        sha256,
+        size,
+        kind: meta.kind,
+        mime: meta.mime,
+        encoding: probe_result.encoding.clone(),
+        share_allowed: allow_external,
+        probe: probe_result,
+    };
+    Ok(PreparedFile {
+        material,
+        payload: PreparedPayload::TempFile(temp),
+    })
+}
+
 async fn prepare_files(
     state: &Arc<AppState>,
     target: &str,
-    files: &[UploadFile],
+    files: Vec<UploadFile>,
     allow_external: bool,
 ) -> AppResult<Vec<PreparedFile>> {
     if files.len() > state.config.max_files_per_upload {
@@ -172,8 +447,11 @@ async fn prepare_files(
             format!("一次最多上传 {} 个附件", state.config.max_files_per_upload),
         ));
     }
-    let total_bytes: usize = files.iter().map(|f| f.bytes.len()).sum();
-    if total_bytes > state.config.max_upload_bytes {
+    let total_bytes: u64 = files
+        .iter()
+        .map(UploadFile::size)
+        .fold(0u64, u64::saturating_add);
+    if state.config.max_upload_bytes > 0 && total_bytes > state.config.max_upload_bytes as u64 {
         return Err(AppError::payload_too_large(format!(
             "本次上传的附件总大小为 {} 字节，超过单次上传上限 {} 字节",
             total_bytes, state.config.max_upload_bytes
@@ -181,8 +459,10 @@ async fn prepare_files(
     }
     let mut seen_names = HashSet::new();
     let mut prepared = Vec::new();
+    let probe_limit = state.config.probe_in_memory_limit_bytes;
     for file in files {
-        let normalized = crate::util::normalize_filename(&file.filename)
+        let UploadFile { filename, source } = file;
+        let normalized = crate::util::normalize_filename(&filename)
             .map_err(|msg| AppError::bad_request("invalid_filename", msg))?;
         if !seen_names.insert(normalized.clone()) {
             return Err(AppError::bad_request(
@@ -190,37 +470,60 @@ async fn prepare_files(
                 format!("同一次上传中出现重复文件名：{normalized}"),
             ));
         }
-        let classified =
-            probe::classify_file(&file.filename, &file.bytes, state.config.max_upload_bytes)
-                .map_err(map_file_reject)?;
-        let material_id = new_id("mat");
-        let probe_result = probe::probe_material(&ProbeInput {
-            material_id: &material_id,
-            filename: &classified.filename,
-            kind: classified.kind,
-            mime: &classified.mime,
-            bytes: &classified.bytes,
-            target: Some(target),
-            provided_info: Vec::new(),
-        });
-        let size = classified.bytes.len() as u64;
-        let material = NewMaterial {
-            id: material_id,
-            filename: classified.filename.clone(),
-            sha256: classified.sha256.clone(),
-            size,
-            kind: classified.kind,
-            mime: classified.mime.clone(),
-            encoding: probe_result.encoding.clone(),
-            share_allowed: allow_external,
-            probe: probe_result,
+        let prepared_file = match source {
+            UploadFileSource::Bytes(bytes) => small_prepared_file(
+                &filename,
+                bytes,
+                target,
+                allow_external,
+                state.config.max_upload_bytes,
+            )?,
+            UploadFileSource::TempFile(temp) => {
+                if temp.size() > probe_limit {
+                    large_prepared_file(
+                        &filename,
+                        temp,
+                        target,
+                        allow_external,
+                        state.config.max_upload_bytes,
+                    )
+                    .await?
+                } else {
+                    let bytes = tokio::fs::read(temp.path()).await.map_err(|err| {
+                        AppError::internal(format!("读取上传临时文件失败：{err}"))
+                    })?;
+                    // `temp` drops at the end of this arm, removing the temp
+                    // file now that the bytes are in memory.
+                    small_prepared_file(
+                        &filename,
+                        bytes,
+                        target,
+                        allow_external,
+                        state.config.max_upload_bytes,
+                    )?
+                }
+            }
         };
-        prepared.push(PreparedFile {
-            material,
-            bytes: classified.bytes,
-        });
+        prepared.push(prepared_file);
     }
     Ok(prepared)
+}
+
+async fn write_prepared_blob(state: &Arc<AppState>, prepared: &PreparedFile) -> AppResult<()> {
+    match &prepared.payload {
+        PreparedPayload::Bytes(bytes) => {
+            write_blob_atomic(state, &prepared.material.sha256, bytes).await
+        }
+        PreparedPayload::TempFile(temp) => {
+            write_blob_from_file(
+                state,
+                &prepared.material.sha256,
+                prepared.material.size,
+                temp.path(),
+            )
+            .await
+        }
+    }
 }
 
 fn create_request_hash(params: &CreateProblemParams, prepared: &[PreparedFile]) -> String {
@@ -282,18 +585,33 @@ async fn ensure_initial_fingerprints(state: &Arc<AppState>, problem_id: &str) {
         .filter(|f| f.kind == "initial")
         .filter_map(|f| f.material_id.clone())
         .collect();
+    let external_fingerprint = state.fingerprint.uses_external_backend();
     for m in &snapshot.materials {
         if existing.contains(&m.id) {
             continue;
         }
+        if external_fingerprint {
+            if let Ok(Some(fresh)) = state.store.get_problem_record(problem_id).await {
+                if limit_info(&fresh).cost_reached {
+                    tracing::info!(
+                        problem_id = %problem_id,
+                        "cost limit reached; skipping remaining initial fingerprint calls"
+                    );
+                    break;
+                }
+            }
+        }
         let local_text = if m.kind == MaterialKind::Text || m.probe.text.is_some() {
-            tokio::fs::read(state.store.blob_path(&m.sha256))
-                .await
-                .ok()
-                .map(|bytes| {
-                    let text = String::from_utf8_lossy(&bytes);
-                    text.chars().take(262_144).collect::<String>()
-                })
+            super::read_blob_text_prefix(
+                &state.store.blob_path(&m.sha256),
+                super::FINGERPRINT_TEXT_PREFIX_BYTES,
+            )
+            .await
+            .map(|text| {
+                text.chars()
+                    .take(super::FINGERPRINT_TEXT_PREFIX_CHARS)
+                    .collect::<String>()
+            })
         } else {
             None
         };
@@ -309,6 +627,21 @@ async fn ensure_initial_fingerprints(state: &Arc<AppState>, problem_id: &str) {
             share_allowed: m.share_allowed,
         };
         let mut result = state.fingerprint.match_material(&input, &policy).await;
+        let usage = result.usage.clone();
+        let external_calls = result.external_calls;
+        if usage.is_some() || external_calls > 0 {
+            if let Err(err) = state
+                .store
+                .record_usage(problem_id, usage.as_ref(), external_calls)
+                .await
+            {
+                tracing::warn!(
+                    problem_id = %problem_id,
+                    error = %err,
+                    "failed to record initial fingerprint usage"
+                );
+            }
+        }
         for c in &mut result.candidates {
             if c.material_version_id.is_none() {
                 c.material_version_id = Some(m.id.clone());
@@ -336,7 +669,7 @@ async fn ensure_initial_fingerprints(state: &Arc<AppState>, problem_id: &str) {
 impl AppState {
     pub async fn create_problem(
         self: &Arc<Self>,
-        params: CreateProblemParams,
+        mut params: CreateProblemParams,
     ) -> AppResult<CreateProblemResponse> {
         let target = validate_text_field("目标", &params.target, 20_000, false)?;
         if !params.files.is_empty() {
@@ -359,7 +692,8 @@ impl AppState {
             &target,
             &params.files,
         );
-        let prepared = prepare_files(self, &target, &params.files, params.allow_external).await?;
+        let files = std::mem::take(&mut params.files);
+        let prepared = prepare_files(self, &target, files, params.allow_external).await?;
         let request_hash = create_request_hash(&params, &prepared);
         let request_id = params
             .request_id
@@ -427,7 +761,7 @@ impl AppState {
             min_event_seq: 1,
         };
         for p in &prepared {
-            write_blob_atomic(self, &p.material.sha256, &p.bytes).await?;
+            write_prepared_blob(self, p).await?;
         }
         let materials: Vec<NewMaterial> = prepared.into_iter().map(|p| p.material).collect();
         let guard = InitializingGuard::new(self.runtime.clone(), &problem_id);
@@ -471,7 +805,7 @@ impl AppState {
         if files.is_empty() {
             return Err(AppError::bad_request("no_files", "请选择至少一个附件"));
         }
-        let prepared = prepare_files(self, &record.target, &files, allow_external).await?;
+        let prepared = prepare_files(self, &record.target, files, allow_external).await?;
         let request_id = request_id
             .map(|r| r.trim().to_string())
             .filter(|r| !r.is_empty())
@@ -484,7 +818,7 @@ impl AppState {
         }
         let payload_hash = upload_request_hash(problem_id, allow_external, &prepared);
         for p in &prepared {
-            write_blob_atomic(self, &p.material.sha256, &p.bytes).await?;
+            write_prepared_blob(self, p).await?;
         }
         let materials: Vec<NewMaterial> = prepared.into_iter().map(|p| p.material).collect();
         let guard = InitializingGuard::new(self.runtime.clone(), problem_id);
@@ -514,7 +848,8 @@ impl AppState {
             limit_info(&record_before).cost_reached || limit_info(&record_before).time_reached;
         let retention = self.store.event_retention();
         let pid = problem_id.to_string();
-        self.store
+        let result = self
+            .store
             .with_tx(move |tx| {
                 let now = now_rfc3339();
                 let row = tx
@@ -542,7 +877,7 @@ impl AppState {
                     // explicit restart will consider it.
                     if new_material_count > 0 {
                         tx.execute(
-                            "UPDATE problems SET input_revision=input_revision+1, updated_at=?1 WHERE id=?2",
+                            "UPDATE problems SET input_revision=input_revision+1, model_retry_count=0, updated_at=?1 WHERE id=?2",
                             params![now, pid],
                         )?;
                         crate::store::Store::append_event_tx(
@@ -732,8 +1067,16 @@ impl AppState {
                     new_version = version + 1;
                 }
                 tx.execute(
-                    "UPDATE problems SET status=?1, control_version=?2, input_revision=?3, decided_revision=COALESCE(?4, decided_revision), waiting_json=CASE WHEN ?1='running' THEN NULL ELSE waiting_json END, updated_at=?5 WHERE id=?6",
-                    params![new_status, new_version, new_input_revision, new_decided, now, pid],
+                    "UPDATE problems SET status=?1, control_version=?2, input_revision=?3, decided_revision=COALESCE(?4, decided_revision), waiting_json=CASE WHEN ?1='running' THEN NULL ELSE waiting_json END, model_retry_count=CASE WHEN ?7 > 0 THEN 0 ELSE model_retry_count END, updated_at=?5 WHERE id=?6",
+                    params![
+                        new_status,
+                        new_version,
+                        new_input_revision,
+                        new_decided,
+                        now,
+                        pid,
+                        new_material_count as i64
+                    ],
                 )?;
                 if new_status != status {
                     crate::store::Store::append_event_tx(
@@ -761,7 +1104,14 @@ impl AppState {
                 }
                 Ok(())
             })
-            .await?;
+            .await;
+        if result.is_ok() && new_material_count > 0 {
+            // New material is fresh evidence: do not hold the next round
+            // behind a pending report batch wait.
+            self.runtime.clear_batch_wait(problem_id);
+            self.runtime.request_batch_bypass(problem_id);
+        }
+        result?;
         Ok(())
     }
 }
@@ -1144,7 +1494,7 @@ impl AppState {
                             params![message_id, pid, rid, hash, content, new_cid, now],
                         )?;
                         tx.execute(
-                            "UPDATE problems SET updated_at=?1 WHERE id=?2",
+                            "UPDATE problems SET model_retry_count=0, updated_at=?1 WHERE id=?2",
                             params![now, pid],
                         )?;
                         crate::store::Store::append_event_tx(
@@ -1184,7 +1534,7 @@ impl AppState {
                 let new_version = if transition { p.control_version + 1 } else { p.control_version };
                 let new_retry = if force_redo || p.retry_granted { 1 } else { 0 };
                 tx.execute(
-                    "UPDATE problems SET input_revision=input_revision+1, retry_granted=?1, status=?2, control_version=?3, waiting_json=CASE WHEN ?2='running' THEN NULL ELSE waiting_json END, updated_at=?4 WHERE id=?5",
+                    "UPDATE problems SET input_revision=input_revision+1, retry_granted=?1, status=?2, control_version=?3, waiting_json=CASE WHEN ?2='running' THEN NULL ELSE waiting_json END, model_retry_count=0, updated_at=?4 WHERE id=?5",
                     params![new_retry, new_status, new_version, now, pid],
                 )?;
                 crate::store::Store::append_event_tx(
@@ -1283,7 +1633,7 @@ impl AppState {
                 let new_version = if transition { p.control_version + 1 } else { p.control_version };
                 let new_retry = if force_redo || p.retry_granted { 1 } else { 0 };
                 tx.execute(
-                    "UPDATE problems SET target=?1, target_revision=target_revision+1, input_revision=input_revision+1, retry_granted=?2, status=?3, control_version=?4, waiting_json=CASE WHEN ?3='running' THEN NULL ELSE waiting_json END, updated_at=?5 WHERE id=?6",
+                    "UPDATE problems SET target=?1, target_revision=target_revision+1, input_revision=input_revision+1, retry_granted=?2, status=?3, control_version=?4, waiting_json=CASE WHEN ?3='running' THEN NULL ELSE waiting_json END, model_retry_count=0, updated_at=?5 WHERE id=?6",
                     params![target, new_retry, new_status, new_version, now, pid],
                 )?;
                 let new_target_rev: i64 = tx.query_row(
@@ -1424,7 +1774,7 @@ impl AppState {
                                     .as_ref()
                                     .map(|b| serde_json::to_string(b).unwrap_or_else(|_| "{}".into()));
                                 tx.execute(
-                                    "UPDATE problems SET status=?1, control_version=?2, control_epoch=?3, input_revision=?4, retry_granted=?5, waiting_json=NULL, budget_json=COALESCE(?6, budget_json), updated_at=?7 WHERE id=?8",
+                                    "UPDATE problems SET status=?1, control_version=?2, control_epoch=?3, input_revision=?4, retry_granted=?5, waiting_json=NULL, model_retry_count=0, budget_json=COALESCE(?6, budget_json), updated_at=?7 WHERE id=?8",
                                     params![new_status, new_version, new_epoch, new_input, new_retry, budget_json, now, pid],
                                 )?;
                                 crate::store::Store::append_event_tx(
@@ -1474,7 +1824,7 @@ impl AppState {
                             .as_ref()
                             .map(|b| serde_json::to_string(b).unwrap_or_else(|_| "{}".into()));
                         tx.execute(
-                            "UPDATE problems SET status='running', control_version=?1, input_revision=input_revision+1, retry_granted=1, waiting_json=NULL, budget_json=COALESCE(?2, budget_json), updated_at=?3 WHERE id=?4",
+                            "UPDATE problems SET status='running', control_version=?1, input_revision=input_revision+1, retry_granted=1, waiting_json=NULL, model_retry_count=0, budget_json=COALESCE(?2, budget_json), updated_at=?3 WHERE id=?4",
                             params![new_version, budget_json, now, pid],
                         )?;
                         crate::store::Store::append_event_tx(
@@ -1506,7 +1856,7 @@ impl AppState {
                             .as_ref()
                             .map(|b| serde_json::to_string(b).unwrap_or_else(|_| "{}".into()));
                         tx.execute(
-                            "UPDATE problems SET status='running', control_version=?1, control_epoch=?2, input_revision=input_revision+1, retry_granted=1, waiting_json=NULL, outcome=NULL, completion_json=NULL, budget_json=COALESCE(?3, budget_json), updated_at=?4 WHERE id=?5",
+                            "UPDATE problems SET status='running', control_version=?1, control_epoch=?2, input_revision=input_revision+1, retry_granted=1, waiting_json=NULL, model_retry_count=0, outcome=NULL, completion_json=NULL, budget_json=COALESCE(?3, budget_json), updated_at=?4 WHERE id=?5",
                             params![new_version, new_epoch, budget_json, now, pid],
                         )?;
                         crate::store::Store::append_event_tx(
@@ -1656,6 +2006,11 @@ impl AppState {
 
         let was_restart = action == "restart" && !outcome.replay;
         if !outcome.replay {
+            // Any control change (pause/stop/retry/resume/finish) ends a
+            // pending report batch wait immediately and makes the next
+            // coordinator tick skip batching for this problem.
+            self.runtime.clear_batch_wait(problem_id);
+            self.runtime.request_batch_bypass(problem_id);
             if outcome.detach_round {
                 self.runtime.detach_round(problem_id);
             }
@@ -1943,7 +2298,7 @@ impl AppState {
                 let new_version = if transition { p.control_version + 1 } else { p.control_version };
                 let new_status = if transition { "running" } else { p.status.as_str() };
                 tx.execute(
-                    "UPDATE problems SET status=?1, control_version=?2, waiting_json=CASE WHEN ?1='running' THEN NULL ELSE waiting_json END, updated_at=?3 WHERE id=?4",
+                    "UPDATE problems SET status=?1, control_version=?2, waiting_json=CASE WHEN ?1='running' THEN NULL ELSE waiting_json END, model_retry_count=0, updated_at=?3 WHERE id=?4",
                     params![new_status, new_version, now, pid],
                 )?;
                 crate::store::Store::append_event_tx(
@@ -2010,14 +2365,6 @@ impl AppState {
                 "snapshot_invalid",
                 "快照已标记为无效，不能恢复；请选择其他有效快照或重试任务",
             ));
-        }
-        if let Some(expected) = req.expected_control_version {
-            if expected != record.control_version {
-                return Err(stale_control_error(
-                    record.control_version,
-                    record.status.as_str(),
-                ));
-            }
         }
         let request_id = req
             .request_id
@@ -2151,7 +2498,7 @@ impl AppState {
                     new_epoch += 1;
                 }
                 tx.execute(
-                    "UPDATE problems SET status=?1, control_version=?2, control_epoch=?3, waiting_json=CASE WHEN ?1='running' THEN NULL ELSE waiting_json END, outcome=CASE WHEN ?1='running' THEN NULL ELSE outcome END, completion_json=CASE WHEN ?1='running' THEN NULL ELSE completion_json END, retry_granted=CASE WHEN ?1='running' THEN 0 ELSE retry_granted END, updated_at=?4 WHERE id=?5",
+                    "UPDATE problems SET status=?1, control_version=?2, control_epoch=?3, waiting_json=CASE WHEN ?1='running' THEN NULL ELSE waiting_json END, outcome=CASE WHEN ?1='running' THEN NULL ELSE outcome END, completion_json=CASE WHEN ?1='running' THEN NULL ELSE completion_json END, retry_granted=CASE WHEN ?1='running' THEN 0 ELSE retry_granted END, model_retry_count=0, updated_at=?4 WHERE id=?5",
                     params![new_status, new_version, new_epoch, now, pid],
                 )?;
                 if let Some(old) = superseded_old {

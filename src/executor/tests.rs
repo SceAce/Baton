@@ -11,6 +11,11 @@ use crate::fingerprint::FingerprintService;
 use crate::search::SearchService;
 use crate::snapshots;
 use crate::store::{BudgetState, NewMaterial, ProblemRecord, Store};
+use crate::tools::store::{
+    save_tool_layer_at, tools_config_path, CliToolConfig, SshHostsConfig, ToolLayerConfig,
+    ToolScope, ToolSettings,
+};
+use crate::tools::ToolManager;
 use crate::types::*;
 use crate::util::{now_rfc3339, sha256_hex};
 use rusqlite::params;
@@ -29,6 +34,7 @@ struct Harness {
     _tmp: TempDir,
     store: Arc<Store>,
     config: Arc<AppConfig>,
+    tools: Arc<ToolManager>,
     executor: Executor,
 }
 
@@ -37,21 +43,50 @@ fn harness() -> Harness {
 }
 
 fn harness_with(tweak: impl FnOnce(&mut AppConfig)) -> Harness {
+    harness_full(tweak, None, None)
+}
+
+fn harness_with_tools(
+    tweak: impl FnOnce(&mut AppConfig),
+    layer: ToolLayerConfig,
+    hosts: SshHostsConfig,
+) -> Harness {
+    harness_full(tweak, Some(layer), Some(hosts))
+}
+
+fn harness_full(
+    tweak: impl FnOnce(&mut AppConfig),
+    layer: Option<ToolLayerConfig>,
+    hosts: Option<SshHostsConfig>,
+) -> Harness {
     let tmp = TempDir::new().unwrap();
     let mut cfg = AppConfig::for_tests(tmp.path().to_path_buf());
     cfg.shell_timeout_secs = 20;
     cfg.output_limit_bytes = 1024 * 1024;
     tweak(&mut cfg);
+    if let Some(layer) = &layer {
+        save_tool_layer_at(&tools_config_path(&cfg), layer).unwrap();
+    }
+    if let Some(hosts) = &hosts {
+        crate::tools::store::save_ssh_hosts_at(
+            &crate::tools::store::ssh_hosts_config_path(&cfg),
+            hosts,
+        )
+        .unwrap();
+    }
     let config = Arc::new(cfg);
     let store = Store::open(config.data_dir.as_path(), None).unwrap();
     let search = Arc::new(SearchService::new(&config.search));
     let dialogue = Arc::new(DialogueService::new(&config.dialogue));
     let fingerprint = Arc::new(FingerprintService::new(&config.fingerprint));
-    let executor = Executor::new(store.clone(), config.clone(), search, dialogue, fingerprint);
+    let tools = Arc::new(ToolManager::from_config(&config));
+    let executor = Executor::new(store.clone(), config.clone(), search, dialogue, fingerprint)
+        .with_tools(tools.clone());
     Harness {
         _tmp: tmp,
         store,
         config,
+        tools,
         executor,
     }
 }
@@ -1288,6 +1323,74 @@ async fn injected_snapshot_failure_marks_failed_and_keeps_results_and_blockers()
     assert!(wait_log.contains("missing.txt"));
 }
 
+#[tokio::test]
+async fn snapshot_too_large_skips_snapshot_and_keeps_completed_result() {
+    let h = harness();
+    create_problem(&h, "p1", "超大大文件", vec![], &[]).await;
+    start_task(
+        &h,
+        "p1",
+        "t_big",
+        "a_big",
+        TaskKind::Shell,
+        "生成超大工作区",
+        json!({"command": "truncate -s 600M big.img && printf done", "timeout_secs": 20}),
+        Vec::new(),
+    )
+    .await;
+
+    let result = run_attempt(&h, "p1", "t_big", "a_big").await;
+    assert_eq!(result.task_status, TaskStatus::Completed);
+    assert!(result.snapshot_id.is_none());
+
+    let st = load_state(&h, "p1").await;
+    let rep = report(&st, "a_big");
+    assert_eq!(rep.status, ReportStatus::Completed);
+    assert!(rep.error.is_none());
+    assert!(rep.snapshot_id.is_none());
+    assert!(
+        rep.known
+            .iter()
+            .any(|k| k.starts_with("stdout: ") && k.contains("done")),
+        "shell stdout must be preserved: {:?}",
+        rep.known
+    );
+    assert!(
+        rep.unknown.iter().any(|u| {
+            u.contains("快照未生成") && u.contains("超过快照大小上限") && u.contains("结果仍已保留")
+        }),
+        "unknown must explain the skipped snapshot: {:?}",
+        rep.unknown
+    );
+    assert!(
+        rep.summary.contains("生成超大工作区") || !rep.summary.is_empty(),
+        "summary must be preserved"
+    );
+
+    let log = read_text(&log_abs(&h, "p1", "a_big"));
+    assert!(
+        log.contains("[snapshot] 工作区超过快照大小上限，跳过快照（原任务结果保留）"),
+        "log should record the skipped snapshot: {log}"
+    );
+    assert!(!log.contains("报告状态改为 failed"));
+
+    assert_eq!(st.snapshots.len(), 0);
+    let snaps = h.store.data_dir().join("problems/p1/snapshots");
+    if snaps.exists() {
+        assert_eq!(
+            std::fs::read_dir(&snaps).unwrap().count(),
+            0,
+            "skipped snapshot must not leave temp/final directories"
+        );
+    }
+    let big = ws_abs(&h, "p1", "a_big").join("big.img");
+    assert_eq!(
+        std::fs::metadata(&big).unwrap().len(),
+        600 * 1024 * 1024,
+        "workspace file should exceed the 512 MiB snapshot limit"
+    );
+}
+
 // ---------------------------------------------------------------------------
 // shell
 // ---------------------------------------------------------------------------
@@ -2077,8 +2180,8 @@ async fn fingerprint_unconfigured_and_no_material_paths() {
         fp.status,
         ModuleStatus::Unconfigured | ModuleStatus::Error | ModuleStatus::Timeout
     ));
-    // external_calls counts the attempted external matching call.
-    assert_eq!(st1.usage.external_calls, 1);
+    // Unconfigured fingerprint makes no HTTP call, so external_calls stays 0.
+    assert_eq!(st1.usage.external_calls, 0);
     // Failed fingerprint runs still snapshot.
     validate_snapshot_row(&h, &st1, rep.snapshot_id.as_ref().unwrap());
     assert_eq!(
@@ -2160,14 +2263,14 @@ async fn unconfigured_search_and_dialogue_fail_clearly_without_leaking_secrets()
     assert_eq!(r_dialogue.unwrap().task_status, TaskStatus::Failed);
     let st = load_state(&h, "p1").await;
 
-    // Search: unconfigured -> failed, external call counted, no results.
+    // Search: unconfigured -> failed, no external call counted, no results.
     let search = report(&st, "a_search");
     assert_eq!(search.status, ReportStatus::Failed);
     let error = search.error.as_deref().unwrap_or_default();
     assert!(error.contains("搜索服务未配置"), "error: {error}");
     assert!(search.summary.contains("未配置"));
     assert!(search.known.is_empty());
-    assert_eq!(st.usage.external_calls, 1);
+    assert_eq!(st.usage.external_calls, 0);
     let search_ws = ws_abs(&h, "p1", "a_search");
     assert!(search_ws.is_dir());
     assert_eq!(std::fs::read_dir(&search_ws).unwrap().count(), 0);
@@ -2199,8 +2302,8 @@ async fn unconfigured_search_and_dialogue_fail_clearly_without_leaking_secrets()
         dialogue.unknown
     );
     assert_eq!(
-        st.usage.external_calls, 1,
-        "unconfigured dialogue makes no external call"
+        st.usage.external_calls, 0,
+        "unconfigured search/dialogue make no external call"
     );
     let dialogue_ws = ws_abs(&h, "p1", "a_dialogue");
     assert_eq!(
@@ -2701,7 +2804,8 @@ async fn fingerprint_local_mode_aggregates_real_module_ok_and_no_match() {
         );
         assert!(fp.backend.contains("local"));
     }
-    assert_eq!(st.usage.external_calls, 1);
+    // Local keyword matching performs no HTTP call.
+    assert_eq!(st.usage.external_calls, 0);
     // Fingerprint candidates must not be auto-promoted to confirmed candidates.
     assert!(st.candidates.is_empty());
 
@@ -2728,4 +2832,718 @@ async fn fingerprint_local_mode_aggregates_real_module_ok_and_no_match() {
     assert!(log.contains("状态=ok"));
     assert!(log.contains("状态=no_match"));
     assert!(log.contains("misc-text-encoding"));
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn material_copy_preserves_executable_permissions() {
+    use std::os::unix::fs::PermissionsExt;
+    let h = harness();
+    let m = material_with(
+        &h.store,
+        "m_exec",
+        "run.sh",
+        b"#!/bin/sh\necho ok\n",
+        MaterialKind::Text,
+        false,
+    );
+    let sha = m.sha256.clone();
+    let blob = h.store.blob_path(&sha);
+    std::fs::set_permissions(&blob, std::fs::Permissions::from_mode(0o755)).unwrap();
+    create_problem(&h, "p1", "可执行位", vec![], &[m]).await;
+    start_task(
+        &h,
+        "p1",
+        "t_lines",
+        "a_lines",
+        TaskKind::TextAnalysis,
+        "统计行数",
+        json!({"mode": "lines", "material_id": "m_exec"}),
+        vec![req("run.sh", None)],
+    )
+    .await;
+    let result = run_attempt(&h, "p1", "t_lines", "a_lines").await;
+    assert_eq!(result.task_status, TaskStatus::Completed);
+    let copy = ws_abs(&h, "p1", "a_lines").join("run.sh");
+    let mode = std::fs::symlink_metadata(&copy)
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_ne!(
+        mode & 0o111,
+        0,
+        "workspace copy must be executable: {mode:o}"
+    );
+    assert_eq!(mode & 0o777, 0o755);
+    assert_eq!(read_text(&copy), "#!/bin/sh\necho ok\n");
+}
+
+#[tokio::test]
+async fn text_analysis_selected_old_version_does_not_read_newer_workspace_copy() {
+    let h = harness();
+    let v1 = material_with(
+        &h.store,
+        "m_v1",
+        "notes.txt",
+        b"alpha\nbeta\nalpha\n",
+        MaterialKind::Text,
+        false,
+    );
+    let v2 = material_with(
+        &h.store,
+        "m_v2",
+        "notes.txt",
+        b"x\ny\n",
+        MaterialKind::Text,
+        false,
+    );
+    create_problem(&h, "p1", "版本一致性", vec![], &[v1, v2]).await;
+    // The task pins material_id m_v1 but has no requirements, so the workspace
+    // receives the latest version (m_v2). text_analysis must still read m_v1.
+    start_task(
+        &h,
+        "p1",
+        "t_lines",
+        "a_lines",
+        TaskKind::TextAnalysis,
+        "统计 v1 行数",
+        json!({"mode": "lines", "material_id": "m_v1"}),
+        vec![],
+    )
+    .await;
+    let result = run_attempt(&h, "p1", "t_lines", "a_lines").await;
+    assert_eq!(result.task_status, TaskStatus::Completed);
+    let st = load_state(&h, "p1").await;
+    let rep = report(&st, "a_lines");
+    assert_eq!(rep.status, ReportStatus::Completed);
+    assert_eq!(
+        rep.known,
+        vec!["line_count=3"],
+        "must read the selected v1 blob, not the v2 workspace copy"
+    );
+    assert!(rep.summary.contains("共 3 行"));
+    // The workspace still holds the copied latest version (v2).
+    assert_eq!(
+        read_text(&ws_abs(&h, "p1", "a_lines").join("notes.txt")),
+        "x\ny\n"
+    );
+}
+
+#[tokio::test]
+async fn fingerprint_selected_old_version_reads_matching_blob_not_newer_workspace_copy() {
+    let kb_dir = TempDir::new().unwrap();
+    let kb_path = kb_dir.path().join("kb.jsonl");
+    std::fs::write(
+        &kb_path,
+        format!(
+            "{}\n",
+            json!({
+                "id": "kb-alpha",
+                "title": "Alpha 条目",
+                "summary": "s",
+                "source": "https://example.invalid/alpha",
+                "keywords": ["alpha"],
+                "excerpt": "e"
+            })
+        ),
+    )
+    .unwrap();
+    let kb_for_cfg = kb_path.clone();
+    let h = harness_with(move |cfg| {
+        cfg.fingerprint.kb_path = kb_for_cfg;
+    });
+    let v1 = material_with(
+        &h.store,
+        "m_v1",
+        "notes.txt",
+        b"alpha alpha alpha\n",
+        MaterialKind::Text,
+        false,
+    );
+    let v2 = material_with(
+        &h.store,
+        "m_v2",
+        "notes.txt",
+        b"zzz qqq\n",
+        MaterialKind::Text,
+        false,
+    );
+    create_problem(&h, "p1", "指纹版本一致性", vec![], &[v1, v2]).await;
+    start_task(
+        &h,
+        "p1",
+        "t_fp",
+        "a_fp",
+        TaskKind::Fingerprint,
+        "匹配 v1 指纹",
+        json!({"material_id": "m_v1"}),
+        vec![],
+    )
+    .await;
+    let result = run_attempt(&h, "p1", "t_fp", "a_fp").await;
+    assert_eq!(result.task_status, TaskStatus::Completed);
+    let st = load_state(&h, "p1").await;
+    let rep = report(&st, "a_fp");
+    assert_eq!(rep.status, ReportStatus::Completed);
+    assert!(
+        rep.known
+            .iter()
+            .any(|entry| entry.contains("kb_id=kb-alpha")),
+        "selected v1 content must match the KB: {:?}",
+        rep.known
+    );
+    assert_eq!(st.fingerprints.len(), 1);
+    let fp = &st.fingerprints[0];
+    assert_eq!(fp.material_id.as_deref(), Some("m_v1"));
+    assert_eq!(fp.status, ModuleStatus::Ok);
+    assert!(fp
+        .candidates
+        .iter()
+        .all(|c| c.material_version_id.as_deref() == Some("m_v1")));
+    // Workspace contains the copied latest version (v2), untouched.
+    assert_eq!(
+        read_text(&ws_abs(&h, "p1", "a_fp").join("notes.txt")),
+        "zzz qqq\n"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// CLI / MCP tools (TaskKind::Custom)
+// ---------------------------------------------------------------------------
+
+fn cli_tool(
+    title: &str,
+    path: &str,
+    args_template: &str,
+    timeout_secs: u64,
+    enabled: bool,
+) -> CliToolConfig {
+    CliToolConfig {
+        title: title.to_string(),
+        description: format!("{title} 描述"),
+        scope: ToolScope::Local,
+        path: path.to_string(),
+        args_template: args_template.to_string(),
+        prompt_usage: None,
+        timeout_secs,
+        requires_materials: true,
+        use_sudo: false,
+        ssh_host: None,
+        enabled,
+        tags: Vec::new(),
+    }
+}
+
+fn tool_layer(
+    entries: Vec<(&str, CliToolConfig)>,
+    disabled_builtins: Vec<&str>,
+) -> ToolLayerConfig {
+    let mut layer = ToolLayerConfig {
+        settings: ToolSettings {
+            disabled_builtins: disabled_builtins.into_iter().map(str::to_string).collect(),
+            disabled_mcp_tools: Vec::new(),
+        },
+        ..ToolLayerConfig::default()
+    };
+    for (name, cfg) in entries {
+        layer.cli_tools.insert(name.to_string(), cfg);
+    }
+    layer
+}
+
+#[tokio::test]
+async fn custom_shell_template_executes_escaped_args_and_snapshots_workspace() {
+    let layer = tool_layer(
+        vec![(
+            "showfile",
+            cli_tool(
+                "显示文件",
+                "/bin/sh",
+                "-c 'printf \"%s\" \"$1\" > label.txt; printf \"custom-err\\n\" >&2; cat \"$2\"' _ {label} {filename}",
+                20,
+                true,
+            ),
+        )],
+        Vec::new(),
+    );
+    let h = harness_with_tools(|_| {}, layer, SshHostsConfig::default());
+    let original = b"alpha\nbeta\n";
+    let m = material_with(
+        &h.store,
+        "m_notes",
+        "notes.txt",
+        original,
+        MaterialKind::Text,
+        false,
+    );
+    let sha = m.sha256.clone();
+    create_problem(&h, "p1", "自定义工具", vec![], &[m]).await;
+    let label = "a b'c;$(echo injected)";
+    start_task(
+        &h,
+        "p1",
+        "t_show",
+        "a_show",
+        TaskKind::Custom,
+        "运行自定义工具",
+        json!({"_tool": "showfile", "label": label, "filename": "notes.txt"}),
+        vec![req("notes.txt", None)],
+    )
+    .await;
+
+    let result = run_attempt(&h, "p1", "t_show", "a_show").await;
+    assert_eq!(result.task_status, TaskStatus::Completed);
+    let st = load_state(&h, "p1").await;
+    let rep = report(&st, "a_show");
+    assert_eq!(rep.status, ReportStatus::Completed);
+    assert!(rep.error.is_none());
+    assert!(rep.summary.contains("命令执行成功"));
+    let stdout_entry = rep
+        .known
+        .iter()
+        .find(|k| k.starts_with("stdout: "))
+        .expect("stdout summary");
+    assert!(stdout_entry.contains("alpha"));
+    let stderr_entry = rep
+        .known
+        .iter()
+        .find(|k| k.starts_with("stderr: "))
+        .expect("stderr summary");
+    assert!(stderr_entry.contains("custom-err"));
+
+    // Placeholder values are shell single-quote escaped: no command injection.
+    let ws = ws_abs(&h, "p1", "a_show");
+    assert_eq!(read_text(&ws.join("label.txt")), label);
+    assert!(!ws.join("injected").exists());
+    assert!(!ws.join("echo").exists());
+    assert_eq!(std::fs::read(h.store.blob_path(&sha)).unwrap(), original);
+
+    let sid = rep
+        .snapshot_id
+        .as_ref()
+        .expect("custom tool snapshot generated");
+    let manifest = validate_snapshot_row(&h, &st, sid);
+    let paths: Vec<&str> = manifest.files.iter().map(|f| f.path.as_str()).collect();
+    assert!(paths.contains(&"label.txt"));
+    assert!(paths.contains(&"notes.txt"));
+
+    let log = read_text(&log_abs(&h, "p1", "a_show"));
+    assert!(log.contains("showfile"), "log must record tool name: {log}");
+    assert!(log.contains("custom_tool"), "log prefix: {log}");
+    assert!(
+        log.contains("\\'"),
+        "rendered command escaping in log: {log}"
+    );
+    assert!(log.contains("----- stdout"));
+    assert!(log.contains("----- stderr"));
+    let task = task_view(&st, "t_show");
+    assert_eq!(task.kind, TaskKind::Custom);
+    assert_eq!(task.input["_tool"], "showfile");
+}
+
+#[tokio::test]
+async fn custom_tool_nonzero_exit_and_output_limit_match_shell_outcomes() {
+    let layer = tool_layer(
+        vec![
+            (
+                "failer",
+                cli_tool(
+                    "失败命令",
+                    "/bin/sh",
+                    "-c 'printf \"partial-out\\n\"; printf \"bad-news\\n\" >&2; exit 7'",
+                    20,
+                    true,
+                ),
+            ),
+            (
+                "echoer",
+                cli_tool(
+                    "大量输出",
+                    "/bin/sh",
+                    "-c 'i=0; while [ $i -lt 200 ]; do printf x; i=$((i+1)); done'",
+                    20,
+                    true,
+                ),
+            ),
+        ],
+        Vec::new(),
+    );
+    let h = harness_with_tools(
+        |cfg| {
+            cfg.output_limit_bytes = 64;
+        },
+        layer,
+        SshHostsConfig::default(),
+    );
+    create_problem(&h, "p1", "失败与截断", vec![], &[]).await;
+    start_task(
+        &h,
+        "p1",
+        "t_fail",
+        "a_fail",
+        TaskKind::Custom,
+        "失败自定义工具",
+        json!({"_tool": "failer"}),
+        vec![],
+    )
+    .await;
+    start_task(
+        &h,
+        "p1",
+        "t_echo",
+        "a_echo",
+        TaskKind::Custom,
+        "大量输出自定义工具",
+        json!({"_tool": "echoer"}),
+        vec![],
+    )
+    .await;
+
+    let (r_fail, r_echo) = tokio::join!(
+        h.executor
+            .run_attempt("p1", "t_fail", "a_fail", CancellationToken::new()),
+        h.executor
+            .run_attempt("p1", "t_echo", "a_echo", CancellationToken::new()),
+    );
+    assert_eq!(r_fail.unwrap().task_status, TaskStatus::Failed);
+    assert_eq!(r_echo.unwrap().task_status, TaskStatus::Completed);
+
+    let st = load_state(&h, "p1").await;
+    let fail = report(&st, "a_fail");
+    assert_eq!(fail.status, ReportStatus::Failed);
+    assert_eq!(fail.error.as_deref(), Some("命令退出码非 0：7"));
+    assert!(fail.summary.contains("退出码 7"));
+    assert!(fail
+        .known
+        .iter()
+        .any(|entry| entry.starts_with("stdout: ") && entry.contains("partial-out")));
+    assert!(fail
+        .known
+        .iter()
+        .any(|entry| entry.starts_with("stderr: ") && entry.contains("bad-news")));
+    assert!(
+        fail.snapshot_id.is_some(),
+        "failed custom tool keeps snapshot"
+    );
+    let fail_log = read_text(&log_abs(&h, "p1", "a_fail"));
+    assert!(fail_log.contains("failer"));
+    assert!(fail_log.contains("退出码 7"));
+
+    let echo = report(&st, "a_echo");
+    assert_eq!(echo.status, ReportStatus::Completed);
+    let stdout_entry = echo
+        .known
+        .iter()
+        .find(|entry| entry.starts_with("stdout: "))
+        .expect("stdout entry");
+    assert!(
+        stdout_entry.contains("原始输出超过上限已截断"),
+        "{stdout_entry}"
+    );
+    assert!(stdout_entry.contains("共 200 字节"), "{stdout_entry}");
+    let echo_log = read_text(&log_abs(&h, "p1", "a_echo"));
+    assert!(echo_log.contains("echoer"));
+    assert!(
+        echo_log.contains("超过上限已截断"),
+        "log records truncated output: {echo_log}"
+    );
+}
+
+#[tokio::test]
+async fn custom_tool_timeout_uses_tool_config_and_kills_process_group() {
+    let layer = tool_layer(
+        vec![(
+            "sleeper",
+            cli_tool(
+                "慢命令",
+                "/bin/sh",
+                "-c 'echo $$ > shell.pid; echo before-timeout > started.txt; sleep 30 & echo $! > child.pid; wait'",
+                1,
+                true,
+            ),
+        )],
+        Vec::new(),
+    );
+    let h = harness_with_tools(|_| {}, layer, SshHostsConfig::default());
+    create_problem(&h, "p1", "自定义超时", vec![], &[]).await;
+    start_task(
+        &h,
+        "p1",
+        "t_timeout",
+        "a_timeout",
+        TaskKind::Custom,
+        "超时自定义工具",
+        json!({"_tool": "sleeper"}),
+        vec![],
+    )
+    .await;
+    let started = std::time::Instant::now();
+    let result = run_attempt(&h, "p1", "t_timeout", "a_timeout").await;
+    let elapsed = started.elapsed();
+    assert_eq!(result.task_status, TaskStatus::Failed);
+    assert!(
+        elapsed < Duration::from_secs(10),
+        "timeout took {elapsed:?}"
+    );
+
+    let st = load_state(&h, "p1").await;
+    let rep = report(&st, "a_timeout");
+    assert_eq!(rep.status, ReportStatus::Failed);
+    assert_eq!(rep.error.as_deref(), Some("命令执行超时（1 秒）"));
+    assert!(rep.summary.contains("1 秒"));
+    let sid = rep.snapshot_id.as_ref().expect("timeout snapshot");
+    let manifest = validate_snapshot_row(&h, &st, sid);
+    assert!(manifest.files.iter().any(|f| f.path == "started.txt"));
+    let ws = ws_abs(&h, "p1", "a_timeout");
+    let shell_pid = read_pid_file(&ws.join("shell.pid"));
+    let child_pid = read_pid_file(&ws.join("child.pid"));
+    assert!(
+        wait_until_dead(child_pid, Duration::from_secs(5)).await,
+        "background child {child_pid} should be killed with the process group"
+    );
+    assert!(
+        wait_until_dead(shell_pid, Duration::from_secs(5)).await,
+        "shell {shell_pid} should be dead"
+    );
+    let log = read_text(&log_abs(&h, "p1", "a_timeout"));
+    assert!(log.contains("sleeper"));
+    assert!(log.contains("执行超时被终止"));
+}
+
+#[tokio::test]
+async fn custom_tool_cancel_kills_process_group_and_publishes_no_snapshot() {
+    let layer = tool_layer(
+        vec![(
+            "looper",
+            cli_tool(
+                "循环命令",
+                "/bin/sh",
+                "-c 'echo $$ > shell.pid; echo started > started.txt; while true; do sleep 0.05; done'",
+                30,
+                true,
+            ),
+        )],
+        Vec::new(),
+    );
+    let h = harness_with_tools(|_| {}, layer, SshHostsConfig::default());
+    create_problem(&h, "p1", "自定义取消", vec![], &[]).await;
+    start_task(
+        &h,
+        "p1",
+        "t_cancel",
+        "a_cancel",
+        TaskKind::Custom,
+        "可取消自定义工具",
+        json!({"_tool": "looper"}),
+        vec![],
+    )
+    .await;
+    let token = CancellationToken::new();
+    let watcher_token = token.clone();
+    let started_marker = ws_abs(&h, "p1", "a_cancel").join("started.txt");
+    let watcher = tokio::spawn(async move {
+        let appeared = wait_for_file(&started_marker, Duration::from_secs(10)).await;
+        if appeared {
+            watcher_token.cancel();
+        }
+        appeared
+    });
+    let result = tokio::time::timeout(
+        Duration::from_secs(20),
+        h.executor
+            .run_attempt("p1", "t_cancel", "a_cancel", token.clone()),
+    )
+    .await
+    .expect("cancelled run must finish")
+    .expect("cancelled run finalizes Ok");
+    assert!(watcher.await.unwrap(), "custom command should have started");
+    assert_eq!(result.task_status, TaskStatus::Cancelled);
+    assert!(result.snapshot_id.is_none());
+
+    let st = load_state(&h, "p1").await;
+    let rep = report(&st, "a_cancel");
+    assert_eq!(rep.status, ReportStatus::Cancelled);
+    assert!(rep.snapshot_id.is_none());
+    assert!(st.snapshots.is_empty());
+    let ws = ws_abs(&h, "p1", "a_cancel");
+    let shell_pid = read_pid_file(&ws.join("shell.pid"));
+    assert!(
+        wait_until_dead(shell_pid, Duration::from_secs(5)).await,
+        "cancelled custom shell {shell_pid} should be dead"
+    );
+    let log = read_text(&log_abs(&h, "p1", "a_cancel"));
+    assert!(log.contains("looper"));
+    assert!(log.contains("取消"));
+    assert!(log.contains("已终止"));
+}
+
+#[tokio::test]
+async fn custom_tool_preflight_rejects_missing_disabled_unknown_and_bad_inputs() {
+    let layer = tool_layer(
+        vec![
+            (
+                "showfile",
+                cli_tool("显示文件", "/bin/cat", "{filename}", 20, true),
+            ),
+            (
+                "disabledtool",
+                cli_tool("被禁用", "/bin/sh", "-c 'printf ran > ran.txt'", 20, false),
+            ),
+        ],
+        vec!["shell"],
+    );
+    let h = harness_with_tools(|_| {}, layer, SshHostsConfig::default());
+    let m = material_with(
+        &h.store,
+        "m_notes",
+        "notes.txt",
+        b"alpha\n",
+        MaterialKind::Text,
+        false,
+    );
+    create_problem(&h, "p1", "预检查", vec![], &[m]).await;
+
+    start_task(
+        &h,
+        "p1",
+        "t_missing_tool",
+        "a_missing_tool",
+        TaskKind::Custom,
+        "缺少 _tool",
+        json!({"filename": "notes.txt"}),
+        vec![],
+    )
+    .await;
+    start_task(
+        &h,
+        "p1",
+        "t_unknown",
+        "a_unknown",
+        TaskKind::Custom,
+        "未知工具",
+        json!({"_tool": "not-registered", "filename": "notes.txt"}),
+        vec![],
+    )
+    .await;
+    start_task(
+        &h,
+        "p1",
+        "t_disabled",
+        "a_disabled",
+        TaskKind::Custom,
+        "禁用工具",
+        json!({"_tool": "disabledtool"}),
+        vec![],
+    )
+    .await;
+    start_task(
+        &h,
+        "p1",
+        "t_missing_arg",
+        "a_missing_arg",
+        TaskKind::Custom,
+        "缺少参数",
+        json!({"_tool": "showfile"}),
+        vec![],
+    )
+    .await;
+    start_task(
+        &h,
+        "p1",
+        "t_disabled_builtin",
+        "a_disabled_builtin",
+        TaskKind::Shell,
+        "禁用内置工具",
+        json!({"command": "printf ran > ran.txt"}),
+        vec![],
+    )
+    .await;
+
+    let ids = [
+        ("t_missing_tool", "a_missing_tool"),
+        ("t_unknown", "a_unknown"),
+        ("t_disabled", "a_disabled"),
+        ("t_missing_arg", "a_missing_arg"),
+        ("t_disabled_builtin", "a_disabled_builtin"),
+    ];
+    for (tid, aid) in ids {
+        let result = h
+            .executor
+            .run_attempt("p1", tid, aid, CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(result.task_status, TaskStatus::Failed, "attempt {aid}");
+    }
+
+    let st = load_state(&h, "p1").await;
+    let error_of = |aid: &str| {
+        report(&st, aid)
+            .error
+            .clone()
+            .unwrap_or_else(|| panic!("missing error for {aid}"))
+    };
+    assert!(error_of("a_missing_tool").contains("缺少工具名称"));
+    assert!(error_of("a_unknown").contains("未知任务种类"));
+    assert!(error_of("a_disabled").contains("工具已禁用"));
+    assert!(error_of("a_missing_arg").contains("缺少必填字段"));
+    assert!(error_of("a_disabled_builtin").contains("工具已禁用"));
+    assert!(!error_of("a_unknown").contains("not-registered"));
+    for aid in [
+        "a_missing_tool",
+        "a_unknown",
+        "a_disabled",
+        "a_missing_arg",
+        "a_disabled_builtin",
+    ] {
+        let ws = ws_abs(&h, "p1", aid);
+        assert!(
+            !ws.join("ran.txt").exists(),
+            "rejected attempt {aid} must not execute commands"
+        );
+    }
+    // Disabled tools were visible as disabled in the API view metadata.
+    let views = h.tools.status_views(&h.config);
+    let disabled = views
+        .iter()
+        .find(|v| v.name == "disabledtool")
+        .expect("custom tool view");
+    assert!(!disabled.enabled);
+    assert!(!disabled.available);
+    assert_eq!(disabled.reason.as_deref(), Some("工具已禁用"));
+    let shell_view = views.iter().find(|v| v.name == "shell").unwrap();
+    assert!(!shell_view.enabled);
+    assert!(!shell_view.available);
+
+    // Hot reconfiguration disables an already-registered CLI tool.
+    let mut next_layer = h.tools.layer();
+    next_layer.cli_tools.get_mut("showfile").unwrap().enabled = false;
+    h.tools.save_layer(next_layer).unwrap();
+    start_task(
+        &h,
+        "p1",
+        "t_hot_disabled",
+        "a_hot_disabled",
+        TaskKind::Custom,
+        "热重载后禁用",
+        json!({"_tool": "showfile", "filename": "notes.txt"}),
+        vec![],
+    )
+    .await;
+    let result = h
+        .executor
+        .run_attempt(
+            "p1",
+            "t_hot_disabled",
+            "a_hot_disabled",
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(result.task_status, TaskStatus::Failed);
+    let st = load_state(&h, "p1").await;
+    assert!(report(&st, "a_hot_disabled")
+        .error
+        .as_deref()
+        .unwrap_or_default()
+        .contains("工具已禁用"));
 }

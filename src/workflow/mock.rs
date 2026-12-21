@@ -85,6 +85,7 @@ impl MockPlanner {
             completion_tokens: None,
             cost_usd: self.cost_per_call_usd,
             calls: 1,
+            ..ModelUsage::default()
         }
     }
 }
@@ -1132,6 +1133,9 @@ mod tests {
             candidates: Vec::new(),
             state: FactState::default(),
             recent_conclusions: Vec::new(),
+            fingerprints: Vec::new(),
+            conflicts: Vec::new(),
+            sources: Vec::new(),
             retry_granted: false,
             usage: UsageView::default(),
             now: "2026-01-01T00:00:03.000Z".to_string(),

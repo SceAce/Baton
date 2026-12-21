@@ -3,8 +3,8 @@
 use crate::engine::{AppState, CreateProblemParams, UploadFile};
 use crate::error::{AppError, AppResult};
 use crate::types::*;
-use crate::util::{parse_boolish, truncate_chars};
-use axum::body::Body;
+use crate::util::{new_id, parse_boolish, truncate_chars};
+use axum::body::{Body, Bytes};
 use axum::extract::multipart::{Multipart, MultipartRejection};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
@@ -16,15 +16,17 @@ use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{get, patch, post, put};
 use axum::{Json, Router};
 use futures_util::stream::poll_fn;
 use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::convert::Infallible;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::io::AsyncWriteExt;
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::mpsc;
 
@@ -32,15 +34,32 @@ const INDEX_HTML: &str = include_str!("../web/index.html");
 const APP_JS: &str = include_str!("../web/app.js");
 const STYLE_CSS: &str = include_str!("../web/style.css");
 const FAVICON_SVG: &str = include_str!("../web/favicon.svg");
+/// Upper bound for non-file multipart text fields (target, title, markers...).
+const MAX_FORM_FIELD_BYTES: usize = 4 * 1024 * 1024;
+
+/// Removes a temporary upload file unless ownership is transferred.
+struct TmpFileCleanup(Option<PathBuf>);
+
+impl TmpFileCleanup {
+    fn new(path: PathBuf) -> Self {
+        Self(Some(path))
+    }
+
+    fn disarm_and_take(&mut self) -> PathBuf {
+        self.0.take().expect("temp file already transferred")
+    }
+}
+
+impl Drop for TmpFileCleanup {
+    fn drop(&mut self) {
+        if let Some(path) = self.0.take() {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
 
 pub fn router(state: Arc<AppState>) -> Router {
-    let max_body = state
-        .config
-        .max_upload_bytes
-        .saturating_mul(state.config.max_files_per_upload)
-        .saturating_add(4 * 1024 * 1024)
-        .max(8 * 1024 * 1024);
-    Router::new()
+    let router = Router::new()
         .route("/", get(index))
         .route("/app.js", get(serve_app_js))
         .route("/style.css", get(serve_style_css))
@@ -48,6 +67,76 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/favicon.ico", get(serve_favicon))
         .route("/api/health", get(health))
         .route("/api/capabilities", get(capabilities))
+        .route(
+            "/api/tools",
+            get(crate::tools_api::list_tools).post(crate::tools_api::create_tool),
+        )
+        .route(
+            "/api/tools/{name}",
+            put(crate::tools_api::update_tool).delete(crate::tools_api::delete_tool),
+        )
+        .route("/api/tools/refresh", post(crate::tools_api::refresh_tools))
+        .route("/api/tools/export", get(crate::tools_api::export_tools))
+        .route("/api/tools/import", post(crate::tools_api::import_tools))
+        .route(
+            "/api/tools/import-prompt",
+            get(crate::tools_api::import_prompt),
+        )
+        .route("/api/tools/agent-guide", get(crate::tools_api::agent_guide))
+        .route(
+            "/api/ssh-hosts",
+            get(crate::tools_api::list_ssh_hosts).post(crate::tools_api::create_ssh_host),
+        )
+        .route(
+            "/api/ssh-hosts/local",
+            put(crate::tools_api::update_local_sudo),
+        )
+        .route(
+            "/api/ssh-hosts/{id}",
+            put(crate::tools_api::update_ssh_host).delete(crate::tools_api::delete_ssh_host),
+        )
+        .route(
+            "/api/ssh-hosts/{id}/test",
+            post(crate::tools_api::test_ssh_host),
+        )
+        .route(
+            "/api/mcp-servers",
+            get(crate::tools_api::list_mcp_servers).post(crate::tools_api::create_mcp_server),
+        )
+        .route(
+            "/api/mcp-servers/{id}",
+            put(crate::tools_api::update_mcp_server).delete(crate::tools_api::delete_mcp_server),
+        )
+        .route(
+            "/api/mcp-servers/{id}/test",
+            post(crate::tools_api::test_mcp_server),
+        )
+        .route(
+            "/api/mcp-servers/{id}/refresh",
+            post(crate::tools_api::test_mcp_server),
+        )
+        .route(
+            "/api/config",
+            get(crate::config_api::get_config).put(crate::config_api::put_config),
+        )
+        .route("/api/config/test", post(crate::config_api::test_config))
+        .route(
+            "/api/config/provider-models",
+            post(crate::config_api::provider_models),
+        )
+        .route(
+            "/api/config/profiles",
+            get(crate::config_profiles::list_profiles).post(crate::config_profiles::create_profile),
+        )
+        .route(
+            "/api/config/profiles/{name}",
+            put(crate::config_profiles::update_profile)
+                .delete(crate::config_profiles::delete_profile),
+        )
+        .route(
+            "/api/config/profiles/{name}/apply",
+            post(crate::config_profiles::apply_profile),
+        )
         .route("/api/problems", get(list_problems).post(create_problem))
         .route("/api/problems/{id}", get(get_problem))
         .route("/api/problems/{id}/messages", post(post_message))
@@ -72,8 +161,20 @@ pub fn router(state: Arc<AppState>) -> Router {
         )
         .route("/api/problems/{id}/events", get(get_events))
         .route("/api/problems/{id}/stream", get(stream_events))
-        .fallback(fallback)
-        .layer(DefaultBodyLimit::max(max_body))
+        .fallback(fallback);
+    let router = if state.config.max_upload_bytes == 0 {
+        // 0 means unlimited uploads: do not install an 8 MiB fallback limit.
+        router.layer(DefaultBodyLimit::disable())
+    } else {
+        let max_body = state
+            .config
+            .max_upload_bytes
+            .saturating_mul(state.config.max_files_per_upload)
+            .saturating_add(4 * 1024 * 1024)
+            .max(8 * 1024 * 1024);
+        router.layer(DefaultBodyLimit::max(max_body))
+    };
+    router
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
 }
@@ -145,6 +246,18 @@ fn json_body<T: DeserializeOwned>(payload: Result<Json<T>, JsonRejection>) -> Ap
     }
 }
 
+/// Parse an optional JSON request body. Only a genuinely empty body uses the
+/// caller's default request; non-empty malformed bodies (invalid JSON, wrong
+/// field types, trailing data) are rejected with `invalid_json`.
+fn optional_json_body<T: DeserializeOwned>(body: &[u8]) -> AppResult<Option<T>> {
+    if body.is_empty() {
+        return Ok(None);
+    }
+    serde_json::from_slice::<T>(body)
+        .map(Some)
+        .map_err(|error| AppError::bad_request("invalid_json", format!("请求 JSON 无效：{error}")))
+}
+
 // ---------------------------------------------------------------------------
 // Health, capabilities and problems
 // ---------------------------------------------------------------------------
@@ -158,7 +271,7 @@ async fn health() -> Json<HealthResponse> {
 }
 
 async fn capabilities(State(state): State<Arc<AppState>>) -> Json<CapabilitiesView> {
-    Json(state.capabilities.clone())
+    Json(state.current_capabilities())
 }
 
 async fn list_problems(State(state): State<Arc<AppState>>) -> AppResult<Json<ProblemListResponse>> {
@@ -178,20 +291,66 @@ struct ParsedMultipart {
     allow_external: bool,
 }
 
+fn map_file_stream_error(err: impl std::fmt::Display) -> AppError {
+    let msg = err.to_string();
+    if msg.to_ascii_lowercase().contains("limit") || msg.to_ascii_lowercase().contains("length") {
+        AppError::payload_too_large("上传内容超过服务端限制")
+    } else {
+        AppError::bad_request("invalid_multipart", "读取上传文件失败")
+    }
+}
+
+async fn read_text_field_bounded(
+    field: &mut axum::extract::multipart::Field<'_>,
+) -> AppResult<String> {
+    let mut bytes = Vec::new();
+    loop {
+        let chunk = field
+            .chunk()
+            .await
+            .map_err(|_| AppError::bad_request("invalid_multipart", "读取表单字段失败"))?;
+        let Some(chunk) = chunk else {
+            break;
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        if bytes.len().saturating_add(chunk.len()) > MAX_FORM_FIELD_BYTES {
+            return Err(AppError::payload_too_large("上传内容超过服务端限制"));
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| AppError::bad_request("invalid_multipart", "读取表单字段失败"))
+}
+
 async fn parse_multipart(
+    state: &Arc<AppState>,
     multipart: Result<Multipart, MultipartRejection>,
 ) -> AppResult<ParsedMultipart> {
     let mut multipart = multipart.map_err(|rejection| {
-        AppError::bad_request(
-            "invalid_multipart",
-            format!("multipart 请求无效：{rejection}"),
-        )
+        let msg = rejection.to_string();
+        if msg.to_ascii_lowercase().contains("limit") || msg.to_ascii_lowercase().contains("length")
+        {
+            AppError::payload_too_large("上传内容超过服务端限制")
+        } else {
+            AppError::bad_request(
+                "invalid_multipart",
+                format!("multipart 请求无效：{rejection}"),
+            )
+        }
     })?;
+    let tmp_dir = state.data_dir().join("upload-tmp");
+    tokio::fs::create_dir_all(&tmp_dir)
+        .await
+        .map_err(|err| AppError::internal(format!("创建上传临时目录失败：{err}")))?;
+    let max_upload_bytes = state.config.max_upload_bytes;
+    let mut request_file_bytes: u64 = 0;
     let mut fields = HashMap::new();
     let mut files = Vec::new();
     let mut allow_external = false;
     loop {
-        let field = match multipart.next_field().await {
+        let mut field = match multipart.next_field().await {
             Ok(Some(field)) => field,
             Ok(None) => break,
             Err(err) => {
@@ -216,32 +375,48 @@ async fn parse_multipart(
             if filename.trim().is_empty() && name.is_empty() {
                 continue;
             }
-            let bytes = field.bytes().await.map_err(|err| {
-                let msg = err.to_string();
-                if msg.to_ascii_lowercase().contains("limit")
-                    || msg.to_ascii_lowercase().contains("length")
-                {
-                    AppError::payload_too_large("上传内容超过服务端限制")
-                } else {
-                    AppError::bad_request("invalid_multipart", "读取上传文件失败")
+            let temp_path = tmp_dir.join(new_id("upload"));
+            let mut cleanup = TmpFileCleanup::new(temp_path.clone());
+            let mut file = tokio::fs::File::create(&temp_path)
+                .await
+                .map_err(|err| AppError::internal(format!("创建上传临时文件失败：{err}")))?;
+            let mut file_size: u64 = 0;
+            loop {
+                let chunk = field.chunk().await.map_err(map_file_stream_error)?;
+                let Some(chunk) = chunk else {
+                    break;
+                };
+                if chunk.is_empty() {
+                    continue;
                 }
-            })?;
+                let next_total = request_file_bytes.saturating_add(chunk.len() as u64);
+                if max_upload_bytes > 0 && next_total > max_upload_bytes as u64 {
+                    return Err(AppError::payload_too_large(format!(
+                        "本次上传的附件总大小为 {} 字节，超过单次上传上限 {} 字节",
+                        next_total, max_upload_bytes
+                    )));
+                }
+                file.write_all(&chunk)
+                    .await
+                    .map_err(|err| AppError::internal(format!("写入上传临时文件失败：{err}")))?;
+                request_file_bytes = next_total;
+                file_size = file_size.saturating_add(chunk.len() as u64);
+            }
+            file.flush()
+                .await
+                .map_err(|err| AppError::internal(format!("写入上传临时文件失败：{err}")))?;
+            drop(file);
             if filename.trim().is_empty() {
                 // An empty file input in a browser form: ignore if there are no bytes.
-                if bytes.is_empty() {
+                if file_size == 0 {
                     continue;
                 }
                 return Err(AppError::bad_request("invalid_filename", "文件名不能为空"));
             }
-            files.push(UploadFile {
-                filename,
-                bytes: bytes.to_vec(),
-            });
+            let path = cleanup.disarm_and_take();
+            files.push(UploadFile::from_temp_file(filename, path, file_size));
         } else {
-            let text = field
-                .text()
-                .await
-                .map_err(|_| AppError::bad_request("invalid_multipart", "读取表单字段失败"))?;
+            let text = read_text_field_bounded(&mut field).await?;
             if name == "allow_external" {
                 allow_external = parse_boolish(&text);
             }
@@ -304,7 +479,7 @@ async fn create_problem(
     State(state): State<Arc<AppState>>,
     multipart: Result<Multipart, MultipartRejection>,
 ) -> AppResult<Response> {
-    let parsed = parse_multipart(multipart).await?;
+    let parsed = parse_multipart(&state, multipart).await?;
     let target = parsed.fields.get("target").cloned().unwrap_or_default();
     let title = parsed
         .fields
@@ -343,7 +518,7 @@ async fn upload_materials(
     Path(id): Path<String>,
     multipart: Result<Multipart, MultipartRejection>,
 ) -> AppResult<Json<SimpleResponse>> {
-    let parsed = parse_multipart(multipart).await?;
+    let parsed = parse_multipart(&state, multipart).await?;
     let request_id = parsed
         .fields
         .get("request_id")
@@ -404,16 +579,12 @@ async fn control(
 async fn retry_task(
     State(state): State<Arc<AppState>>,
     Path((id, task_id)): Path<(String, String)>,
-    payload: Result<Json<RetryTaskRequest>, JsonRejection>,
+    body: Bytes,
 ) -> AppResult<Json<SimpleResponse>> {
-    let req = if payload.is_ok() {
-        json_body(payload)?
-    } else {
-        RetryTaskRequest {
-            request_id: None,
-            expected_control_version: None,
-        }
-    };
+    let req = optional_json_body::<RetryTaskRequest>(&body)?.unwrap_or(RetryTaskRequest {
+        request_id: None,
+        expected_control_version: None,
+    });
     let state_view = state.retry_task(&id, &task_id, req).await?;
     Ok(Json(SimpleResponse {
         ok: true,
@@ -424,16 +595,12 @@ async fn retry_task(
 async fn restore_snapshot(
     State(state): State<Arc<AppState>>,
     Path((id, snapshot_id)): Path<(String, String)>,
-    payload: Result<Json<RestoreRequest>, JsonRejection>,
+    body: Bytes,
 ) -> AppResult<Json<SimpleResponse>> {
-    let req = if payload.is_ok() {
-        json_body(payload)?
-    } else {
-        RestoreRequest {
-            request_id: None,
-            expected_control_version: None,
-        }
-    };
+    let req = optional_json_body::<RestoreRequest>(&body)?.unwrap_or(RestoreRequest {
+        request_id: None,
+        expected_control_version: None,
+    });
     let state_view = state.restore_snapshot(&id, &snapshot_id, req).await?;
     Ok(Json(SimpleResponse {
         ok: true,
@@ -525,6 +692,9 @@ async fn stream_events(
         let mut broadcast_rx = st.store.subscribe();
         let mut cursor = after;
         loop {
+            if tx.is_closed() {
+                return;
+            }
             match st.store.list_events(&pid, cursor).await {
                 Ok(resp) => {
                     for ev in resp.events {
@@ -553,6 +723,10 @@ async fn stream_events(
                 Err(_) => return,
             }
             tokio::select! {
+                // The response stream was dropped (client disconnected): stop
+                // polling SQLite and release the broadcast subscription even
+                // when no new events arrive.
+                _ = tx.closed() => return,
                 _ = st.runtime.shutdown.cancelled() => return,
                 res = broadcast_rx.recv() => {
                     if matches!(res, Err(RecvError::Closed)) { return; }

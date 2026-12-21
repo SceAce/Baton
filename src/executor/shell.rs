@@ -226,12 +226,37 @@ fn classify_exit(status: std::process::ExitStatus) -> ShellExit {
 }
 
 /// Run a shell command in `workspace_abs`.
+#[allow(dead_code)]
 pub(crate) async fn run(
     input: &ShellInput,
     workspace_abs: &std::path::Path,
     tmp_dir: &std::path::Path,
     output_limit_bytes: usize,
     cancel: &CancellationToken,
+) -> ShellRun {
+    run_with_stdin(
+        input,
+        workspace_abs,
+        tmp_dir,
+        output_limit_bytes,
+        cancel,
+        None,
+        &[],
+    )
+    .await
+}
+
+/// Run a shell command with optional stdin data and extra environment entries
+/// (e.g. SSH askpass variables). The base environment remains sanitized; extra
+/// entries are applied after the safe defaults.
+pub(crate) async fn run_with_stdin(
+    input: &ShellInput,
+    workspace_abs: &std::path::Path,
+    tmp_dir: &std::path::Path,
+    output_limit_bytes: usize,
+    cancel: &CancellationToken,
+    stdin_data: Option<Vec<u8>>,
+    extra_env: &[(String, String)],
 ) -> ShellRun {
     let cap = output_limit_bytes.max(1);
     let started = Instant::now();
@@ -249,7 +274,14 @@ pub(crate) async fn run(
     cmd.env("TMPDIR", tmp_dir);
     cmd.env("LANG", "C.UTF-8");
     cmd.env("LC_ALL", "C.UTF-8");
-    cmd.stdin(Stdio::null());
+    for (key, value) in extra_env {
+        cmd.env(key, value);
+    }
+    if stdin_data.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
     cmd.stdout(Stdio::piped());
     cmd.stderr(Stdio::piped());
     cmd.kill_on_drop(true);
@@ -272,6 +304,14 @@ pub(crate) async fn run(
         }
     };
     let pid = child.id();
+
+    if let (Some(data), Some(mut stdin)) = (stdin_data, child.stdin.take()) {
+        tokio::spawn(async move {
+            use tokio::io::AsyncWriteExt;
+            let _ = stdin.write_all(&data).await;
+            let _ = stdin.shutdown().await;
+        });
+    }
 
     let stdout_shared = SharedBuf::new();
     let stderr_shared = SharedBuf::new();

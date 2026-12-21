@@ -7,6 +7,7 @@ mod rounds;
 pub use actions::{CreateProblemParams, UploadFile};
 
 use crate::config::{AppConfig, Faults};
+use crate::config_api::ConfigRuntime;
 use crate::dialogue::DialogueService;
 use crate::error::{AppError, AppResult};
 use crate::executor::Executor;
@@ -16,9 +17,10 @@ use crate::probe;
 use crate::search::SearchService;
 use crate::snapshots;
 use crate::store::{AttemptFinalization, ClaimedAttempt, ProblemRecord, Store};
+use crate::tools::ToolManager;
 use crate::types::*;
 use crate::util::{canonical_json, elapsed_seconds_since, new_id, now_rfc3339, sha256_hex};
-use crate::workflow::{planner_from_config, Planner};
+use crate::workflow::{planner_from_app_config_with_tools, Planner, ReloadablePlanner};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
@@ -78,6 +80,13 @@ pub struct Runtime {
     active_rounds: StdMutex<HashMap<String, String>>,
     initializing: StdMutex<HashSet<String>>,
     attempt_cancels: StdMutex<HashMap<String, CancellationToken>>,
+    /// Per-problem timestamp of the first coordinator tick that held a round
+    /// to batch sibling reports. Cleared on round start, pause/stop, budget
+    /// wait or once the wait elapses.
+    batch_waiters: StdMutex<HashMap<String, std::time::Instant>>,
+    /// Problems whose next coordinator tick must skip report batching once
+    /// because a control action (pause/resume/stop/retry/...) changed state.
+    batch_bypass: StdMutex<HashSet<String>>,
     workers: StdMutex<Vec<JoinHandle<()>>>,
     coordinator: StdMutex<Option<JoinHandle<()>>>,
     observer: StdMutex<Option<JoinHandle<()>>>,
@@ -92,6 +101,8 @@ impl Runtime {
             active_rounds: StdMutex::new(HashMap::new()),
             initializing: StdMutex::new(HashSet::new()),
             attempt_cancels: StdMutex::new(HashMap::new()),
+            batch_waiters: StdMutex::new(HashMap::new()),
+            batch_bypass: StdMutex::new(HashSet::new()),
             workers: StdMutex::new(Vec::new()),
             coordinator: StdMutex::new(None),
             observer: StdMutex::new(None),
@@ -164,6 +175,53 @@ impl Runtime {
         }
     }
 
+    fn batch_wait_started(&self, problem_id: &str) -> Option<std::time::Instant> {
+        self.batch_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(problem_id)
+            .copied()
+    }
+
+    fn mark_batch_wait(&self, problem_id: &str) {
+        let mut guard = self.batch_waiters.lock().unwrap_or_else(|e| e.into_inner());
+        guard
+            .entry(problem_id.to_string())
+            .or_insert_with(std::time::Instant::now);
+    }
+
+    fn clear_batch_wait(&self, problem_id: &str) {
+        self.batch_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(problem_id);
+    }
+
+    fn request_batch_bypass(&self, problem_id: &str) {
+        self.batch_bypass
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(problem_id.to_string());
+    }
+
+    fn take_batch_bypass(&self, problem_id: &str) -> bool {
+        self.batch_bypass
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(problem_id)
+    }
+
+    fn retain_batch_waiters(&self, keep: &HashSet<String>) {
+        self.batch_waiters
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|problem_id, _| keep.contains(problem_id));
+        self.batch_bypass
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|problem_id| keep.contains(problem_id));
+    }
+
     fn add_worker(&self, handle: JoinHandle<()>) {
         let mut guard = self.workers.lock().unwrap_or_else(|e| e.into_inner());
         guard.retain(|h| !h.is_finished());
@@ -204,10 +262,13 @@ impl Drop for InitializingGuard {
 
 pub struct AppState {
     pub config: Arc<AppConfig>,
+    pub config_runtime: Arc<ConfigRuntime>,
+    pub reloadable_planner: Option<Arc<ReloadablePlanner>>,
     pub store: Arc<Store>,
     pub capabilities: CapabilitiesView,
     pub planner: Arc<dyn Planner>,
     pub fingerprint: Arc<FingerprintService>,
+    pub tools: Arc<ToolManager>,
     pub executor: Arc<Executor>,
     pub observer: Arc<ObserverService>,
     pub runtime: Arc<Runtime>,
@@ -220,19 +281,49 @@ impl AppState {
     ) -> AppResult<Arc<Self>> {
         std::fs::create_dir_all(&config.data_dir)?;
         let data_dir_lock = acquire_data_dir_lock(&config.data_dir)?;
+        let config_runtime = Arc::new(ConfigRuntime::new(&config));
         let config = Arc::new(config);
         let store = Store::open(&config.data_dir, config.event_retention)?;
-        let planner = planner.unwrap_or_else(|| planner_from_config(&config.workflow));
-        let fingerprint = Arc::new(FingerprintService::new(&config.fingerprint));
-        let search = Arc::new(SearchService::new(&config.search));
-        let dialogue = Arc::new(DialogueService::new(&config.dialogue));
-        let executor = Arc::new(Executor::new(
-            store.clone(),
-            config.clone(),
-            search,
-            dialogue,
-            fingerprint.clone(),
+        let runtime_router = Arc::new(config.effective_router());
+        let tools = Arc::new(ToolManager::from_config(&config));
+        let (planner, reloadable_planner) = match planner {
+            Some(planner) => (planner, None),
+            None => {
+                let inner = planner_from_app_config_with_tools(
+                    &config,
+                    Some(runtime_router.clone()),
+                    (*tools).clone(),
+                );
+                let reloadable = Arc::new(ReloadablePlanner::new(inner));
+                let planner_field: Arc<dyn Planner> = reloadable.clone();
+                (planner_field, Some(reloadable))
+            }
+        };
+        let fingerprint = Arc::new(FingerprintService::with_router(
+            &config.fingerprint,
+            runtime_router.clone(),
         ));
+        let search = Arc::new(SearchService::new(&config.search));
+        let dialogue = if config.dialogue_roles_configured() {
+            Arc::new(DialogueService::with_router(
+                &config.dialogue,
+                runtime_router.clone(),
+                config.legacy_endpoint_style,
+            ))
+        } else {
+            Arc::new(DialogueService::new(&config.dialogue))
+        };
+        let executor = Arc::new(
+            Executor::new(
+                store.clone(),
+                config.clone(),
+                search,
+                dialogue,
+                fingerprint.clone(),
+            )
+            .with_router(runtime_router.clone())
+            .with_tools(tools.clone()),
+        );
         let observer = Arc::new(ObserverService::new(store.clone()));
         let capabilities = build_capabilities(&config);
         let mut runtime_value = Runtime::new(config.faults.clone());
@@ -240,14 +331,23 @@ impl AppState {
         let runtime = Arc::new(runtime_value);
         let state = Arc::new(Self {
             config,
+            config_runtime,
+            reloadable_planner,
             store,
             capabilities,
             planner,
             fingerprint,
+            tools,
             executor,
             observer,
             runtime,
         });
+        // Attempt a short discovery pass for enabled MCP servers at startup.
+        // Failures are recorded in the MCP status cache and never block boot.
+        state
+            .tools
+            .refresh_all_mcp(Some(Duration::from_secs(5)))
+            .await;
         recover_startup(&state).await?;
         state.start_workers();
         Ok(state)
@@ -273,6 +373,22 @@ impl AppState {
             .coordinator
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = Some(coord_handle);
+
+        // Backfill historical report fingerprints in the background so an
+        // existing active problem (for example a waiting_user problem from a
+        // previous version) shows report fingerprints after restart without
+        // blocking startup or delaying newly arriving reports.
+        let backfill_state = self.clone();
+        let backfill_handle = tokio::spawn(async move {
+            let created = rounds::backfill_historical_report_fingerprints(&backfill_state).await;
+            if created > 0 {
+                tracing::info!(
+                    created,
+                    "startup historical report fingerprint backfill finished"
+                );
+            }
+        });
+        self.runtime.add_worker(backfill_handle);
     }
 
     /// Abort background workers. On next startup any in-flight attempt/run is
@@ -338,8 +454,21 @@ impl AppState {
 
     pub async fn load_state(&self, problem_id: &str) -> AppResult<ProblemState> {
         self.store
-            .load_state(problem_id, self.capabilities.clone())
+            .load_state(problem_id, self.current_capabilities())
             .await
+    }
+
+    /// Capabilities computed from the live effective configuration so that
+    /// hot-applied config/model-profile updates are reflected immediately.
+    pub fn current_capabilities(&self) -> CapabilitiesView {
+        build_capabilities(&self.config_runtime.effective_snapshot())
+    }
+
+    /// Backfill missing `kind="report"` fingerprints for historical completed
+    /// reports of active problems. Startup runs this asynchronously; it is
+    /// idempotent (deduplicated by attempt id) and safe to await again.
+    pub async fn backfill_report_fingerprints(self: &Arc<Self>) -> usize {
+        rounds::backfill_historical_report_fingerprints(self).await
     }
 
     pub async fn list_problems(&self) -> AppResult<ProblemListResponse> {
@@ -380,6 +509,9 @@ pub fn build_capabilities(config: &AppConfig) -> CapabilitiesView {
                     Some(format!("本地知识库：{}", fp.kb_path.display()))
                 }
                 crate::config::FingerprintMode::Embedding => fp.model.clone(),
+                crate::config::FingerprintMode::LocalModel => {
+                    fp.model.clone().map(|model| format!("本地模型：{model}"))
+                }
                 crate::config::FingerprintMode::Unconfigured => Some("指纹匹配未配置".into()),
             },
         },
@@ -686,12 +818,15 @@ async fn coordinator_tick(state: &Arc<AppState>) -> AppResult<()> {
         return Ok(());
     }
     let problems = state.store.list_active_problem_records().await?;
+    let active_ids: HashSet<String> = problems.iter().map(|p| p.id.clone()).collect();
+    state.runtime.retain_batch_waiters(&active_ids);
     let mut running: Vec<ProblemRecord> = Vec::new();
     let mut excluded: Vec<String> = Vec::new();
 
     for p in problems {
         match p.status {
             ProblemStatus::Stopping => {
+                state.runtime.clear_batch_wait(&p.id);
                 let running_ids = state.store.list_running_attempt_ids(&p.id).await?;
                 if running_ids.is_empty() {
                     transition_stopping_to_stopped(state, &p.id).await?;
@@ -699,11 +834,13 @@ async fn coordinator_tick(state: &Arc<AppState>) -> AppResult<()> {
             }
             ProblemStatus::Running => {
                 if state.runtime.is_initializing(&p.id) {
+                    state.runtime.clear_batch_wait(&p.id);
                     excluded.push(p.id.clone());
                     continue;
                 }
                 let active = state.runtime.active_round(&p.id);
                 if let Some(reason) = limit_reason(&p) {
+                    state.runtime.clear_batch_wait(&p.id);
                     if active.is_none() {
                         transition_to_waiting(state, &p.id, reason).await?;
                     } else {
@@ -713,7 +850,10 @@ async fn coordinator_tick(state: &Arc<AppState>) -> AppResult<()> {
                 }
                 running.push(p);
             }
-            _ => {}
+            _ => {
+                state.runtime.clear_batch_wait(&p.id);
+                let _ = state.runtime.take_batch_bypass(&p.id);
+            }
         }
     }
 
@@ -738,27 +878,35 @@ async fn coordinator_tick(state: &Arc<AppState>) -> AppResult<()> {
             continue;
         }
         if state.runtime.active_round(&p.id).is_some() {
+            state.runtime.clear_batch_wait(&p.id);
             continue;
         }
         // Re-read the record: a round that committed while this tick was
         // running may have just reached the cost/time limit. Never start
         // another decision or queue claim after the limit.
         let Some(fresh) = state.store.get_problem_record(&p.id).await? else {
+            state.runtime.clear_batch_wait(&p.id);
             continue;
         };
         if fresh.status != ProblemStatus::Running {
+            state.runtime.clear_batch_wait(&p.id);
             continue;
         }
         if let Some(reason) = limit_reason(&fresh) {
+            state.runtime.clear_batch_wait(&p.id);
             transition_to_waiting(state, &p.id, reason).await?;
             continue;
         }
         let Some(snap) = state.store.coordinator_snapshot(&p.id).await? else {
+            state.runtime.clear_batch_wait(&p.id);
             continue;
         };
         if snap.status != ProblemStatus::Running {
+            state.runtime.clear_batch_wait(&p.id);
+            let _ = state.runtime.take_batch_bypass(&p.id);
             continue;
         }
+        let batch_bypass = state.runtime.take_batch_bypass(&p.id);
         let mut snap = snap;
 
         // All pending reports are missing-material reports: suppress them so
@@ -795,6 +943,7 @@ async fn coordinator_tick(state: &Arc<AppState>) -> AppResult<()> {
 
         if needs_round {
             if snap.round_count >= state.config.max_rounds_per_problem as i64 {
+                state.runtime.clear_batch_wait(&p.id);
                 transition_to_waiting(
                     state,
                     &p.id,
@@ -812,10 +961,58 @@ async fn coordinator_tick(state: &Arc<AppState>) -> AppResult<()> {
             if state.runtime.shutdown.is_cancelled() {
                 return Ok(());
             }
+            // Report batching: when the only pending input is reports and
+            // sibling attempts are still running, wait briefly so reports that
+            // finish close together reach the planner in one context instead of
+            // triggering back-to-back model rounds. Messages, retries, target
+            // updates, initial/resume input and exhausted budgets never wait.
+            let batch_wait_ms = state
+                .config_runtime
+                .effective_snapshot()
+                .report_batch_wait_ms;
+            // Every non-late report finalization bumps `input_revision`, so a
+            // report-only arrival makes `decided_revision < input_revision`
+            // true as well. Only batch when the revision gap is fully explained
+            // by the pending reports (no extra material/target/resume input).
+            let pending_report_count = snap.pending_reports.len() as i64;
+            let revision_gap = snap.input_revision.saturating_sub(snap.decided_revision);
+            let report_only_input = revision_gap <= pending_report_count;
+            let can_batch = batch_wait_ms > 0
+                && pending_reports
+                && !pending_msgs
+                && !snap.retry_granted
+                // Automatic model retries must resume immediately instead of
+                // waiting for sibling reports to batch.
+                && snap.model_retry_count == 0
+                && report_only_input
+                && !batch_bypass
+                && snap.running_attempts > 0;
+            if can_batch {
+                let wait = Duration::from_millis(batch_wait_ms);
+                let should_wait = match state.runtime.batch_wait_started(&p.id) {
+                    None => {
+                        state.runtime.mark_batch_wait(&p.id);
+                        tracing::debug!(
+                            problem_id = %p.id,
+                            batch_wait_ms,
+                            running_attempts = snap.running_attempts,
+                            "waiting briefly to batch sibling reports"
+                        );
+                        true
+                    }
+                    Some(started) => started.elapsed() < wait,
+                };
+                if should_wait {
+                    continue;
+                }
+            } else {
+                state.runtime.clear_batch_wait(&p.id);
+            }
             start_round(state, &p.id);
             continue;
         }
 
+        state.runtime.clear_batch_wait(&p.id);
         let has_work = snap.running_attempts > 0 || snap.queued_current_attempts > 0;
         if has_work {
             continue;
@@ -894,6 +1091,7 @@ async fn transition_to_waiting(
     problem_id: &str,
     reason: WaitingReason,
 ) -> AppResult<bool> {
+    state.runtime.clear_batch_wait(problem_id);
     let retention = state.store.event_retention();
     let pid = problem_id.to_string();
     let reason_clone = reason.clone();
@@ -987,6 +1185,7 @@ async fn transition_stopping_to_stopped(
 }
 
 fn start_round(state: &Arc<AppState>, problem_id: &str) {
+    state.runtime.clear_batch_wait(problem_id);
     if state.runtime.shutdown.is_cancelled() {
         return;
     }
@@ -1083,6 +1282,24 @@ fn spawn_attempt(state: &Arc<AppState>, claimed: ClaimedAttempt) {
 // ---------------------------------------------------------------------------
 // Context / sanitisation helpers shared with rounds and actions
 // ---------------------------------------------------------------------------
+
+/// Bounded byte prefix read for fingerprinting and decision excerpts. Reading
+/// a fixed prefix keeps memory safe for multi-GB text/VM attachments.
+pub(crate) const FINGERPRINT_TEXT_PREFIX_BYTES: usize = 1024 * 1024;
+pub(crate) const FINGERPRINT_TEXT_PREFIX_CHARS: usize = 262_144;
+
+/// Read at most `max_bytes` from the start of a blob and decode it lossily.
+pub(crate) async fn read_blob_text_prefix(
+    path: &std::path::Path,
+    max_bytes: usize,
+) -> Option<String> {
+    use tokio::io::AsyncReadExt;
+    let file = tokio::fs::File::open(path).await.ok()?;
+    let mut limited = file.take(max_bytes as u64);
+    let mut bytes = Vec::with_capacity(max_bytes.min(64 * 1024));
+    limited.read_to_end(&mut bytes).await.ok()?;
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
 
 pub(crate) fn sanitize_json_strings(
     value: &serde_json::Value,
@@ -1227,3 +1444,30 @@ use rusqlite::OptionalExtension;
 
 // Provide the methods implemented in child modules to keep `mod.rs` readable.
 // (Rust allows inherent impls in child modules; see actions.rs / rounds.rs.)
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn read_blob_text_prefix_reads_only_bounded_prefix() {
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("large.txt");
+        std::fs::write(&path, b"0123456789ABCDEF").expect("write");
+        let text = read_blob_text_prefix(&path, 8).await.expect("prefix");
+        assert_eq!(text, "01234567");
+
+        // A truncated multi-byte character is decoded lossily, not read fully.
+        let utf8_path = dir.path().join("utf8.txt");
+        let mut bytes = "你好世界".as_bytes().to_vec();
+        bytes.truncate(4); // one full char + first byte of the next
+        std::fs::write(&utf8_path, &bytes).expect("write utf8");
+        let partial = read_blob_text_prefix(&utf8_path, 4).await.expect("prefix");
+        assert!(partial.starts_with('你'));
+        assert!(partial.contains('\u{FFFD}'));
+
+        assert!(read_blob_text_prefix(&dir.path().join("missing.txt"), 8)
+            .await
+            .is_none());
+    }
+}

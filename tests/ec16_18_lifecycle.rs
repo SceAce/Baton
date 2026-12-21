@@ -2690,3 +2690,53 @@ async fn ec18_configured_mock_cost_per_call_is_charged_and_adjust_resumes() {
 
     app.shutdown().await;
 }
+
+// ---------------------------------------------------------------------------
+// SSE disconnect cleanup
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn sse_disconnect_releases_background_stream_task() {
+    let app = TestApp::new().await;
+    let created = app.create(CreateReq::new("SSE 断线释放订阅")).await;
+    let pid = created.problem_id.clone();
+    let state = app
+        .wait_state(&pid, "初始轮次收敛", Duration::from_secs(10), |st| {
+            st.problem.status == ProblemStatus::WaitingUser
+        })
+        .await;
+
+    let sender = app.state.store.event_bus_sender();
+    let baseline = sender.receiver_count();
+    let url = format!(
+        "{}/api/problems/{}/stream?after={}",
+        app.base, pid, state.last_event_seq
+    );
+    let response = app.client.get(url).send().await.expect("SSE connect");
+    assert_eq!(response.status().as_u16(), 200);
+    wait_until_ok(
+        "SSE 后台任务订阅事件总线",
+        Duration::from_secs(2),
+        || async { sender.receiver_count() > baseline },
+    )
+    .await;
+
+    // Client disconnects while no new events are produced; the background
+    // task must notice the closed channel and release its broadcast receiver
+    // instead of polling SQLite forever.
+    drop(response);
+    let released = wait_until(
+        "SSE 断线后释放后台订阅",
+        Duration::from_secs(3),
+        || async { sender.receiver_count() <= baseline },
+    )
+    .await;
+    assert!(
+        released.is_ok(),
+        "SSE background task kept its broadcast subscription after disconnect: receivers={} baseline={}",
+        sender.receiver_count(),
+        baseline
+    );
+
+    app.shutdown().await;
+}

@@ -367,6 +367,65 @@ pub(super) fn looks_like_text(bytes: &[u8]) -> bool {
     (printable as f64) / (bytes.len() as f64) >= 0.85
 }
 
+/// Like [`looks_like_text`], but tolerates a byte prefix that was truncated in
+/// the middle of a UTF-8/UTF-16 character. Used for bounded large-file headers.
+pub(super) fn looks_like_text_prefix(bytes: &[u8], truncated: bool) -> bool {
+    if !truncated || bytes.is_empty() {
+        return looks_like_text(bytes);
+    }
+    if bytes.starts_with(&[0xef, 0xbb, 0xbf]) {
+        return utf8_prefix_valid(&bytes[3..]);
+    }
+    if bytes.starts_with(&[0xff, 0xfe, 0x00, 0x00]) || bytes.starts_with(&[0x00, 0x00, 0xfe, 0xff])
+    {
+        return true;
+    }
+    if bytes.starts_with(&[0xff, 0xfe]) || bytes.starts_with(&[0xfe, 0xff]) {
+        let mut len = bytes.len();
+        if !(len - 2).is_multiple_of(2) {
+            len -= 1;
+        }
+        // A truncated prefix may cut a surrogate pair; allow dropping one or
+        // two trailing UTF-16 code units.
+        for _ in 0..3 {
+            if len >= 2 && decode_utf16_with_bom(&bytes[..len]).is_some() {
+                return true;
+            }
+            if len <= 4 {
+                break;
+            }
+            len -= 2;
+        }
+        return false;
+    }
+    if utf8_prefix_is_text(bytes) {
+        return true;
+    }
+    if bytes.contains(&0) {
+        return false;
+    }
+    let printable = bytes
+        .iter()
+        .filter(|&&b| b >= 0x20 && b != 0x7f || matches!(b, b'\n' | b'\r' | b'\t'))
+        .count();
+    (printable as f64) / (bytes.len() as f64) >= 0.85
+}
+
+fn utf8_prefix_is_text(bytes: &[u8]) -> bool {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => !text.as_bytes().contains(&0),
+        Err(err) if err.error_len().is_none() => !bytes[..err.valid_up_to()].contains(&0),
+        Err(_) => false,
+    }
+}
+
+fn utf8_prefix_valid(bytes: &[u8]) -> bool {
+    match std::str::from_utf8(bytes) {
+        Ok(_) => true,
+        Err(err) => err.error_len().is_none(),
+    }
+}
+
 /// Decode UTF-16 with a BOM (`FF FE` little-endian, `FE FF` big-endian).
 /// Returns `None` for odd lengths, unpaired surrogates or UTF-32 BOMs.
 fn decode_utf16_with_bom(bytes: &[u8]) -> Option<(String, &'static str)> {
@@ -1086,6 +1145,7 @@ pub(super) fn archive_format_from_extension(extension: Option<&str>) -> Option<&
         Some("apk") => Some("apk"),
         Some("jar") => Some("jar"),
         Some("tar") => Some("tar"),
+        Some("ova") => Some("tar"),
         Some("gz") | Some("tgz") => Some("gzip"),
         Some("bz2") => Some("bzip2"),
         Some("xz") => Some("xz"),

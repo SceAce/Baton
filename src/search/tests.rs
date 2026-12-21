@@ -29,6 +29,7 @@ struct MockResponse {
     content_type: &'static str,
     body: String,
     delay: Duration,
+    location: Option<String>,
 }
 
 impl MockResponse {
@@ -38,6 +39,7 @@ impl MockResponse {
             content_type: "application/json",
             body: body.into(),
             delay: Duration::ZERO,
+            location: None,
         }
     }
 
@@ -47,6 +49,17 @@ impl MockResponse {
             content_type: "text/html; charset=utf-8",
             body: body.into(),
             delay: Duration::ZERO,
+            location: None,
+        }
+    }
+
+    fn redirect(location: impl Into<String>) -> Self {
+        Self {
+            status: 302,
+            content_type: "text/plain",
+            body: String::new(),
+            delay: Duration::ZERO,
+            location: Some(location.into()),
         }
     }
 
@@ -124,11 +137,13 @@ async fn mock_handler(State(state): State<Arc<MockState>>, request: Request) -> 
     if !state.response.delay.is_zero() {
         tokio::time::sleep(state.response.delay).await;
     }
-    Response::builder()
-        .status(
-            StatusCode::from_u16(state.response.status)
-                .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
-        )
+    let mut builder = Response::builder().status(
+        StatusCode::from_u16(state.response.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR),
+    );
+    if let Some(location) = &state.response.location {
+        builder = builder.header("location", location);
+    }
+    builder
         .header("content-type", state.response.content_type)
         .body(Body::from(state.response.body.clone()))
         .expect("mock response")
@@ -210,6 +225,7 @@ fn searxng_config(base_url: Option<String>, max_results: usize, timeout_secs: u6
         api_key: None,
         timeout_secs,
         max_results,
+        ..SearchConfig::default()
     }
 }
 
@@ -220,6 +236,7 @@ fn tavily_config(base_url: String, api_key: Option<&str>, max_results: usize) ->
         api_key: api_key.map(str::to_string),
         timeout_secs: 5,
         max_results,
+        ..SearchConfig::default()
     }
 }
 
@@ -230,6 +247,7 @@ fn brave_config(base_url: String, api_key: Option<&str>, max_results: usize) -> 
         api_key: api_key.map(str::to_string),
         timeout_secs: 5,
         max_results,
+        ..SearchConfig::default()
     }
 }
 
@@ -240,6 +258,7 @@ fn duckduckgo_config(base_url: String) -> SearchConfig {
         api_key: None,
         timeout_secs: 5,
         max_results: 5,
+        ..SearchConfig::default()
     }
 }
 
@@ -578,6 +597,7 @@ async fn unconfigured_configs_never_make_requests() {
     let outcome = service.search(&search_request()).await;
     assert_eq!(outcome.status, ModuleStatus::Unconfigured);
     assert_eq!(outcome.provider, "unconfigured");
+    assert_eq!(outcome.external_calls, 0);
     assert!(outcome.results.is_empty());
     let error = outcome.error.expect("error");
     assert!(error.contains("搜索服务未配置"), "error: {error}");
@@ -647,6 +667,7 @@ async fn fully_redacted_or_empty_queries_are_rejected_without_http() {
             })
             .await;
         assert_error(&outcome);
+        assert_eq!(outcome.external_calls, 0);
         assert_eq!(
             outcome.error.as_deref(),
             Some("查询为空或已被安全策略完全脱敏")
@@ -1225,4 +1246,355 @@ fn unsafe_or_redacted_queries_are_recognized() {
     assert!(prepare_search_query(&policy, PRIVATE_MARKER).is_err());
     assert!(prepare_search_query(&policy, PLACEHOLDER_FLAG).is_err());
     assert!(prepare_search_query(&policy, "   ").is_err());
+}
+
+// ---------------------------------------------------------------------------
+// DeepSeek search
+// ---------------------------------------------------------------------------
+
+fn deepseek_config(base_url: Option<String>, api_key: Option<&str>, count: usize) -> SearchConfig {
+    SearchConfig {
+        provider: Some(SearchProvider::DeepSeek),
+        base_url,
+        api_key: api_key.map(str::to_string),
+        timeout_secs: 5,
+        max_results: 6,
+        count,
+        need_content: false,
+        ..SearchConfig::default()
+    }
+}
+
+fn deepseek_ok_body() -> String {
+    serde_json::json!({
+        "results": [
+            {
+                "title": "  First Result  ",
+                "url": "https://Example.COM/a/?utm_source=news#frag",
+                "summary": "Summary one about alpha.",
+                "snippet": "Snippet ignored when summary exists.",
+                "content": "Long content ignored when summary exists.",
+                "site_name": "Example Site",
+                "date": "2026-01-01",
+                "authority": 0.4,
+                "rerank_score": 0.9
+            },
+            {
+                "title": "First Result mirror",
+                "url": "https://example.com/a?utm_medium=social",
+                "summary": "",
+                "snippet": "Snippet two about beta.",
+                "site_name": "Mirror Site",
+                "rerank_score": 0.5
+            },
+            {
+                "title": "Third result",
+                "url": "https://other.example/page",
+                "summary": null,
+                "snippet": "Snippet three.",
+                "authority": 0.35,
+                "content": "Full page content three"
+            },
+            {
+                "title": "Fourth result",
+                "url": "https://fourth.example/doc",
+                "content": "Content-only summary."
+            },
+            {
+                "title": "Dropped script link",
+                "url": "javascript:alert(1)",
+                "summary": "must be dropped"
+            }
+        ]
+    })
+    .to_string()
+}
+
+#[test]
+fn deepseek_endpoint_normalization_covers_base_forms() {
+    assert_eq!(
+        provider_endpoint("https://api.deepseek.com", SearchProvider::DeepSeek)
+            .expect("endpoint")
+            .as_str(),
+        "https://api.deepseek.com/v1/tools/search"
+    );
+    assert_eq!(
+        provider_endpoint("https://api.deepseek.com/v1", SearchProvider::DeepSeek)
+            .expect("endpoint")
+            .as_str(),
+        "https://api.deepseek.com/v1/tools/search"
+    );
+    assert_eq!(
+        provider_endpoint("https://api.deepseek.com/v1/", SearchProvider::DeepSeek)
+            .expect("endpoint")
+            .as_str(),
+        "https://api.deepseek.com/v1/tools/search"
+    );
+    assert_eq!(
+        provider_endpoint(
+            "https://api.deepseek.com/v1/tools/search",
+            SearchProvider::DeepSeek
+        )
+        .expect("endpoint")
+        .as_str(),
+        "https://api.deepseek.com/v1/tools/search"
+    );
+    assert_eq!(
+        provider_endpoint("http://127.0.0.1:9000", SearchProvider::DeepSeek)
+            .expect("endpoint")
+            .as_str(),
+        "http://127.0.0.1:9000/tools/search"
+    );
+    assert_eq!(
+        provider_endpoint("http://127.0.0.1:9000/api", SearchProvider::DeepSeek)
+            .expect("endpoint")
+            .as_str(),
+        "http://127.0.0.1:9000/api/tools/search"
+    );
+}
+
+#[tokio::test]
+async fn deepseek_parses_results_merges_sources_and_reports_usage() {
+    let mock = MockServer::start(MockResponse::json(200, deepseek_ok_body())).await;
+    let config = deepseek_config(Some(mock.base_url()), Some("deepseek-secret-key"), 6);
+    let service = SearchService::new(&config);
+    assert!(service.is_configured());
+    assert_eq!(service.provider_name(), "deepseek");
+
+    let outcome = service.search(&search_request()).await;
+    assert_eq!(outcome.status, ModuleStatus::Ok, "outcome: {outcome:?}");
+    assert_eq!(outcome.provider, "deepseek");
+    assert!(outcome.error.is_none());
+    assert_eq!(outcome.results.len(), 3);
+
+    let first = &outcome.results[0];
+    assert_eq!(first.title, "First Result");
+    assert_eq!(first.url, "https://Example.COM/a/?utm_source=news#frag");
+    assert!(first.summary.contains("Summary one about alpha."));
+    assert!(first.summary.contains("Snippet two about beta."));
+    assert!(!first
+        .summary
+        .contains("Snippet ignored when summary exists."));
+    assert_eq!(first.sources.len(), 2);
+    assert_eq!(
+        first.sources[0].url,
+        "https://Example.COM/a/?utm_source=news#frag"
+    );
+    assert_eq!(
+        first.sources[1].url,
+        "https://example.com/a?utm_medium=social"
+    );
+    assert_eq!(first.site_name.as_deref(), Some("Example Site"));
+    assert_eq!(first.date.as_deref(), Some("2026-01-01"));
+    assert_eq!(first.score, Some(0.9));
+
+    let third = &outcome.results[1];
+    assert_eq!(third.title, "Third result");
+    assert_eq!(third.summary, "Snippet three.");
+    assert_eq!(third.score, Some(0.35));
+
+    let fourth = &outcome.results[2];
+    assert_eq!(fourth.summary, "Content-only summary.");
+
+    assert_eq!(outcome.external_calls, 1);
+    let usage = outcome.usage.as_ref().expect("deepseek usage");
+    assert_eq!(usage.calls, 1);
+    assert!((usage.cost_usd - 0.00075).abs() < 1e-12);
+    assert_eq!(usage.provider.as_deref(), Some("deepseek"));
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 1);
+    let request = &requests[0];
+    assert_eq!(request.method, "POST");
+    assert_eq!(request.path, "/tools/search");
+    assert_eq!(
+        request.header("authorization"),
+        Some("Bearer deepseek-secret-key")
+    );
+    assert!(request
+        .header("content-type")
+        .is_some_and(|value| value.starts_with("application/json")));
+    let body = request.body_json();
+    assert_eq!(body["query"], SANITIZED_QUERY);
+    assert_eq!(body["count"], 6);
+    assert_eq!(body["need_content"], false);
+    assert!(body.get("ori_question").is_none());
+    assert!(body.get("localization").is_none());
+    assert_no_raw_user_secrets(&requests);
+}
+
+#[tokio::test]
+async fn deepseek_sends_optional_config_and_sanitizes_them() {
+    let mock = MockServer::start(MockResponse::json(200, r#"{"results":[]}"#)).await;
+    let mut config = deepseek_config(Some(mock.base_url()), Some("key-123"), 12);
+    config.need_content = true;
+    config.ori_question = Some(format!("original {PRIVATE_MARKER} question"));
+    config.localization = Some("zh-CN".to_string());
+    let service = SearchService::new(&config);
+    let outcome = service.search(&search_request()).await;
+    assert_eq!(outcome.status, ModuleStatus::NoMatch);
+
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 1);
+    let body = requests[0].body_json();
+    assert_eq!(body["count"], 12);
+    assert_eq!(body["need_content"], true);
+    let ori = body["ori_question"].as_str().expect("ori_question string");
+    assert!(ori.contains("[REDACTED_PRIVATE]"), "{ori}");
+    assert!(!ori.contains(PRIVATE_MARKER));
+    assert_eq!(body["localization"], "zh-CN");
+    assert_no_raw_user_secrets(&requests);
+}
+
+#[tokio::test]
+async fn deepseek_empty_results_is_nomatch_with_usage() {
+    let mock = MockServer::start(MockResponse::json(200, r#"{"results":[]}"#)).await;
+    let service = SearchService::new(&deepseek_config(Some(mock.base_url()), Some("key-123"), 6));
+    let outcome = service.search(&search_request()).await;
+    assert_eq!(outcome.status, ModuleStatus::NoMatch);
+    assert!(outcome.results.is_empty());
+    assert!(outcome.error.is_none());
+    assert_eq!(outcome.external_calls, 1);
+    let usage = outcome.usage.expect("usage on successful empty call");
+    assert_eq!(usage.calls, 1);
+    assert!((usage.cost_usd - 0.00075).abs() < 1e-12);
+}
+
+#[tokio::test]
+async fn deepseek_http_errors_are_specific_and_never_leak_secrets() {
+    let api_key = "sk-deepseek-secret-key-0001";
+    let body = format!(
+        r#"{{"error":"backend detail {api_key} {PRIVATE_MARKER} {PLACEHOLDER_KEY} {PLACEHOLDER_FLAG}"}}"#
+    );
+    let cases = [
+        (401, "鉴权"),
+        (402, "额度"),
+        (429, "频繁"),
+        (500, "暂时不可用"),
+        (503, "暂时不可用"),
+    ];
+    for (status, expected_fragment) in cases {
+        let mock = MockServer::start(MockResponse::json(status, body.clone())).await;
+        let service = SearchService::new(&deepseek_config(Some(mock.base_url()), Some(api_key), 6));
+        let outcome = service.search(&search_request()).await;
+        assert_eq!(outcome.status, ModuleStatus::Error, "HTTP {status}");
+        assert!(outcome.results.is_empty());
+        assert!(outcome.usage.is_none());
+        assert_eq!(outcome.external_calls, 1, "HTTP call was actually made");
+        let error = outcome.error.expect("error");
+        assert!(error.contains(&status.to_string()), "{error}");
+        assert!(error.contains(expected_fragment), "{error}");
+        for leaked in [
+            api_key,
+            "backend detail",
+            PRIVATE_MARKER,
+            PLACEHOLDER_KEY,
+            PLACEHOLDER_FLAG,
+            SANITIZED_QUERY,
+        ] {
+            assert!(!error.contains(leaked), "error leaked {leaked:?}: {error}");
+        }
+        assert_eq!(mock.requests().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn deepseek_bad_json_and_missing_results_are_errors() {
+    let body = format!("not json {PLACEHOLDER_KEY} {PLACEHOLDER_FLAG}");
+    let mock = MockServer::start(MockResponse::json(200, body)).await;
+    let service = SearchService::new(&deepseek_config(Some(mock.base_url()), Some("key-123"), 6));
+    let outcome = service.search(&search_request()).await;
+    assert_error(&outcome);
+    assert_eq!(outcome.external_calls, 1);
+    assert!(outcome.usage.is_none());
+    let error = outcome.error.expect("error");
+    assert!(error.contains("JSON"), "{error}");
+    assert!(!error.contains(PLACEHOLDER_KEY));
+    assert!(!error.contains("not json"));
+
+    for body in [
+        serde_json::json!({"ok": true}).to_string(),
+        serde_json::json!({"results": "nope"}).to_string(),
+    ] {
+        let mock = MockServer::start(MockResponse::json(200, body)).await;
+        let service =
+            SearchService::new(&deepseek_config(Some(mock.base_url()), Some("key-123"), 6));
+        let outcome = service.search(&search_request()).await;
+        assert_error(&outcome);
+        let error = outcome.error.expect("error");
+        assert!(error.contains("results"), "{error}");
+    }
+}
+
+#[tokio::test]
+async fn deepseek_timeout_maps_to_timeout() {
+    let mock = MockServer::start(
+        MockResponse::json(200, r#"{"results":[]}"#).delayed(Duration::from_millis(1600)),
+    )
+    .await;
+    let mut config = deepseek_config(Some(mock.base_url()), Some("key-123"), 6);
+    config.timeout_secs = 1;
+    let service = SearchService::new(&config);
+    let started = std::time::Instant::now();
+    let outcome = service.search(&search_request()).await;
+    assert_eq!(outcome.status, ModuleStatus::Timeout);
+    assert!(outcome.results.is_empty());
+    assert!(outcome.error.expect("error").contains("超时"));
+    assert!(outcome.usage.is_none());
+    assert_eq!(outcome.external_calls, 1);
+    assert!(started.elapsed() < Duration::from_millis(1400));
+    assert_eq!(mock.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn deepseek_redirect_is_not_followed_and_key_not_leaked() {
+    let target = MockServer::start(MockResponse::json(200, deepseek_ok_body())).await;
+    let redirector = MockServer::start(MockResponse::redirect(format!(
+        "{}/v1/tools/search",
+        target.base_url()
+    )))
+    .await;
+    let api_key = "sk-deepseek-redirect-secret";
+    let service = SearchService::new(&deepseek_config(
+        Some(redirector.base_url()),
+        Some(api_key),
+        6,
+    ));
+    let outcome = service.search(&search_request()).await;
+    assert_error(&outcome);
+    let error = outcome.error.expect("error");
+    assert!(error.contains("302"), "{error}");
+    assert!(!error.contains(api_key));
+    assert_eq!(redirector.requests().len(), 1);
+    assert_eq!(target.requests().len(), 0);
+}
+
+#[tokio::test]
+async fn deepseek_api_key_env_and_blank_direct_key() {
+    let name = "BATON_TEST_SEARCH_DEEPSEEK_KEY_ENV_7B2C";
+    std::env::set_var(name, "  sk-env-deepseek  ");
+    let mock = MockServer::start(MockResponse::json(200, r#"{"results":[]}"#)).await;
+    let mut config = deepseek_config(Some(mock.base_url()), Some("   "), 6);
+    config.api_key_env = Some(name.to_string());
+    let service = SearchService::new(&config);
+    assert!(service.is_configured());
+    let outcome = service.search(&search_request()).await;
+    assert_eq!(outcome.status, ModuleStatus::NoMatch);
+    let requests = mock.requests();
+    assert_eq!(requests.len(), 1);
+    assert_eq!(
+        requests[0].header("authorization"),
+        Some("Bearer sk-env-deepseek")
+    );
+    std::env::remove_var(name);
+
+    let mut missing = deepseek_config(Some(mock.base_url()), None, 6);
+    missing.api_key_env = Some(name.to_string());
+    let service = SearchService::new(&missing);
+    assert!(!service.is_configured());
+    let before = mock.requests().len();
+    let outcome = service.search(&search_request()).await;
+    assert_eq!(outcome.status, ModuleStatus::Unconfigured);
+    assert!(outcome.usage.is_none());
+    assert_eq!(mock.requests().len(), before);
 }

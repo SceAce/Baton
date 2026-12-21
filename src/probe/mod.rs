@@ -38,6 +38,21 @@ pub struct ProbeInput<'a> {
     pub provided_info: Vec<String>,
 }
 
+/// Bounded probe input for large attachments that are not loaded fully into
+/// memory. `head` is a limited prefix used for magic/metadata inspection; the
+/// real total size and streaming SHA-256 are supplied by the caller.
+pub struct LargeProbeInput<'a> {
+    pub material_id: &'a str,
+    pub filename: &'a str,
+    pub kind: MaterialKind,
+    pub mime: &'a str,
+    pub head: &'a [u8],
+    pub size: u64,
+    pub sha256: &'a str,
+    pub target: Option<&'a str>,
+    pub provided_info: Vec<String>,
+}
+
 // ---------------------------------------------------------------------------
 // Extension table
 // ---------------------------------------------------------------------------
@@ -622,6 +637,62 @@ const EXT_SPECS: &[ExtSpec] = &[
         kind: Other,
         mime: "application/octet-stream",
     },
+    // Virtual machine images and descriptors (misc / VM challenges).
+    ExtSpec {
+        ext: "vmdk",
+        kind: Other,
+        mime: "application/x-vmdk",
+    },
+    ExtSpec {
+        ext: "vdi",
+        kind: Other,
+        mime: "application/x-vdi",
+    },
+    ExtSpec {
+        ext: "vhd",
+        kind: Other,
+        mime: "application/x-vhd",
+    },
+    ExtSpec {
+        ext: "vhdx",
+        kind: Other,
+        mime: "application/x-vhdx",
+    },
+    ExtSpec {
+        ext: "qcow",
+        kind: Other,
+        mime: "application/x-qcow",
+    },
+    ExtSpec {
+        ext: "qcow2",
+        kind: Other,
+        mime: "application/x-qcow2",
+    },
+    ExtSpec {
+        ext: "ova",
+        kind: Archive,
+        mime: "application/x-virtualbox-ova",
+    },
+    ExtSpec {
+        ext: "ovf",
+        kind: Text,
+        mime: "application/xml",
+    },
+    ExtSpec {
+        ext: "vbox",
+        kind: Text,
+        mime: "application/xml",
+    },
+    ExtSpec {
+        ext: "vmsd",
+        kind: Text,
+        mime: "text/plain",
+    },
+    ExtSpec {
+        ext: "vmsn",
+        kind: Other,
+        mime: "application/octet-stream",
+    },
 ];
 
 fn lookup_extension(extension: &str) -> Option<&'static ExtSpec> {
@@ -673,31 +744,35 @@ fn unknown_format_error(filename: &str, extension: Option<&str>) -> FileReject {
     )
 }
 
-/// Validate an upload and classify it by extension and magic bytes.
+/// Classification metadata without loading the whole payload into memory.
+#[derive(Clone, Debug)]
+pub struct ClassifiedMeta {
+    pub filename: String,
+    pub kind: MaterialKind,
+    pub mime: String,
+}
+
+/// Classify an upload using a bounded header and the real total size.
 ///
-/// * Unknown / missing extensions fall back to magic sniffing; plain text with
-///   an unknown extension (e.g. `.xyz`) is rejected with `unknown_format`.
-/// * Text-like extensions containing binary payloads are refined to the magic
-///   kind (or `Binary`); binary extensions carrying ELF/archive/image/PDF magic
-///   are refined to that kind as well (e.g. `challenge.bin` that is really ELF).
-/// * The original bytes are never modified; `bytes` is copied into the result
-///   together with its SHA-256.
-pub fn classify_file(
+/// `max_bytes == 0` means no per-file size limit. `head` normally contains the
+/// full payload for small files and up to a bounded prefix for large files.
+pub fn classify_metadata(
     filename: &str,
-    bytes: &[u8],
+    head: &[u8],
+    total_size: u64,
     max_bytes: usize,
-) -> Result<ClassifiedFile, FileReject> {
+) -> Result<ClassifiedMeta, FileReject> {
     let filename = util::normalize_filename(filename)
         .map_err(|message| FileReject::new("invalid_filename", message))?;
-    if bytes.is_empty() {
+    if total_size == 0 {
         return Err(FileReject::new("empty_file", "不能上传空文件"));
     }
-    if bytes.len() > max_bytes {
+    if max_bytes > 0 && total_size > max_bytes as u64 {
         return Err(FileReject::new(
             "file_too_large",
             format!(
                 "文件过大：{} 字节超过上传限制 {} 字节（最多 {}）",
-                bytes.len(),
+                total_size,
                 max_bytes,
                 util::human_bytes(max_bytes as u64)
             ),
@@ -706,7 +781,8 @@ pub fn classify_file(
 
     let extension = extension_of(&filename);
     let spec = extension.as_deref().and_then(lookup_extension);
-    let magic = sniff_magic(bytes);
+    let magic = sniff_magic(head);
+    let truncated = total_size > head.len() as u64;
 
     let (kind, mime) = match spec {
         Some(spec) if spec.kind == Text => match magic {
@@ -715,7 +791,7 @@ pub fn classify_file(
             // no magic and stays Text.
             Some(magic) => (magic.kind, magic.mime),
             None => {
-                if parsers::looks_like_text(bytes) || parsers::has_text_bom(bytes) {
+                if parsers::looks_like_text_prefix(head, truncated) || parsers::has_text_bom(head) {
                     (Text, spec.mime)
                 } else {
                     // Binary data with no recognizable magic: keep it uploadable
@@ -745,10 +821,32 @@ pub fn classify_file(
         },
     };
 
-    Ok(ClassifiedFile {
+    Ok(ClassifiedMeta {
         filename,
         kind,
         mime: mime.to_string(),
+    })
+}
+
+/// Validate an upload and classify it by extension and magic bytes.
+///
+/// * Unknown / missing extensions fall back to magic sniffing; plain text with
+///   an unknown extension (e.g. `.xyz`) is rejected with `unknown_format`.
+/// * Text-like extensions containing binary payloads are refined to the magic
+///   kind (or `Binary`); binary extensions carrying ELF/archive/image/PDF magic
+///   are refined to that kind as well (e.g. `challenge.bin` that is really ELF).
+/// * The original bytes are never modified; `bytes` is copied into the result
+///   together with its SHA-256. `max_bytes == 0` means no size limit.
+pub fn classify_file(
+    filename: &str,
+    bytes: &[u8],
+    max_bytes: usize,
+) -> Result<ClassifiedFile, FileReject> {
+    let meta = classify_metadata(filename, bytes, bytes.len() as u64, max_bytes)?;
+    Ok(ClassifiedFile {
+        filename: meta.filename,
+        kind: meta.kind,
+        mime: meta.mime,
         bytes: bytes.to_vec(),
         sha256: util::sha256_hex(bytes),
     })
@@ -1062,7 +1160,16 @@ fn fill_other(result: &mut ProbeResult, bytes: &[u8]) {
     );
     let is_disk = matches!(
         extension.as_deref(),
-        Some("img") | Some("iso") | Some("rom")
+        Some("img")
+            | Some("iso")
+            | Some("rom")
+            | Some("vmdk")
+            | Some("vdi")
+            | Some("vhd")
+            | Some("vhdx")
+            | Some("qcow")
+            | Some("qcow2")
+            | Some("vmsn")
     );
     let is_pyc = extension.as_deref() == Some("pyc");
 
@@ -1109,31 +1216,37 @@ fn fill_other(result: &mut ProbeResult, bytes: &[u8]) {
     }
 }
 
-/// Probe one material version and return structured metadata.
-///
-/// Pure computation: no network, no external commands, no execution and no
-/// decompression. Unknown or unreliable fields are preserved in
-/// `unknown_fields`; `notes` explains what was and was not determined.
-pub fn probe_material(input: &ProbeInput<'_>) -> ProbeResult {
-    let (filename, filename_note) = match util::normalize_filename(input.filename) {
+#[allow(clippy::too_many_arguments)]
+fn base_probe_result(
+    material_id: &str,
+    filename: &str,
+    kind: MaterialKind,
+    mime: &str,
+    head: &[u8],
+    size: u64,
+    sha256: &str,
+    target: Option<&str>,
+    provided_info: &[String],
+) -> ProbeResult {
+    let (filename, filename_note) = match util::normalize_filename(filename) {
         Ok(normalized) => (normalized, None),
         Err(error) => (
-            input.filename.trim().to_string(),
+            filename.trim().to_string(),
             Some(format!("文件名未通过规范化检查（{error}），按原始名称记录")),
         ),
     };
     let extension = extension_of(&filename);
-    let mime = if input.mime.trim().is_empty() {
-        default_mime(input.kind, extension.as_deref(), input.bytes)
+    let mime = if mime.trim().is_empty() {
+        default_mime(kind, extension.as_deref(), head)
     } else {
-        input.mime.trim().to_string()
+        mime.trim().to_string()
     };
     let mut result = ProbeResult {
-        material_version_id: input.material_id.to_string(),
+        material_version_id: material_id.to_string(),
         filename,
-        size: input.bytes.len() as u64,
-        sha256: util::sha256_hex(input.bytes),
-        kind: input.kind,
+        size,
+        sha256: sha256.to_string(),
+        kind,
         mime,
         extension,
         ..ProbeResult::default()
@@ -1142,29 +1255,143 @@ pub fn probe_material(input: &ProbeInput<'_>) -> ProbeResult {
         result.notes.push(note);
     }
 
-    if let Some(target) = input.target {
+    if let Some(target) = target {
         result.interaction = Some(InteractionProbe {
             target: target.to_string(),
-            provided_info: input.provided_info.clone(),
+            provided_info: provided_info.to_vec(),
         });
-    } else if !input.provided_info.is_empty() {
+    } else if !provided_info.is_empty() {
         result.unknown_fields.push("interaction.target".into());
         result
             .notes
             .push("提供了题目交互信息但缺少目标（target），未生成 interaction；请补充目标".into());
     }
+    result
+}
 
-    match input.kind {
-        MaterialKind::Text => fill_text(&mut result, input.bytes),
-        MaterialKind::Elf => fill_elf(&mut result, input.bytes),
-        MaterialKind::Archive => fill_archive(&mut result, input.bytes),
-        MaterialKind::Pdf => fill_pdf(&mut result, input.bytes),
-        MaterialKind::Image => fill_image(&mut result, input.bytes),
-        MaterialKind::Binary => fill_binary(&mut result, input.bytes),
-        MaterialKind::Document => fill_document(&mut result, input.bytes),
-        MaterialKind::Other => fill_other(&mut result, input.bytes),
+fn fill_kind(result: &mut ProbeResult, kind: MaterialKind, bytes: &[u8]) {
+    match kind {
+        MaterialKind::Text => fill_text(result, bytes),
+        MaterialKind::Elf => fill_elf(result, bytes),
+        MaterialKind::Archive => fill_archive(result, bytes),
+        MaterialKind::Pdf => fill_pdf(result, bytes),
+        MaterialKind::Image => fill_image(result, bytes),
+        MaterialKind::Binary => fill_binary(result, bytes),
+        MaterialKind::Document => fill_document(result, bytes),
+        MaterialKind::Other => fill_other(result, bytes),
     }
+}
 
+/// Probe one material version and return structured metadata.
+///
+/// Pure computation: no network, no external commands, no execution and no
+/// decompression. Unknown or unreliable fields are preserved in
+/// `unknown_fields`; `notes` explains what was and was not determined.
+pub fn probe_material(input: &ProbeInput<'_>) -> ProbeResult {
+    let mut result = base_probe_result(
+        input.material_id,
+        input.filename,
+        input.kind,
+        input.mime,
+        input.bytes,
+        input.bytes.len() as u64,
+        &util::sha256_hex(input.bytes),
+        input.target,
+        &input.provided_info,
+    );
+    fill_kind(&mut result, input.kind, input.bytes);
+    dedup_preserve_order(&mut result.unknown_fields);
+    dedup_preserve_order(&mut result.notes);
+    result
+}
+
+fn fill_archive_large(result: &mut ProbeResult, head: &[u8], size: u64) {
+    let extension = result.extension.clone();
+    let magic = sniff_magic(head);
+    let format = archive_format_from_extension(extension.as_deref()).or_else(|| {
+        magic
+            .filter(|info| info.kind == MaterialKind::Archive)
+            .map(|info| info.format)
+    });
+    let size_label = util::human_bytes(size);
+    match format {
+        Some(format) => {
+            let encrypted = if matches!(format, "7z" | "rar") {
+                None
+            } else {
+                Some(false)
+            };
+            result.archive = Some(ArchiveProbe {
+                format: format.to_string(),
+                entry_count: 0,
+                entries: Vec::new(),
+                truncated: false,
+                encrypted,
+            });
+            result
+                .unknown_fields
+                .extend(["entry_count", "entries"].map(String::from));
+            if encrypted.is_none() {
+                result.unknown_fields.push("encrypted".into());
+            }
+            result.notes.push(format!(
+                "文件较大（{size_label}），仅记录基础元数据与哈希，未加载全文解析归档条目（格式：{format}）"
+            ));
+        }
+        None => {
+            result.archive = Some(ArchiveProbe {
+                format: "unknown".to_string(),
+                entry_count: 0,
+                entries: Vec::new(),
+                truncated: false,
+                encrypted: None,
+            });
+            result
+                .unknown_fields
+                .extend(["format", "entry_count", "entries", "encrypted"].map(String::from));
+            result.notes.push(format!(
+                "文件较大（{size_label}），仅记录基础元数据与哈希，未加载全文解析归档条目；无法从扩展名或文件头确定归档格式"
+            ));
+        }
+    }
+}
+
+/// Probe a large material using only a bounded header prefix. The full file is
+/// never read into memory: text statistics, archive central directories and
+/// deep structure parsing are skipped and explained in `notes`.
+pub fn probe_material_large(input: &LargeProbeInput<'_>) -> ProbeResult {
+    let mut result = base_probe_result(
+        input.material_id,
+        input.filename,
+        input.kind,
+        input.mime,
+        input.head,
+        input.size,
+        input.sha256,
+        input.target,
+        &input.provided_info,
+    );
+    let size_label = util::human_bytes(input.size);
+    match input.kind {
+        MaterialKind::Text => {
+            result.encoding = None;
+            result.text = None;
+            result
+                .unknown_fields
+                .extend(["encoding", "text"].map(String::from));
+            result.notes.push(format!(
+                "文件较大（{size_label}），仅记录基础元数据与哈希，未加载全文解析文本统计"
+            ));
+        }
+        MaterialKind::Archive => fill_archive_large(&mut result, input.head, input.size),
+        kind => {
+            fill_kind(&mut result, kind, input.head);
+            result.notes.push(format!(
+                "文件较大（{size_label}），仅记录基础元数据与哈希，未加载全文解析；探测仅基于前 {} 字节前缀",
+                input.head.len()
+            ));
+        }
+    }
     dedup_preserve_order(&mut result.unknown_fields);
     dedup_preserve_order(&mut result.notes);
     result

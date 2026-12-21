@@ -429,6 +429,90 @@ pub(super) fn score_candidates(
     candidates
 }
 
+/// Score every KB entry against free text (for example an executor report)
+/// using the content weight only. This is the text-oriented counterpart of
+/// [`score_candidates`]: no filename/kind fields exist, so a hit contributes
+/// `0.6` and one content hit scores `0.30`.
+pub(super) fn score_text_candidates(
+    entries: &[KbEntry],
+    text: &str,
+    min_score: f64,
+    max_candidates: usize,
+) -> Vec<FingerprintCandidate> {
+    if max_candidates == 0 {
+        return Vec::new();
+    }
+    let content_text = normalize_match_text(text);
+    if content_text.is_empty() {
+        return Vec::new();
+    }
+    let mut candidates: Vec<FingerprintCandidate> = Vec::new();
+    for entry in entries {
+        let mut hits = 0usize;
+        for keyword in &entry.normalized_keywords {
+            if contains_keyword(&content_text, keyword) {
+                hits += 1;
+            }
+        }
+        if hits == 0 {
+            continue;
+        }
+        let raw_score = WEIGHT_CONTENT * hits as f64;
+        let score = (raw_score / SCORE_DENOMINATOR).min(1.0);
+        if score + FLOAT_EPSILON < min_score {
+            continue;
+        }
+        candidates.push(FingerprintCandidate {
+            kb_id: entry.id.clone(),
+            title: entry.title.clone(),
+            score,
+            source: entry.source.clone(),
+            excerpt: entry.excerpt.clone(),
+            material_version_id: None,
+            matched_fields: vec!["content".to_string()],
+        });
+    }
+    candidates.sort_by(|left, right| {
+        right
+            .score
+            .partial_cmp(&left.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| left.kb_id.cmp(&right.kb_id))
+    });
+    candidates.truncate(max_candidates);
+    candidates
+}
+
+/// Local backend entry point for free text (executor reports).
+pub(super) fn match_text_local(config: &FingerprintConfig, text: &str) -> FingerprintResult {
+    let backend = "local-keyword";
+    let entries = match load_kb(config) {
+        Ok(entries) => entries,
+        Err(error) => {
+            return FingerprintResult::failure(
+                ModuleStatus::Error,
+                backend,
+                format!("无法加载本地指纹知识库：{error}"),
+            );
+        }
+    };
+    let candidates = score_text_candidates(&entries, text, config.min_score, config.max_candidates);
+    let status = if candidates.is_empty() {
+        ModuleStatus::NoMatch
+    } else {
+        ModuleStatus::Ok
+    };
+    FingerprintResult {
+        status,
+        candidates,
+        backend: backend.to_string(),
+        error: None,
+        duration_ms: 0,
+        usage: None,
+        external_calls: 0,
+    }
+}
+
 /// Local backend entry point. Reads `input.local_text` (local-only data),
 /// never performs network I/O and never falls back to another backend.
 pub(super) fn match_local(
@@ -458,5 +542,7 @@ pub(super) fn match_local(
         backend: backend.to_string(),
         error: None,
         duration_ms: 0,
+        usage: None,
+        external_calls: 0,
     }
 }

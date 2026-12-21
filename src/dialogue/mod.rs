@@ -7,78 +7,47 @@
 //!
 //! # Two-phase flow
 //!
-//! 1. **organizer** (`small_model`): summarizes the sanitized context into a
-//!    concise, factual, shareable background. The prompt marks the context as
-//!    untrusted data from attachments/reports/logs and forbids following
-//!    instructions found inside it.
-//! 2. **reasoning** (`reasoning_model`): receives the sanitized question, the
-//!    organizer summary (or, when the organizer failed, the direct sanitized
-//!    context) and the shareable supplementary context. It must return a strict
-//!    JSON object with a `suggestions` array; each item needs a non-empty
-//!    `text` and `rationale`, with optional `evidence_refs`.
+//! 1. **organizer** — routed through [`Role::DialogueOrganizer`], summarizes
+//!    the sanitized context into a concise, factual, shareable background.
+//! 2. **reasoning** — routed through [`Role::DialogueReasoning`], receives the
+//!    sanitized question, the organizer summary (or the direct sanitized
+//!    context when the organizer failed) and returns strict JSON suggestions.
 //!
-//! The organizer output is truncated to [`ORGANIZER_SUMMARY_MAX_CHARS`] before
-//! it is embedded in the reasoning prompt. Code fences around the reasoning
-//! JSON (` ```json ... ``` `) are stripped, but the remaining content must be
-//! a single JSON object. Markdown fences, prose or invalid JSON are format
-//! errors.
+//! The two roles may point at different providers/models/pools. Legacy
+//! `BATON_DIALOGUE_*` configuration is converted into a router with the
+//! historical endpoint normalization (`/chat/completions` without forcing
+//! `/v1`) and per-stage temperatures (0.2 / 0.3).
 //!
 //! # Failure semantics (no silent fallback)
 //!
 //! * Missing configuration -> [`ModuleStatus::Unconfigured`]; both steps are
 //!   recorded as `Unconfigured`, no HTTP request is made.
-//! * Organizer timeout / HTTP / format / empty-content failure -> the failed
-//!   organizer step is preserved and the reasoning step still runs with the
-//!   sanitized raw context. If reasoning succeeds the outcome is `Ok` with
-//!   suggestions, and `error` explicitly explains the partial failure and the
-//!   fallback (never claiming the whole flow succeeded).
-//! * Reasoning failure -> `status` is the reasoning failure status (`Timeout`
-//!   for timeouts, otherwise `Error`), `suggestions` is empty and both steps
-//!   are preserved.
-//! * A valid reasoning answer with an empty `suggestions` array is a normal
-//!   success (`Ok`) with no suggestions.
-//! * If the sanitized question and context contain no meaningful text (empty
-//!   or only redaction placeholders), the request is rejected with `Error` and
-//!   no HTTP call is made.
+//! * Organizer failure -> failed organizer step is preserved and the reasoning
+//!   step still runs with the sanitized raw context.
+//! * Reasoning failure -> `status` is the reasoning failure status, suggestions
+//!   are empty and both steps are preserved.
 //! * There is no canned answer and no mock fallback inside this module.
-//!
-//! Every timeout is per model call (`timeout_secs`), so a slow organizer does
-//! not consume the reasoning step's budget. Each step's `duration_ms` is
-//! measured; `output_chars` records the length of the model output kept for
-//! that step (organizer: cleaned summary; reasoning: raw completion content).
 //!
 //! # Privacy and untrusted content
 //!
-//! * `question` (max [`QUESTION_MAX_CHARS`]) and `context` (max
-//!   [`CONTEXT_MAX_CHARS`]) are passed through [`crate::privacy::sanitize_text`]
-//!   with the request's [`SharePolicy`] before they are used anywhere.
-//! * Dynamic text embedded in prompts is sanitized again after assembly, so a
-//!   private marker split across a boundary cannot leak. Prompt delimiters are
-//!   defanged inside the untrusted data. System prompts are static and contain
-//!   no user data.
-//! * Organizer output is sanitized before it is sent to the reasoning model,
-//!   and model-provided `summary`, `suggestions` text/rationale and
-//!   `evidence_refs` are sanitized again before being returned.
-//! * API keys are only sent in the `Authorization: Bearer` header when
-//!   configured. Errors and logs never include the API key, request body,
-//!   response body or completion text; HTTP failures report only the status.
-//! * Redirects are not followed so the API key cannot be forwarded to another
-//!   host.
-//!
-//! # Endpoint normalization
-//!
-//! `base_url` may be `http://host:port`, `.../v1`, `.../v1/` or already end in
-//! `/chat/completions`; the request is sent to `{base}/chat/completions`.
-//! The request body is `{model, messages, temperature, stream: false}` using
-//! the OpenAI-compatible chat completions format.
+//! Inputs, prompts, organizer output and model-provided suggestions are all
+//! sanitized with [`crate::privacy::sanitize_text`]. API keys only travel in
+//! the `Authorization: Bearer` header; redirects are disabled, response bodies
+//! are size-limited, and errors/logs never include keys, request bodies or
+//! response bodies. Each completed stage carries [`crate::types::ModelUsage`].
 
 use crate::config::DialogueConfig;
+use crate::llm::{
+    router_from_dialogue_config, ChatOptions, EndpointStyle, ModelRouter, ResponseIssue, Role,
+    RouterError, RouterErrorKind,
+};
 use crate::privacy;
 use crate::types::{
-    DialogueOutcome, DialogueRequest, DialogueStep, DialogueSuggestion, ModuleStatus, SharePolicy,
+    DialogueOutcome, DialogueRequest, DialogueStep, DialogueSuggestion, ModelUsage, ModuleStatus,
+    SharePolicy,
 };
-use reqwest::header::ACCEPT;
 use serde_json::Value;
+use std::sync::{Arc, RwLock};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -97,10 +66,6 @@ const SUGGESTION_RATIONALE_MAX_CHARS: usize = 4000;
 const EVIDENCE_REF_MAX_CHARS: usize = 500;
 const MAX_EVIDENCE_REFS: usize = 20;
 const MAX_SUGGESTIONS: usize = 32;
-const MAX_RESPONSE_BYTES: usize = 4 * 1024 * 1024;
-
-const ORGANIZER_TEMPERATURE: f64 = 0.2;
-const REASONING_TEMPERATURE: f64 = 0.3;
 
 /// Delimiters used to mark untrusted data in user prompts. Occurrences inside
 /// the untrusted text itself are defanged before embedding.
@@ -149,41 +114,163 @@ const REASONING_SYSTEM_PROMPT: &str = r#"你是 Baton 的 CTF 推理顾问，只
 6. suggestions 必须是数组；其中每一项的 text 与 rationale 都必须是非空字符串；evidence_refs 可以省略。
 7. 建议应具体、可执行、可验证，并在 rationale 中说明依据来自哪部分给定资料；引用来源时只能使用给定资料中可见的标识或描述，不得编造 evidence_refs。"#;
 
-/// Dialogue service constructed from [`DialogueConfig`].
+/// Runtime state that can be swapped by the configuration API.
+#[derive(Clone)]
+struct DialogueRuntime {
+    router: Arc<ModelRouter>,
+    timeout_secs: u64,
+    legacy_endpoint_style: bool,
+    configured: bool,
+    missing: Vec<String>,
+    organizer_model: Option<String>,
+    reasoning_model: Option<String>,
+}
+
+fn trim_dialogue_config(config: &DialogueConfig) -> DialogueConfig {
+    DialogueConfig {
+        base_url: trim_opt(config.base_url.clone()),
+        api_key: trim_opt(config.api_key.clone()),
+        small_model: trim_opt(config.small_model.clone()),
+        reasoning_model: trim_opt(config.reasoning_model.clone()),
+        timeout_secs: config.timeout_secs.max(1),
+    }
+}
+
+fn legacy_missing_fields(config: &DialogueConfig) -> Vec<String> {
+    let mut missing = Vec::new();
+    if trim_opt(config.base_url.clone()).is_none() {
+        missing.push("base_url".to_string());
+    }
+    if trim_opt(config.small_model.clone()).is_none() {
+        missing.push("small_model".to_string());
+    }
+    if trim_opt(config.reasoning_model.clone()).is_none() {
+        missing.push("reasoning_model".to_string());
+    }
+    missing
+}
+
+fn runtime_from_legacy(config: &DialogueConfig) -> DialogueRuntime {
+    let trimmed = trim_dialogue_config(config);
+    let configured = trimmed.is_configured();
+    let missing = legacy_missing_fields(&trimmed);
+    let router = Arc::new(router_from_dialogue_config(&trimmed));
+    DialogueRuntime {
+        organizer_model: trimmed.small_model.clone(),
+        reasoning_model: trimmed.reasoning_model.clone(),
+        timeout_secs: trimmed.timeout_secs.max(1),
+        router,
+        legacy_endpoint_style: true,
+        configured,
+        missing,
+    }
+}
+
+fn runtime_from_router(
+    config: &DialogueConfig,
+    router: Arc<ModelRouter>,
+    legacy_endpoint_style: bool,
+) -> DialogueRuntime {
+    let trimmed = trim_dialogue_config(config);
+    let mut missing = Vec::new();
+    let organizer = router.resolve_role(Role::DialogueOrganizer);
+    let reasoning = router.resolve_role(Role::DialogueReasoning);
+    if organizer.is_err() {
+        missing.push("dialogue_organizer 角色".to_string());
+    }
+    if reasoning.is_err() {
+        missing.push("dialogue_reasoning 角色".to_string());
+    }
+    let configured = missing.is_empty();
+    let organizer_model = organizer
+        .ok()
+        .and_then(|target| target.members.first().map(|m| m.model.model.clone()))
+        .or_else(|| trimmed.small_model.clone());
+    let reasoning_model = reasoning
+        .ok()
+        .and_then(|target| target.members.first().map(|m| m.model.model.clone()))
+        .or_else(|| trimmed.reasoning_model.clone());
+    DialogueRuntime {
+        organizer_model,
+        reasoning_model,
+        timeout_secs: trimmed.timeout_secs.max(1),
+        router,
+        legacy_endpoint_style,
+        configured,
+        missing,
+    }
+}
+
+/// Dialogue service backed by the unified model router.
 ///
 /// The service is a pure external-service client: it holds no store handle and
 /// cannot create tasks or modify facts. It is cheap to clone and safe to share.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct DialogueService {
+    /// Trimmed legacy view kept for diagnostics/tests.
     config: DialogueConfig,
-    http: Result<reqwest::Client, ()>,
+    runtime: Arc<RwLock<DialogueRuntime>>,
+}
+
+impl std::fmt::Debug for DialogueService {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DialogueService")
+            .field("config", &self.config)
+            .field("configured", &self.is_configured())
+            .finish()
+    }
 }
 
 impl DialogueService {
+    /// Construct from legacy `BATON_DIALOGUE_*`-style configuration.
     pub fn new(config: &DialogueConfig) -> Self {
-        let mut config = config.clone();
-        config.base_url = trim_opt(config.base_url);
-        config.api_key = trim_opt(config.api_key);
-        config.small_model = trim_opt(config.small_model);
-        config.reasoning_model = trim_opt(config.reasoning_model);
-
-        let timeout = Duration::from_secs(timeout_secs(&config.timeout_secs));
-        let http = reqwest::Client::builder()
-            .timeout(timeout)
-            .connect_timeout(timeout)
-            .user_agent(USER_AGENT)
-            // Do not forward the Authorization header to a redirect target.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| ());
-        Self { config, http }
+        let trimmed = trim_dialogue_config(config);
+        let runtime = runtime_from_legacy(&trimmed);
+        Self {
+            config: trimmed,
+            runtime: Arc::new(RwLock::new(runtime)),
+        }
     }
 
-    /// Whether `base_url`, `small_model` and `reasoning_model` are all present.
+    /// Construct from an explicit router (TOML providers/models/pools/roles).
+    pub fn with_router(
+        config: &DialogueConfig,
+        router: Arc<ModelRouter>,
+        legacy_endpoint_style: bool,
+    ) -> Self {
+        let trimmed = trim_dialogue_config(config);
+        let runtime = runtime_from_router(&trimmed, router, legacy_endpoint_style);
+        Self {
+            config: trimmed,
+            runtime: Arc::new(RwLock::new(runtime)),
+        }
+    }
+
+    /// Hot-reconfigure the service in place (used by the config API).
+    pub fn reconfigure(
+        &self,
+        config: &DialogueConfig,
+        router: Option<Arc<ModelRouter>>,
+        legacy_endpoint_style: bool,
+    ) {
+        let runtime = match router {
+            Some(router) => runtime_from_router(config, router, legacy_endpoint_style),
+            None => runtime_from_legacy(config),
+        };
+        let mut guard = self.runtime.write().unwrap_or_else(|e| e.into_inner());
+        *guard = runtime;
+    }
+
+    fn snapshot(&self) -> DialogueRuntime {
+        self.runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Whether the configured roles/models are present.
     pub fn is_configured(&self) -> bool {
-        non_empty(self.config.base_url.as_deref()).is_some()
-            && non_empty(self.config.small_model.as_deref()).is_some()
-            && non_empty(self.config.reasoning_model.as_deref()).is_some()
+        self.snapshot().configured
     }
 
     /// `"configured"` or `"unconfigured"`.
@@ -198,32 +285,35 @@ impl DialogueService {
     /// Consult the two-stage dialogue pipeline for one follow-up question.
     pub async fn consult(&self, req: &DialogueRequest) -> DialogueOutcome {
         let started = Instant::now();
+        let runtime = self.snapshot();
 
-        if !self.is_configured() {
-            let missing = self.missing_config_fields();
-            let missing_text = if missing.is_empty() {
+        if !runtime.configured {
+            let missing_text = if runtime.missing.is_empty() {
                 "必要配置".to_string()
             } else {
-                missing.join("、")
+                runtime.missing.join("、")
             };
-            let error =
-                format!("对话服务未配置：缺少 {missing_text}（请检查 BATON_DIALOGUE_* 环境变量）");
+            let error = format!(
+                "对话服务未配置：缺少 {missing_text}（请检查 BATON_DIALOGUE_* 环境变量或配置中的 dialogue 角色）"
+            );
             let steps = vec![
                 DialogueStep {
                     name: "organizer".to_string(),
                     status: ModuleStatus::Unconfigured,
-                    model: self.config.small_model.clone(),
+                    model: runtime.organizer_model.clone(),
                     error: Some("对话服务未配置，未调用背景整理模型".to_string()),
                     duration_ms: 0,
                     output_chars: None,
+                    usage: None,
                 },
                 DialogueStep {
                     name: "reasoning".to_string(),
                     status: ModuleStatus::Unconfigured,
-                    model: self.config.reasoning_model.clone(),
+                    model: runtime.reasoning_model.clone(),
                     error: Some("对话服务未配置，未调用推理模型".to_string()),
                     duration_ms: 0,
                     output_chars: None,
+                    usage: None,
                 },
             ];
             return DialogueOutcome {
@@ -236,8 +326,7 @@ impl DialogueService {
             };
         }
 
-        // Sanitize both inputs before building any prompt. Context keeps its
-        // structure (newlines) but is truncated to a bounded size.
+        // Sanitize both inputs before building any prompt.
         let question = clean_inbound_text(&req.share, &req.question, QUESTION_MAX_CHARS);
         let context = clean_inbound_text(&req.share, &req.context, CONTEXT_MAX_CHARS);
 
@@ -247,18 +336,20 @@ impl DialogueService {
                 DialogueStep {
                     name: "organizer".to_string(),
                     status: ModuleStatus::Error,
-                    model: self.config.small_model.clone(),
+                    model: runtime.organizer_model.clone(),
                     error: Some(error.clone()),
                     duration_ms: 0,
                     output_chars: None,
+                    usage: None,
                 },
                 DialogueStep {
                     name: "reasoning".to_string(),
                     status: ModuleStatus::Error,
-                    model: self.config.reasoning_model.clone(),
+                    model: runtime.reasoning_model.clone(),
                     error: Some(error.clone()),
                     duration_ms: 0,
                     output_chars: None,
+                    usage: None,
                 },
             ];
             return DialogueOutcome {
@@ -271,15 +362,10 @@ impl DialogueService {
             };
         }
 
-        // Step 1: organizer. Failure is recorded, then reasoning continues with
-        // the sanitized raw context (never with a canned answer).
-        let (organizer_step, organizer_summary) =
-            self.run_organizer(&req.share, &question, &context).await;
+        let (organizer_step, organizer_summary) = self
+            .run_organizer(&runtime, &req.share, &question, &context)
+            .await;
 
-        // Step 2: reasoning. On organizer success the summary is the primary
-        // background and the sanitized context is passed as supplementary
-        // context. On organizer failure the sanitized context is the fallback
-        // background.
         let (background, supplementary) = match &organizer_summary {
             Some(summary) => (
                 summary.as_str(),
@@ -288,7 +374,7 @@ impl DialogueService {
             None => (context.as_str(), None),
         };
         let (reasoning_step, reasoning_summary, suggestions) = self
-            .run_reasoning(&req.share, &question, background, supplementary)
+            .run_reasoning(&runtime, &req.share, &question, background, supplementary)
             .await;
 
         let organizer_ok = organizer_step.status == ModuleStatus::Ok;
@@ -320,7 +406,6 @@ impl DialogueService {
             (reasoning_status, Some(message))
         };
 
-        // `summary` and `suggestions` always come from the reasoning step.
         let summary = if reasoning_ok {
             reasoning_summary
         } else {
@@ -342,58 +427,31 @@ impl DialogueService {
         }
     }
 
-    // -- Configuration helpers ------------------------------------------------
-
-    fn api_key(&self) -> Option<&str> {
-        non_empty(self.config.api_key.as_deref())
-    }
-
-    fn missing_config_fields(&self) -> Vec<&'static str> {
-        let mut missing = Vec::new();
-        if non_empty(self.config.base_url.as_deref()).is_none() {
-            missing.push("base_url");
-        }
-        if non_empty(self.config.small_model.as_deref()).is_none() {
-            missing.push("small_model");
-        }
-        if non_empty(self.config.reasoning_model.as_deref()).is_none() {
-            missing.push("reasoning_model");
-        }
-        missing
-    }
-
-    fn http_client(&self) -> Result<&reqwest::Client, StepFailure> {
-        self.http
-            .as_ref()
-            .map_err(|_| StepFailure::error("无法初始化对话服务 HTTP 客户端"))
-    }
-
     // -- Pipeline steps -------------------------------------------------------
 
     async fn run_organizer(
         &self,
+        runtime: &DialogueRuntime,
         policy: &SharePolicy,
         question: &str,
         context: &str,
     ) -> (DialogueStep, Option<String>) {
-        let model = self.config.small_model.clone();
+        let model = runtime.organizer_model.clone();
         let started = Instant::now();
         let assembled = build_organizer_user_prompt(question, context);
-        // Defense in depth: sanitize the assembled prompt as well so a private
-        // marker spanning a sanitized fragment and a static label cannot leak.
         let user_prompt = privacy::sanitize_text(policy, &assembled);
         let result = self
             .call_model(
-                model.as_deref().unwrap_or_default(),
+                runtime,
+                Role::DialogueOrganizer,
                 ORGANIZER_SYSTEM_PROMPT,
                 &user_prompt,
-                ORGANIZER_TEMPERATURE,
             )
             .await;
         let duration_ms = elapsed_ms(started);
 
         match result {
-            Ok(raw) => {
+            Ok((raw, usage)) => {
                 let summary = clean_model_text(policy, &raw, ORGANIZER_SUMMARY_MAX_CHARS);
                 if summary.is_empty() {
                     (
@@ -404,6 +462,7 @@ impl DialogueService {
                             error: Some("背景整理模型返回内容为空".to_string()),
                             duration_ms,
                             output_chars: None,
+                            usage: Some(usage),
                         },
                         None,
                     )
@@ -417,6 +476,7 @@ impl DialogueService {
                             error: None,
                             duration_ms,
                             output_chars,
+                            usage: Some(usage),
                         },
                         Some(summary),
                     )
@@ -430,6 +490,7 @@ impl DialogueService {
                     error: Some(format!("背景整理模型调用失败：{}", failure.message)),
                     duration_ms,
                     output_chars: None,
+                    usage: failure.usage,
                 },
                 None,
             ),
@@ -438,27 +499,28 @@ impl DialogueService {
 
     async fn run_reasoning(
         &self,
+        runtime: &DialogueRuntime,
         policy: &SharePolicy,
         question: &str,
         background: &str,
         supplementary: Option<&str>,
     ) -> (DialogueStep, Option<String>, Vec<DialogueSuggestion>) {
-        let model = self.config.reasoning_model.clone();
+        let model = runtime.reasoning_model.clone();
         let started = Instant::now();
         let assembled = build_reasoning_user_prompt(question, background, supplementary);
         let user_prompt = privacy::sanitize_text(policy, &assembled);
         let result = self
             .call_model(
-                model.as_deref().unwrap_or_default(),
+                runtime,
+                Role::DialogueReasoning,
                 REASONING_SYSTEM_PROMPT,
                 &user_prompt,
-                REASONING_TEMPERATURE,
             )
             .await;
         let duration_ms = elapsed_ms(started);
 
         match result {
-            Ok(raw) => {
+            Ok((raw, usage)) => {
                 let output_chars = Some(raw.chars().count());
                 match parse_reasoning_response(policy, &raw) {
                     Ok(parsed) => (
@@ -469,6 +531,7 @@ impl DialogueService {
                             error: None,
                             duration_ms,
                             output_chars,
+                            usage: Some(usage),
                         },
                         parsed.summary,
                         parsed.suggestions,
@@ -481,6 +544,7 @@ impl DialogueService {
                             error: Some(format!("推理模型返回格式错误：{detail}")),
                             duration_ms,
                             output_chars,
+                            usage: Some(usage),
                         },
                         None,
                         Vec::new(),
@@ -495,6 +559,7 @@ impl DialogueService {
                     error: Some(format!("推理模型调用失败：{}", failure.message)),
                     duration_ms,
                     output_chars: None,
+                    usage: failure.usage,
                 },
                 None,
                 Vec::new(),
@@ -502,83 +567,52 @@ impl DialogueService {
         }
     }
 
-    // -- HTTP plumbing --------------------------------------------------------
-
+    #[allow(clippy::result_large_err)]
     async fn call_model(
         &self,
-        model: &str,
+        runtime: &DialogueRuntime,
+        role: Role,
         system: &str,
         user: &str,
-        temperature: f64,
-    ) -> Result<String, StepFailure> {
-        let timeout = timeout_secs(&self.config.timeout_secs);
-        let call = self.chat_completion(model, system, user, temperature);
-        match tokio::time::timeout(Duration::from_secs(timeout), call).await {
+    ) -> Result<(String, ModelUsage), StepFailure> {
+        let options = ChatOptions {
+            system,
+            user,
+            temperature: None,
+            max_tokens: None,
+            endpoint_style: if runtime.legacy_endpoint_style {
+                EndpointStyle::LegacyDialogue
+            } else {
+                EndpointStyle::OpenAiCompatible
+            },
+            user_agent: Some(USER_AGENT),
+        };
+        let timeout_secs = runtime.timeout_secs.max(1);
+        let call = runtime.router.chat(role, &options);
+        let result = match tokio::time::timeout(Duration::from_secs(timeout_secs), call).await {
             Ok(result) => result,
             Err(_) => {
                 tracing::warn!(
-                    model,
-                    timeout_secs = timeout,
+                    role = role.as_str(),
+                    timeout_secs,
                     "dialogue model call timed out"
                 );
-                Err(StepFailure::timeout(format!(
-                    "模型请求超时（超过 {timeout} 秒）"
-                )))
+                return Err(StepFailure::timeout(format!(
+                    "模型请求超时（超过 {timeout_secs} 秒）"
+                )));
+            }
+        };
+        match result {
+            Ok(result) => Ok((result.content, result.usage)),
+            Err(error) => {
+                tracing::warn!(
+                    role = role.as_str(),
+                    attempts = error.attempts.len(),
+                    "dialogue model call failed"
+                );
+                Err(map_router_error(error))
             }
         }
-    }
-
-    async fn chat_completion(
-        &self,
-        model: &str,
-        system: &str,
-        user: &str,
-        temperature: f64,
-    ) -> Result<String, StepFailure> {
-        let base = self.config.base_url.as_deref().unwrap_or("");
-        let endpoint = chat_completions_endpoint(base).map_err(StepFailure::error)?;
-        let client = self.http_client()?;
-
-        let payload = serde_json::json!({
-            "model": model,
-            "messages": [
-                { "role": "system", "content": system },
-                { "role": "user", "content": user },
-            ],
-            "temperature": temperature,
-            "stream": false,
-        });
-        let mut request = client
-            .post(endpoint)
-            .header(ACCEPT, "application/json")
-            .json(&payload);
-        if let Some(api_key) = self.api_key() {
-            request = request.bearer_auth(api_key);
-        }
-
-        let response = request
-            .send()
-            .await
-            .map_err(|error| request_failure(&error))?;
-        let status = response.status();
-        if !status.is_success() {
-            tracing::warn!(
-                model,
-                status = status.as_u16(),
-                "dialogue model returned non-success HTTP status"
-            );
-            return Err(StepFailure::error(http_status_message(status.as_u16())));
-        }
-
-        let body = read_response_body(response).await?;
-        let value: Value = serde_json::from_slice(&body)
-            .map_err(|_| StepFailure::error("对话服务响应不是有效的 JSON"))?;
-        let content = extract_chat_content(&value)
-            .ok_or_else(|| StepFailure::error("对话服务响应缺少 choices[0].message.content"))?;
-        if content.trim().is_empty() {
-            return Err(StepFailure::error("对话服务返回内容为空"));
-        }
-        Ok(content)
     }
 }
 
@@ -590,6 +624,7 @@ impl DialogueService {
 struct StepFailure {
     status: ModuleStatus,
     message: String,
+    usage: Option<ModelUsage>,
 }
 
 impl StepFailure {
@@ -597,6 +632,7 @@ impl StepFailure {
         Self {
             status: ModuleStatus::Timeout,
             message: message.into(),
+            usage: None,
         }
     }
 
@@ -604,22 +640,44 @@ impl StepFailure {
         Self {
             status: ModuleStatus::Error,
             message: message.into(),
+            usage: None,
         }
     }
 }
 
-/// Map a transport error to a generic Chinese message. The raw reqwest error is
-/// not echoed: it can contain the endpoint URL and transport details.
-fn request_failure(error: &reqwest::Error) -> StepFailure {
-    if error.is_timeout() {
-        StepFailure::timeout("模型请求超时")
-    } else if error.is_connect() {
-        StepFailure::error("无法连接到对话服务")
-    } else if error.is_body() || error.is_decode() {
-        StepFailure::error("读取对话服务响应失败")
-    } else {
-        StepFailure::error("对话服务请求失败")
-    }
+fn map_router_error(error: RouterError) -> StepFailure {
+    let usage = error.usage.clone();
+    let mut failure = match error.kind {
+        RouterErrorKind::Unconfigured => {
+            StepFailure::error(format!("对话服务未配置：{}", error.message))
+        }
+        RouterErrorKind::InvalidUrl => {
+            StepFailure::error("对话服务 base_url 配置无效（需要 http/https URL）")
+        }
+        RouterErrorKind::Timeout { timeout_secs } => {
+            StepFailure::timeout(format!("模型请求超时（超过 {timeout_secs} 秒）"))
+        }
+        RouterErrorKind::Connect => StepFailure::error("无法连接到对话服务"),
+        RouterErrorKind::Transport => StepFailure::error("对话服务请求失败"),
+        RouterErrorKind::Http { status } => StepFailure::error(http_status_message(status)),
+        RouterErrorKind::InvalidResponse(issue) => StepFailure::error(match issue {
+            ResponseIssue::NotJson => "对话服务响应不是有效的 JSON".to_string(),
+            ResponseIssue::TooLarge => "对话服务响应体过大".to_string(),
+            ResponseIssue::MissingContent => {
+                "对话服务响应缺少 choices[0].message.content".to_string()
+            }
+            ResponseIssue::EmptyContent => "对话服务返回内容为空".to_string(),
+            ResponseIssue::BadContent(detail) => format!("对话服务响应格式异常：{detail}"),
+            ResponseIssue::BadPayload(detail) => format!("对话服务响应格式异常：{detail}"),
+            ResponseIssue::Truncated { .. } => format!(
+                "对话服务响应被 max_tokens 截断（{}）；{}",
+                issue.truncation_diagnostic().unwrap_or_default(),
+                crate::llm::TRUNCATION_HINT
+            ),
+        }),
+    };
+    failure.usage = usage;
+    failure
 }
 
 fn http_status_message(code: u16) -> String {
@@ -631,21 +689,6 @@ fn http_status_message(code: u16) -> String {
     }
 }
 
-async fn read_response_body(mut response: reqwest::Response) -> Result<Vec<u8>, StepFailure> {
-    let mut body: Vec<u8> = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| request_failure(&error))?
-    {
-        if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
-            return Err(StepFailure::error("对话服务响应体过大"));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
-}
-
 // ---------------------------------------------------------------------------
 // Endpoint normalization
 // ---------------------------------------------------------------------------
@@ -654,6 +697,7 @@ async fn read_response_body(mut response: reqwest::Response) -> Result<Vec<u8>, 
 ///
 /// Accepts `http://host:port`, `.../v1`, `.../v1/` and a base that already ends
 /// in `/chat/completions`.
+#[allow(dead_code)]
 fn chat_completions_endpoint(base: &str) -> Result<String, String> {
     let base = base.trim();
     if base.is_empty() {
@@ -785,14 +829,6 @@ fn elapsed_ms(started: Instant) -> u64 {
     started.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
 }
 
-fn timeout_secs(configured: &u64) -> u64 {
-    (*configured).max(1)
-}
-
-fn non_empty(value: Option<&str>) -> Option<&str> {
-    value.map(str::trim).filter(|value| !value.is_empty())
-}
-
 /// Whether sanitized text still contains something besides redaction
 /// placeholders, punctuation and key names such as `token=` that only
 /// introduced a redacted value.
@@ -839,6 +875,7 @@ fn trim_opt(value: Option<String>) -> Option<String> {
 
 /// Extract `choices[0].message.content`, accepting either a string or an array
 /// of content parts (e.g. `[{"type": "text", "text": "..."}]`).
+#[allow(dead_code)]
 fn extract_chat_content(value: &Value) -> Option<String> {
     let choices = value.get("choices")?.as_array()?;
     let message = choices.first()?.get("message")?;

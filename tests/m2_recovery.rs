@@ -134,11 +134,15 @@ async fn m2_3_restart_marks_running_interrupted_and_starts_queued_task() {
         .expect("task B in context");
     assert_eq!(ctx_task_a.status, TaskStatus::Interrupted);
     // The coordinator claims the recovered queued task before/while starting
-    // the recovery round, so B may already be running in this captured context;
-    // either way it is the same attempt that continues after restart.
+    // the recovery round, so B may already be running — or have finished very
+    // quickly — by the time the context is captured; either way it is the same
+    // attempt that continues after restart.
     assert!(
-        matches!(ctx_task_b.status, TaskStatus::Queued | TaskStatus::Running),
-        "recovered task B should be queued or already claimed, got {:?}",
+        matches!(
+            ctx_task_b.status,
+            TaskStatus::Queued | TaskStatus::Running | TaskStatus::Completed
+        ),
+        "recovered task B should be queued, claimed or already completed, got {:?}",
         ctx_task_b.status
     );
     assert_eq!(ctx_task_b.attempt_count, 1);
@@ -222,10 +226,12 @@ async fn m2_3_restart_marks_running_interrupted_and_starts_queued_task() {
     assert_eq!(task_b_final.status, TaskStatus::Completed);
     let report_b_final = task_b_final.latest_report.clone().expect("B report final");
     assert_eq!(report_b_final.id, report_b.id);
-    assert_eq!(
-        report_b_final.processed_round,
-        Some(3),
-        "B report processed in round 3"
+    let b_round = report_b_final
+        .processed_round
+        .expect("B report must be processed after restart");
+    assert!(
+        matches!(b_round, 2 | 3),
+        "B report processed in round 2 (batched with the interrupted report) or round 3, got {b_round}"
     );
     assert!(!report_b_final.late);
     assert!(
@@ -267,26 +273,44 @@ async fn m2_3_restart_marks_running_interrupted_and_starts_queued_task() {
         "original material unchanged"
     );
 
-    // Planner calls: one for the interrupted report, one for B's report.
+    // Planner calls: one for the interrupted report, plus one for B's report
+    // if B finished after the first recovered context was captured. With report
+    // batching B may instead arrive together with the interrupted report.
+    let expected_calls = if b_round == 2 { 1 } else { 2 };
     assert_eq!(
         planner2.calls(),
-        2,
+        expected_calls,
         "unexpected extra planner rounds after restart"
     );
     let contexts = planner2.contexts();
-    let ctx2 = &contexts[1];
-    assert!(
-        ctx2.new_reports
-            .iter()
-            .any(|r| r.attempt_id == attempt_b.id && r.status == ReportStatus::Completed),
-        "second recovered round must see B's report"
-    );
-    assert!(
-        ctx2.new_reports
-            .iter()
-            .all(|r| r.attempt_id != attempt_a.id),
-        "interrupted report must not be processed twice"
-    );
+    if b_round == 3 {
+        let ctx2 = &contexts[1];
+        assert!(
+            ctx2.new_reports
+                .iter()
+                .any(|r| r.attempt_id == attempt_b.id && r.status == ReportStatus::Completed),
+            "second recovered round must see B's report"
+        );
+        assert!(
+            ctx2.new_reports
+                .iter()
+                .all(|r| r.attempt_id != attempt_a.id),
+            "interrupted report must not be processed twice"
+        );
+    } else {
+        assert!(
+            contexts[0]
+                .new_reports
+                .iter()
+                .any(|r| { r.attempt_id == attempt_b.id && r.status == ReportStatus::Completed }),
+            "batched recovered round must see both reports: {:?}",
+            contexts[0]
+                .new_reports
+                .iter()
+                .map(|r| (r.attempt_id.clone(), r.status))
+                .collect::<Vec<_>>()
+        );
+    }
 
     // Events: crash recovery + queued dispatch, no duplicate creation.
     let events = app2.all_events(&pid).await;

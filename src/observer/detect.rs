@@ -124,6 +124,40 @@ fn excerpt_for_match(line: &str, match_start: usize, match_end: usize) -> String
     truncate_chars(&out, MAX_EXCERPT_CHARS)
 }
 
+/// True for C/C++ brace-initialization of a type-suffixed identifier with a
+/// numeric literal, e.g. `uintptr_t{0}`, `int64_t{0x10}` or `size_t{12}`.
+/// Those are code constructs, not flag candidates.
+fn is_code_type_numeric_constructor(value: &str) -> bool {
+    let Some(open) = value.find('{') else {
+        return false;
+    };
+    if !value.ends_with('}') || open == 0 {
+        return false;
+    }
+    let prefix = &value[..open];
+    let inner = &value[open + 1..value.len() - 1];
+    if !prefix.ends_with("_t")
+        || !prefix
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_')
+        || !prefix
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphabetic())
+    {
+        return false;
+    }
+    let body = inner
+        .strip_prefix('+')
+        .or_else(|| inner.strip_prefix('-'))
+        .unwrap_or(inner);
+    if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        !hex.is_empty() && hex.chars().all(|ch| ch.is_ascii_hexdigit())
+    } else {
+        !body.is_empty() && body.chars().all(|ch| ch.is_ascii_digit())
+    }
+}
+
 fn scan_text_limited(text: &str, max_lines: Option<usize>) -> Vec<TextCandidate> {
     let mut out = Vec::new();
     for (idx, line) in text.lines().enumerate() {
@@ -134,6 +168,9 @@ fn scan_text_limited(text: &str, max_lines: Option<usize>) -> Vec<TextCandidate>
         for found in candidate_regex().find_iter(line) {
             let value = found.as_str().trim().to_string();
             if value.is_empty() {
+                continue;
+            }
+            if is_code_type_numeric_constructor(&value) {
                 continue;
             }
             let excerpt = excerpt_for_match(line, found.start(), found.end());
@@ -281,5 +318,45 @@ no match here: flag{} and just words";
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn code_type_numeric_constructs_are_not_candidates() {
+        let text = "\
+auto p = uintptr_t{0};
+int64_t{0x10} and size_t{12} and uintptr_t{-1}
+real: flag{123} CTF{0} flag{demo_candidate} flag{local_placeholder_run_it_online}
+mixed line: uintptr_t{0} flag{after_construct}";
+        let found = detect_candidates_in_text(text);
+        let values: Vec<&str> = found.iter().map(|c| c.value.as_str()).collect();
+        assert_eq!(
+            values,
+            vec![
+                "flag{123}",
+                "CTF{0}",
+                "flag{demo_candidate}",
+                "flag{local_placeholder_run_it_online}",
+                "flag{after_construct}",
+            ]
+        );
+        assert_eq!(
+            found.iter().map(|c| c.line).collect::<Vec<_>>(),
+            vec![3, 3, 3, 3, 4]
+        );
+        // Actual type constructors must be skipped even alone.
+        for skipped in ["uintptr_t{0}", "int64_t{0x10}", "size_t{12}"] {
+            assert!(
+                detect_candidates_in_text(skipped).is_empty(),
+                "{skipped} should be filtered"
+            );
+        }
+        // Numeric-looking flag prefixes that do not end in `_t` stay visible.
+        for kept in ["flag{123}", "CTF{0}", "flag{demo_candidate}"] {
+            assert_eq!(
+                detect_candidate_values(kept),
+                vec![kept.to_string()],
+                "{kept} must be kept"
+            );
+        }
     }
 }

@@ -233,20 +233,6 @@ fn run_mode_and_code(run: &DecisionRunView) -> (String, Option<String>) {
     (run.mode.clone(), run.error_code.clone())
 }
 
-async fn wait_failed_run(
-    app: &TestApp,
-    pid: &str,
-    expected_runs: usize,
-    label: &str,
-) -> ProblemState {
-    app.wait_state(pid, label, Duration::from_secs(25), |st| {
-        st.runs.len() == expected_runs
-            && st.runs.last().is_some_and(|r| r.status == "failed")
-            && st.problem.status == ProblemStatus::WaitingUser
-    })
-    .await
-}
-
 // ---------------------------------------------------------------------------
 // 1. Normal empty result
 // ---------------------------------------------------------------------------
@@ -495,6 +481,18 @@ async fn ec07_real_mode_unconfigured_never_silently_falls_back_to_mock() {
             .get("error_code")
             .and_then(|v| v.as_str())
             == Some("unconfigured")));
+        assert_eq!(
+            event_count(&events, "model_retry"),
+            0,
+            "case {label}: unconfigured is not retried automatically"
+        );
+        let retry_count = app
+            .state
+            .store
+            .model_retry_count(&pid)
+            .await
+            .expect("model retry count");
+        assert_eq!(retry_count, 0, "case {label}");
 
         app.shutdown().await;
     }
@@ -552,18 +550,27 @@ async fn ec07_real_mode_unconfigured_never_silently_falls_back_to_mock() {
 // 3. Main-model timeout
 // ---------------------------------------------------------------------------
 
-/// EC-07: a main-model timeout keeps the previous valid report and conclusion,
-/// commits nothing, dispatches no task, and can be retried from the last valid
-/// state.
+/// EC-07: a retryable upstream gateway timeout (HTTP 524) is retried
+/// automatically up to five times. Only after the automatic retry budget is
+/// exhausted does the problem wait for the human; the previous valid report
+/// and conclusion stay untouched, nothing is dispatched, and an explicit retry
+/// succeeds from the last valid state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn ec07_planner_timeout_keeps_previous_state_and_retries_successfully() {
+async fn ec07_planner_gateway_timeout_keeps_previous_state_and_retries_successfully() {
     let initial = initial_task_plan(&["初始事实A"], "初始有效结论").to_string();
     let timeout_reply = plan_content(&["不应提交事实"], "不应提交结论");
     let retry_reply = plan_content(&["重试事实B"], "重试成功结论");
+    let _ = timeout_reply;
     let mock = AsyncMock::start(move |call, _req| match call {
         1 => MockReplySpec::json(chat_reply(&initial)),
-        // Deliberately slower than the configured 1s timeout.
-        2 => MockReplySpec::delayed_json(chat_reply(&timeout_reply), 1500),
+        // Calls 2..=7 fail with a retryable gateway timeout HTTP 524: the
+        // first failure plus five automatic retries.
+        2..=7 => MockReplySpec {
+            status: 524,
+            content_type: "application/json",
+            body: r#"{"error":"upstream gateway timeout"}"#.to_string(),
+            delay_ms: 0,
+        },
         _ => MockReplySpec::json(chat_reply(&retry_reply)),
     })
     .await;
@@ -580,41 +587,59 @@ async fn ec07_planner_timeout_keeps_previous_state_and_retries_successfully() {
         .await;
     let pid = created.problem_id.clone();
 
-    // Round 1 commits a task and a conclusion; the task report triggers round 2,
-    // which blocks longer than the timeout.
+    // Round 1 commits a task and a conclusion; the task report triggers the
+    // report round, which blocks longer than the timeout and is retried
+    // automatically until the budget is exhausted.
     let failed = app
         .wait_state(
             &pid,
-            "主模型超时失败并保留旧报告与旧结论",
-            Duration::from_secs(25),
+            "主模型网关超时自动重试耗尽并保留旧报告与旧结论",
+            Duration::from_secs(45),
             |st| {
-                st.runs.len() == 2
-                    && st.runs[1].status == "failed"
+                st.runs.len() == 7
+                    && st.runs[1..7].iter().all(|run| {
+                        run.status == "failed" && run.error_code.as_deref() == Some("model_error")
+                    })
                     && st.problem.status == ProblemStatus::WaitingUser
                     && st.tasks.len() == 1
                     && st.tasks[0].status == TaskStatus::Completed
                     && st.reports.len() == 1
+                    && st.reports[0].processed_round.is_none()
             },
         )
         .await;
-    assert_eq!(mock.calls(), 2, "timeout request reached the local mock");
+    assert_eq!(mock.calls(), 7, "retry requests reached the local mock");
 
-    let run = &failed.runs[1];
-    assert_eq!(run.error_code.as_deref(), Some("model_timeout"));
-    assert_eq!(run.mode, "real");
-    assert!(
-        run.error_message
-            .as_deref()
-            .is_some_and(|m| m.contains("超时")),
-        "timeout message must be clear: {:?}",
-        run.error_message
-    );
+    for (index, run) in failed.runs[1..7].iter().enumerate() {
+        assert_eq!(
+            run.error_code.as_deref(),
+            Some("model_error"),
+            "failed attempt {}",
+            index + 1
+        );
+        assert_eq!(run.mode, "real");
+        assert!(
+            run.error_message
+                .as_deref()
+                .is_some_and(|m| m.contains("524") && m.contains("超时")),
+            "HTTP 524 message must be clear: {:?}",
+            run.error_message
+        );
+        assert_eq!(run.attempts.len(), 1, "attempt diagnostics are exposed");
+        assert_eq!(run.attempts[0].status, Some(524));
+        assert!(!run.attempts[0].ok);
+    }
     let waiting = failed
         .problem
         .waiting_reason
         .as_ref()
         .expect("waiting reason");
     assert_eq!(waiting.code, WaitingCode::ModelError);
+    assert!(
+        waiting.message.contains("已自动重试 5 次仍失败"),
+        "waiting message: {}",
+        waiting.message
+    );
     assert!(
         waiting.message.contains("超时"),
         "waiting message: {}",
@@ -630,6 +655,10 @@ async fn ec07_planner_timeout_keeps_previous_state_and_retries_successfully() {
         "waiting message: {}",
         waiting.message
     );
+    let details = waiting.details.as_ref().expect("waiting details");
+    assert_eq!(details["auto_retry_attempts"], 5);
+    assert_eq!(details["max_auto_retries"], 5);
+    assert_eq!(details["attempts"][0]["status"], 524);
 
     // The previous valid state and the pending report are untouched.
     assert_eq!(
@@ -666,44 +695,92 @@ async fn ec07_planner_timeout_keeps_previous_state_and_retries_successfully() {
     );
     assert_eq!(failed.problem.outcome, None);
     assert!(failed.problem.completion.is_none());
+    let retry_count = app
+        .state
+        .store
+        .model_retry_count(&pid)
+        .await
+        .expect("model retry count");
+    assert_eq!(
+        retry_count, 5,
+        "retry budget exhausted at five automatic retries"
+    );
 
     let events = app.all_events(&pid).await;
     assert_eq!(event_count(&events, "round_committed"), 1);
     let round_failed = events_of_kind(&events, "round_failed");
-    assert_eq!(round_failed.len(), 1);
-    assert_eq!(
-        round_failed[0]
+    assert_eq!(round_failed.len(), 6);
+    assert!(round_failed
+        .iter()
+        .all(|e| e.payload.get("error_code").and_then(|v| v.as_str()) == Some("model_error")));
+    let model_retries = events_of_kind(&events, "model_retry");
+    assert_eq!(model_retries.len(), 5);
+    for (index, event) in model_retries.iter().enumerate() {
+        assert_eq!(
+            event.payload.get("attempt").and_then(|v| v.as_i64()),
+            Some(index as i64 + 1),
+            "attempt numbering: {:?}",
+            event.payload
+        );
+        assert_eq!(
+            event.payload.get("max_retries").and_then(|v| v.as_i64()),
+            Some(5)
+        );
+        assert_eq!(
+            event.payload.get("error_code").and_then(|v| v.as_str()),
+            Some("model_error")
+        );
+        assert!(event
             .payload
-            .get("error_code")
-            .and_then(|v| v.as_str()),
-        Some("model_timeout")
-    );
+            .get("message")
+            .and_then(|v| v.as_str())
+            .is_some_and(|m| m.contains("524") && m.contains("超时")));
+        let pos = events
+            .events
+            .iter()
+            .position(|e| e.seq == event.seq)
+            .expect("event index");
+        assert!(pos > 0);
+        assert_eq!(
+            events.events[pos - 1].kind,
+            "round_failed",
+            "model_retry must directly follow round_failed"
+        );
+        assert_eq!(
+            events.events[pos - 1].payload.get("run_id"),
+            event.payload.get("run_id")
+        );
+    }
     assert_eq!(
         event_count(&events, "task_created"),
         1,
         "no task created by the failed round"
     );
-    assert!(events_of_kind(&events, "waiting").iter().any(|e| e
-        .payload
-        .get("error_code")
-        .and_then(|v| v.as_str())
-        == Some("model_timeout")));
+    assert_eq!(
+        events_of_kind(&events, "waiting")
+            .iter()
+            .filter(|e| e.payload.get("error_code").and_then(|v| v.as_str()) == Some("model_error"))
+            .count(),
+        1,
+        "waiting only after the automatic retry budget is exhausted"
+    );
     assert_eq!(event_count(&events, "problem_finished"), 0);
 
-    // The retry request is built from the last valid state (old conclusion,
+    // Every retry request is built from the last valid state (old conclusion,
     // facts and the retained report are in the context).
     let requests = mock.requests();
-    assert_eq!(requests.len(), 2);
+    assert_eq!(requests.len(), 7);
     assert!(
         requests
             .iter()
             .all(|r| r.method == "POST" && r.path == "/v1/chat/completions"),
         "planner must call the local chat-completions mock: {requests:?}"
     );
-    let timeout_request = &requests[1];
-    assert!(timeout_request.body.contains("初始有效结论"));
-    assert!(timeout_request.body.contains("initial-report-output"));
-    assert!(timeout_request.body.contains("初始事实A"));
+    for timeout_request in &requests[1..] {
+        assert!(timeout_request.body.contains("初始有效结论"));
+        assert!(timeout_request.body.contains("initial-report-output"));
+        assert!(timeout_request.body.contains("初始事实A"));
+    }
 
     // Explicit retry from the waiting state succeeds and keeps the old records.
     let before_retry = app.get_state(&pid).await;
@@ -721,8 +798,8 @@ async fn ec07_planner_timeout_keeps_previous_state_and_retries_successfully() {
             "超时后重试成功并保留旧记录",
             Duration::from_secs(20),
             |st| {
-                st.runs.len() == 3
-                    && st.runs[2].status == "committed"
+                st.runs.len() == 8
+                    && st.runs[7].status == "committed"
                     && st.problem.status == ProblemStatus::WaitingUser
                     && st.conclusions.len() == 2
                     && st
@@ -732,8 +809,8 @@ async fn ec07_planner_timeout_keeps_previous_state_and_retries_successfully() {
             },
         )
         .await;
-    assert_eq!(mock.calls(), 3);
-    assert_eq!(success.runs[2].error_code, None);
+    assert_eq!(mock.calls(), 8);
+    assert_eq!(success.runs[7].error_code, None);
     assert!(success
         .conclusions
         .iter()
@@ -749,7 +826,7 @@ async fn ec07_planner_timeout_keeps_previous_state_and_retries_successfully() {
     assert_eq!(success.tasks.len(), 1, "retry must not dispatch new tasks");
     assert_eq!(success.reports.len(), 1, "old report retained");
     assert_eq!(success.reports[0].id, old_report.id);
-    assert_eq!(success.reports[0].processed_round, Some(3));
+    assert_eq!(success.reports[0].processed_round, Some(8));
     assert!(success.reports[0]
         .known
         .iter()
@@ -758,7 +835,7 @@ async fn ec07_planner_timeout_keeps_previous_state_and_retries_successfully() {
         !describe_state(&success).contains("不应提交"),
         "timeout reply must never be committed"
     );
-    assert_eq!(success.usage.workflow_calls, 3);
+    assert_eq!(success.usage.workflow_calls, 8);
     let waiting_after = success
         .problem
         .waiting_reason
@@ -766,11 +843,12 @@ async fn ec07_planner_timeout_keeps_previous_state_and_retries_successfully() {
         .expect("waiting reason");
     assert_eq!(waiting_after.code, WaitingCode::AwaitingUser);
     let requests = mock.requests();
-    assert_eq!(requests.len(), 3);
-    assert!(requests[2].body.contains("初始有效结论"));
-    assert!(requests[2].body.contains("initial-report-output"));
+    assert_eq!(requests.len(), 8);
+    assert!(requests[7].body.contains("初始有效结论"));
+    assert!(requests[7].body.contains("initial-report-output"));
     let events = app.all_events(&pid).await;
-    assert_eq!(event_count(&events, "round_failed"), 1);
+    assert_eq!(event_count(&events, "round_failed"), 6);
+    assert_eq!(event_count(&events, "model_retry"), 5);
     assert_eq!(event_count(&events, "round_committed"), 2);
     assert_eq!(event_count(&events, "task_created"), 1);
     assert_eq!(event_count(&events, "problem_finished"), 0);
@@ -785,8 +863,9 @@ async fn ec07_planner_timeout_keeps_previous_state_and_retries_successfully() {
 /// EC-07: malformed JSON and replies missing any of the required fields
 /// (`facts`, `assumptions`, `excluded`, `tasks`, `conclusion`) are rejected as
 /// a whole. No bad state or task is committed; prior report/conclusion stay
-/// queryable; retrying each time from the last valid state eventually succeeds
-/// with the old records preserved.
+/// queryable across the automatic retry attempts; only after six consecutive
+/// failures does the problem wait for an explicit retry, which then succeeds
+/// from the last valid state.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ec07_malformed_and_missing_field_plans_commit_nothing_and_can_retry() {
     let fields = ["facts", "assumptions", "excluded", "tasks", "conclusion"];
@@ -795,7 +874,8 @@ async fn ec07_malformed_and_missing_field_plans_commit_nothing_and_can_retry() {
     let final_plan = plan_content(&["重试事实B"], "重试成功结论");
 
     // Call 1: valid initial plan. Call 2: malformed JSON content.
-    // Calls 3..=7: one required field removed each. Call 8: valid retry plan.
+    // Calls 3..=7: one required field removed each (auto-retried until the
+    // budget is exhausted). Call 8: valid plan after the explicit retry.
     let mut contents: Vec<String> = Vec::new();
     contents.push(initial);
     contents.push("这不是合法 JSON { 缺少完整的对象结构".to_string());
@@ -831,10 +911,31 @@ async fn ec07_malformed_and_missing_field_plans_commit_nothing_and_can_retry() {
         .await;
     let pid = created.problem_id.clone();
 
-    // Round 1 commits valid state; the task report triggers round 2 (malformed
-    // JSON), which must fail without touching the committed state.
-    let failed_json = wait_failed_run(&app, &pid, 2, "格式错误后等待人工").await;
-    assert_eq!(mock.calls(), 2);
+    // Round 1 commits valid state; the task report triggers report rounds
+    // 2..=7, which all fail without touching the committed state.
+    let failed_json = app
+        .wait_state(
+            &pid,
+            "格式错误与缺字段自动重试耗尽后等待人工",
+            Duration::from_secs(25),
+            |st| {
+                st.runs.len() == 7
+                    && st.runs[1..7].iter().all(|run| {
+                        run.status == "failed" && run.error_code.as_deref() == Some("model_invalid")
+                    })
+                    && st.problem.status == ProblemStatus::WaitingUser
+                    && st.tasks.len() == 1
+                    && st.tasks[0].status == TaskStatus::Completed
+                    && st.reports.len() == 1
+                    && st.reports[0].processed_round.is_none()
+            },
+        )
+        .await;
+    assert_eq!(
+        mock.calls(),
+        7,
+        "one malformed JSON reply + five field-removal retries"
+    );
     let old_conclusion = failed_json.conclusions[0].clone();
     let initial_task = failed_json.tasks[0].clone();
     let old_report = failed_json.reports[0].clone();
@@ -845,67 +946,19 @@ async fn ec07_malformed_and_missing_field_plans_commit_nothing_and_can_retry() {
         .iter()
         .any(|k| k.contains("initial-report-output")));
 
-    let run = &failed_json.runs[1];
-    assert_eq!(run.error_code.as_deref(), Some("model_invalid"));
+    let malformed_run = &failed_json.runs[1];
+    assert_eq!(malformed_run.error_code.as_deref(), Some("model_invalid"));
     assert!(
-        run.error_message
+        malformed_run
+            .error_message
             .as_deref()
             .is_some_and(|m| m.contains("JSON")),
         "malformed JSON must be reported clearly: {:?}",
-        run.error_message
+        malformed_run.error_message
     );
-    let waiting = failed_json
-        .problem
-        .waiting_reason
-        .as_ref()
-        .expect("waiting reason");
-    assert_eq!(waiting.code, WaitingCode::ModelInvalid);
-    assert!(waiting.message.contains("JSON"), "{}", waiting.message);
-    assert!(waiting.message.contains("没有提交新状态或新任务"));
-    assert_eq!(failed_json.conclusions.len(), 1);
-    assert_eq!(failed_json.conclusions[0].id, old_conclusion.id);
-    assert_eq!(failed_json.state.facts, vec!["初始事实A".to_string()]);
-    assert_eq!(
-        failed_json.tasks.len(),
-        1,
-        "malformed reply must not dispatch tasks"
-    );
-    assert_eq!(failed_json.tasks[0].id, initial_task.id);
-    assert_eq!(failed_json.reports.len(), 1);
-    assert_eq!(failed_json.reports[0].id, old_report.id);
-    assert_eq!(
-        failed_json.reports[0].processed_round, None,
-        "report stays pending for retry"
-    );
-    assert!(!describe_state(&failed_json).contains("不应提交"));
-    assert_eq!(event_count(&app.all_events(&pid).await, "task_created"), 1);
-
-    // Retry once per missing required field: every reply must be rejected with
-    // a clear field-specific error and commit nothing.
-    let mut expected_runs = 2usize;
-    for field in fields {
-        let before = app.get_state(&pid).await;
-        assert_eq!(before.problem.status, ProblemStatus::WaitingUser);
-        assert_eq!(
-            before.problem.waiting_reason.as_ref().map(|w| w.code),
-            Some(WaitingCode::ModelInvalid)
-        );
-        app.control(&pid, ctl("retry", Some(before.problem.control_version)))
-            .await;
-        expected_runs += 1;
-        let failed = wait_failed_run(
-            &app,
-            &pid,
-            expected_runs,
-            &format!("缺字段 {field} 的答复被整体拒绝"),
-        )
-        .await;
-        assert_eq!(
-            mock.calls(),
-            expected_runs,
-            "missing {field}: one planner request per retry"
-        );
-        let run = failed.runs.last().expect("failed run");
+    for (index, field) in fields.iter().enumerate() {
+        let run = &failed_json.runs[2 + index];
+        assert_eq!(run.status, "failed", "missing {field}");
         assert_eq!(
             run.error_code.as_deref(),
             Some("model_invalid"),
@@ -918,46 +971,85 @@ async fn ec07_malformed_and_missing_field_plans_commit_nothing_and_can_retry() {
             "missing {field}: error must name the field: {:?}",
             run.error_message
         );
-        let waiting = failed
-            .problem
-            .waiting_reason
-            .as_ref()
-            .expect("waiting reason");
-        assert_eq!(waiting.code, WaitingCode::ModelInvalid, "missing {field}");
-        assert!(
-            waiting.message.contains(field),
-            "missing {field}: waiting message must explain the failure: {}",
-            waiting.message
-        );
-        assert!(
-            waiting.message.contains("没有提交新状态或新任务"),
-            "missing {field}"
-        );
-        assert_eq!(
-            failed.conclusions.len(),
-            1,
-            "missing {field}: no new conclusion"
-        );
-        assert_eq!(failed.conclusions[0].id, old_conclusion.id);
-        assert_eq!(
-            failed.state.facts,
-            vec!["初始事实A".to_string()],
-            "missing {field}: facts untouched"
-        );
-        assert_eq!(failed.tasks.len(), 1, "missing {field}: no task dispatched");
-        assert_eq!(failed.tasks[0].id, initial_task.id);
-        assert_eq!(failed.reports.len(), 1);
-        assert_eq!(failed.reports[0].id, old_report.id);
-        assert_eq!(
-            failed.reports[0].processed_round, None,
-            "missing {field}: report must stay pending for the next retry"
-        );
-        assert!(
-            !describe_state(&failed).contains("不应提交"),
-            "missing {field}: no bad state committed"
-        );
-        assert_eq!(failed.usage.workflow_calls, expected_runs as u64);
     }
+    let waiting = failed_json
+        .problem
+        .waiting_reason
+        .as_ref()
+        .expect("waiting reason");
+    assert_eq!(waiting.code, WaitingCode::ModelInvalid);
+    assert!(
+        waiting.message.contains("已自动重试 5 次仍失败"),
+        "{}",
+        waiting.message
+    );
+    assert!(
+        waiting.message.contains("conclusion"),
+        "last failure must explain the missing field: {}",
+        waiting.message
+    );
+    assert!(waiting.message.contains("没有提交新状态或新任务"));
+    assert!(waiting.message.contains("待处理报告已保留"));
+    let details = waiting.details.as_ref().expect("waiting details");
+    assert_eq!(details["auto_retry_attempts"], 5);
+    assert_eq!(details["max_auto_retries"], 5);
+    assert_eq!(failed_json.conclusions.len(), 1);
+    assert_eq!(failed_json.conclusions[0].id, old_conclusion.id);
+    assert_eq!(failed_json.state.facts, vec!["初始事实A".to_string()]);
+    assert_eq!(
+        failed_json.tasks.len(),
+        1,
+        "malformed replies must not dispatch tasks"
+    );
+    assert_eq!(failed_json.tasks[0].id, initial_task.id);
+    assert_eq!(failed_json.reports.len(), 1);
+    assert_eq!(failed_json.reports[0].id, old_report.id);
+    assert_eq!(
+        failed_json.reports[0].processed_round, None,
+        "report stays pending across automatic retries"
+    );
+    assert!(!describe_state(&failed_json).contains("不应提交"));
+    assert_eq!(failed_json.usage.workflow_calls, 7);
+    let events_failed = app.all_events(&pid).await;
+    assert_eq!(event_count(&events_failed, "round_committed"), 1);
+    assert_eq!(
+        event_count(&events_failed, "round_failed"),
+        6,
+        "1 malformed JSON + 5 missing fields"
+    );
+    assert_eq!(event_count(&events_failed, "model_retry"), 5);
+    let retry_events = events_of_kind(&events_failed, "model_retry");
+    for (index, event) in retry_events.iter().enumerate() {
+        assert_eq!(
+            event.payload.get("attempt").and_then(|v| v.as_i64()),
+            Some(index as i64 + 1)
+        );
+        assert_eq!(
+            event.payload.get("max_retries").and_then(|v| v.as_i64()),
+            Some(5)
+        );
+        assert_eq!(
+            event.payload.get("error_code").and_then(|v| v.as_str()),
+            Some("model_invalid")
+        );
+        let pos = events_failed
+            .events
+            .iter()
+            .position(|e| e.seq == event.seq)
+            .expect("event index");
+        assert_eq!(events_failed.events[pos - 1].kind, "round_failed");
+    }
+    assert_eq!(event_count(&events_failed, "task_created"), 1);
+    assert_eq!(
+        events_of_kind(&events_failed, "waiting")
+            .iter()
+            .filter(
+                |e| e.payload.get("error_code").and_then(|v| v.as_str()) == Some("model_invalid")
+            )
+            .count(),
+        1,
+        "waiting is entered once after the automatic retry budget is exhausted"
+    );
 
     // Final retry with a valid plan: succeeds from the last valid state and
     // keeps the old conclusion, facts, task and report.
@@ -1055,16 +1147,17 @@ async fn ec07_malformed_and_missing_field_plans_commit_nothing_and_can_retry() {
         6,
         "1 malformed JSON + 5 missing fields"
     );
+    assert_eq!(event_count(&events, "model_retry"), 5);
     assert_eq!(event_count(&events, "task_created"), 1);
     assert_eq!(event_count(&events, "problem_finished"), 0);
-    assert!(
+    assert_eq!(
         events_of_kind(&events, "waiting")
             .iter()
             .filter(
                 |e| e.payload.get("error_code").and_then(|v| v.as_str()) == Some("model_invalid")
             )
-            .count()
-            >= 6
+            .count(),
+        1
     );
 
     app.shutdown().await;

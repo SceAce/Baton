@@ -289,6 +289,7 @@ pub fn plan_result(output: PlanOutput) -> PlanResult {
             completion_tokens: Some(5),
             cost_usd: 0.0,
             calls: 1,
+            ..ModelUsage::default()
         },
     }
 }

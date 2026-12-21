@@ -13,11 +13,11 @@
 //!   HTTP/format/connection problems as [`ModuleStatus::Error`], and an empty
 //!   result set as [`ModuleStatus::NoMatch`]. The module never fabricates
 //!   results or falls back to canned answers.
-//! * **Provider support.** SearXNG (JSON), Tavily, Brave Search and DuckDuckGo
-//!   HTML are implemented. DuckDuckGo is parsed from the HTML endpoint with a
-//!   conservative parser: redirect links are unwrapped, challenge pages and
-//!   unrecognised pages are reported as errors, and a genuine "no results"
-//!   page becomes `NoMatch`.
+//! * **Provider support.** SearXNG (JSON), Tavily, Brave Search, DuckDuckGo
+//!   HTML and DeepSeek search (`POST {base}/tools/search`) are implemented.
+//!   DuckDuckGo is parsed from the HTML endpoint with a conservative parser:
+//!   redirect links are unwrapped, challenge pages and unrecognised pages are
+//!   reported as errors, and a genuine "no results" page becomes `NoMatch`.
 //! * **Errors never echo secrets.** Error strings contain only a generic
 //!   cause and, for HTTP failures, the status code. They never contain the
 //!   API key, the request body, the raw query or the provider's response body.
@@ -48,6 +48,9 @@
 //!   `X-Subscription-Token` header.
 //! * `duckduckgo`: no key; `base_url` defaults to `https://html.duckduckgo.com`;
 //!   `GET {base}/html/?q=...`.
+//! * `deepseek`: `api_key` (or `api_key_env`) required; `base_url` defaults to
+//!   `https://api.deepseek.com/v1`; `POST {base}/tools/search` with a JSON body
+//!   `{query, count, need_content}` plus optional `ori_question`/`localization`.
 //!
 //! HTTP redirects are not followed so that API-key headers cannot be forwarded
 //! to an unexpected host; a 3xx response is reported as an HTTP error.
@@ -55,13 +58,14 @@
 use crate::config::{SearchConfig, SearchProvider};
 use crate::privacy;
 use crate::types::{
-    ModuleStatus, SearchOutcome, SearchRequest, SearchResult, SearchSource, SharePolicy,
+    ModelUsage, ModuleStatus, SearchOutcome, SearchRequest, SearchResult, SearchSource, SharePolicy,
 };
 use regex::Regex;
 use reqwest::header::ACCEPT;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::fmt;
+use std::sync::{Arc, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 use url::Url;
 
@@ -69,6 +73,9 @@ const USER_AGENT: &str = "Baton/0.1";
 const DEFAULT_TAVILY_BASE_URL: &str = "https://api.tavily.com";
 const DEFAULT_BRAVE_BASE_URL: &str = "https://api.search.brave.com";
 const DEFAULT_DUCKDUCKGO_BASE_URL: &str = "https://html.duckduckgo.com";
+const DEFAULT_DEEPSEEK_BASE_URL: &str = "https://api.deepseek.com/v1";
+/// Estimated DeepSeek search price: $0.75 per 1000 calls.
+const DEEPSEEK_COST_PER_CALL_USD: f64 = 0.00075;
 
 /// Hard caps applied to external content before it is stored in a result.
 const TITLE_MAX_CHARS: usize = 300;
@@ -90,38 +97,72 @@ const REDACTION_TOKENS: [&str; 3] = [
     "[REDACTED_CANDIDATE]",
 ];
 
-/// Search service constructed from [`SearchConfig`].
-///
-/// The HTTP client is created once in [`SearchService::new`] with the
-/// configured timeout and a `Baton` User-Agent. The service is cheap to clone
-/// and safe to share across tasks.
-#[derive(Clone, Debug)]
-pub struct SearchService {
+#[derive(Clone)]
+struct SearchRuntime {
     config: SearchConfig,
     http: Result<reqwest::Client, ()>,
 }
 
+fn build_runtime(config: &SearchConfig) -> SearchRuntime {
+    let timeout = Duration::from_secs(timeout_secs(&config.timeout_secs));
+    let http = reqwest::Client::builder()
+        .timeout(timeout)
+        .connect_timeout(timeout)
+        .user_agent(USER_AGENT)
+        // Never forward credentials (e.g. Brave's subscription token) to a
+        // redirect target. A 3xx is reported as an error instead.
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| ());
+    SearchRuntime {
+        config: config.clone(),
+        http,
+    }
+}
+
+/// Search service constructed from [`SearchConfig`].
+///
+/// The service is cheap to clone, safe to share across tasks and can be
+/// reconfigured at runtime by the config API (redirects stay disabled).
+#[derive(Clone)]
+pub struct SearchService {
+    runtime: Arc<RwLock<SearchRuntime>>,
+}
+
+impl fmt::Debug for SearchService {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let runtime = self.runtime.read().unwrap_or_else(|e| e.into_inner());
+        f.debug_struct("SearchService")
+            .field("config", &runtime.config)
+            .finish()
+    }
+}
+
 impl SearchService {
     pub fn new(config: &SearchConfig) -> Self {
-        let timeout = Duration::from_secs(timeout_secs(&config.timeout_secs));
-        let http = reqwest::Client::builder()
-            .timeout(timeout)
-            .connect_timeout(timeout)
-            .user_agent(USER_AGENT)
-            // Never forward credentials (e.g. Brave's subscription token) to a
-            // redirect target. A 3xx is reported as an error instead.
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|_| ());
         Self {
-            config: config.clone(),
-            http,
+            runtime: Arc::new(RwLock::new(build_runtime(config))),
         }
+    }
+
+    /// Hot-reconfigure the provider configuration and rebuild the HTTP client.
+    pub fn reconfigure(&self, config: SearchConfig) {
+        let runtime = build_runtime(&config);
+        let mut guard = self.runtime.write().unwrap_or_else(|e| e.into_inner());
+        *guard = runtime;
+    }
+
+    fn config_snapshot(&self) -> SearchConfig {
+        self.runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .config
+            .clone()
     }
 
     /// Provider name, or `"unconfigured"` when no provider is selected.
     pub fn provider_name(&self) -> String {
-        self.config.mode_label()
+        self.config_snapshot().mode_label()
     }
 
     /// Whether the required provider configuration is present and non-empty.
@@ -130,10 +171,13 @@ impl SearchService {
     /// whitespace-only values. A malformed URL is still treated as configured
     /// and fails later with a generic configuration error.
     pub fn is_configured(&self) -> bool {
-        match self.config.provider {
+        let config = self.config_snapshot();
+        match config.provider {
             None => false,
-            Some(SearchProvider::Searxng) => non_empty(self.config.base_url.as_deref()).is_some(),
-            Some(SearchProvider::Tavily) | Some(SearchProvider::Brave) => self.api_key().is_some(),
+            Some(SearchProvider::Searxng) => non_empty(config.base_url.as_deref()).is_some(),
+            Some(SearchProvider::Tavily)
+            | Some(SearchProvider::Brave)
+            | Some(SearchProvider::DeepSeek) => config.resolved_api_key().is_some(),
             Some(SearchProvider::DuckDuckGo) => true,
         }
     }
@@ -141,7 +185,8 @@ impl SearchService {
     /// Run one sanitized public search.
     pub async fn search(&self, req: &SearchRequest) -> SearchOutcome {
         let started = Instant::now();
-        let provider = self.provider_name();
+        let config_snapshot = self.config_snapshot();
+        let provider = config_snapshot.mode_label();
 
         if !self.is_configured() {
             let error = format!("搜索服务未配置：{}", self.unconfigured_reason());
@@ -152,10 +197,12 @@ impl SearchService {
                 provider,
                 error: Some(error),
                 duration_ms: elapsed_ms(started),
+                usage: None,
+                external_calls: 0,
             };
         }
 
-        let Some(provider_kind) = self.config.provider else {
+        let Some(provider_kind) = config_snapshot.provider else {
             // Defensive: `is_configured` is false without a provider.
             return SearchOutcome {
                 status: ModuleStatus::Unconfigured,
@@ -163,6 +210,8 @@ impl SearchService {
                 provider,
                 error: Some("搜索服务未配置：未指定搜索提供方".to_string()),
                 duration_ms: elapsed_ms(started),
+                usage: None,
+                external_calls: 0,
             };
         };
 
@@ -177,14 +226,16 @@ impl SearchService {
                     provider,
                     error: Some(message.to_string()),
                     duration_ms: elapsed_ms(started),
+                    usage: None,
+                    external_calls: 0,
                 };
             }
         };
 
-        let timeout = timeout_secs(&self.config.timeout_secs);
+        let timeout = timeout_secs(&config_snapshot.timeout_secs);
         let fetched = tokio::time::timeout(
             Duration::from_secs(timeout),
-            self.execute(provider_kind, &query),
+            self.execute(provider_kind, &query, &req.share),
         )
         .await;
 
@@ -199,18 +250,28 @@ impl SearchService {
                     provider,
                     error: Some(format!("搜索服务请求超时（超过 {timeout} 秒）")),
                     duration_ms: elapsed_ms(started),
+                    usage: None,
+                    external_calls: 1,
                 };
             }
         };
 
-        let results = merge_results(raw, self.config.max_results);
+        let results = merge_results(raw, config_snapshot.max_results);
+        let duration_ms = elapsed_ms(started);
+        let usage = if provider_kind == SearchProvider::DeepSeek {
+            Some(deepseek_usage(duration_ms))
+        } else {
+            None
+        };
         if results.is_empty() {
             SearchOutcome {
                 status: ModuleStatus::NoMatch,
                 results: Vec::new(),
                 provider,
                 error: None,
-                duration_ms: elapsed_ms(started),
+                duration_ms,
+                usage,
+                external_calls: 1,
             }
         } else {
             SearchOutcome {
@@ -218,41 +279,51 @@ impl SearchService {
                 results,
                 provider,
                 error: None,
-                duration_ms: elapsed_ms(started),
+                duration_ms,
+                usage,
+                external_calls: 1,
             }
         }
     }
 
     // -- Configuration helpers ------------------------------------------------
 
-    fn api_key(&self) -> Option<&str> {
-        non_empty(self.config.api_key.as_deref())
+    fn api_key(&self) -> Option<String> {
+        self.config_snapshot().resolved_api_key()
     }
 
     fn effective_base_url(&self) -> Option<String> {
-        if let Some(base) = non_empty(self.config.base_url.as_deref()) {
+        let config = self.config_snapshot();
+        if let Some(base) = non_empty(config.base_url.as_deref()) {
             return Some(base.to_string());
         }
-        match self.config.provider {
+        match config.provider {
             Some(SearchProvider::Tavily) => Some(DEFAULT_TAVILY_BASE_URL.to_string()),
             Some(SearchProvider::Brave) => Some(DEFAULT_BRAVE_BASE_URL.to_string()),
             Some(SearchProvider::DuckDuckGo) => Some(DEFAULT_DUCKDUCKGO_BASE_URL.to_string()),
+            Some(SearchProvider::DeepSeek) => Some(DEFAULT_DEEPSEEK_BASE_URL.to_string()),
             Some(SearchProvider::Searxng) | None => None,
         }
     }
 
     fn provider_max_results(&self) -> usize {
-        self.config.max_results.clamp(1, PROVIDER_MAX_RESULTS_CAP)
+        self.config_snapshot()
+            .max_results
+            .clamp(1, PROVIDER_MAX_RESULTS_CAP)
     }
 
-    fn http_client(&self) -> Result<&reqwest::Client, SearchFailure> {
-        self.http
-            .as_ref()
+    fn http_client(&self) -> Result<reqwest::Client, SearchFailure> {
+        self.runtime
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .http
+            .clone()
             .map_err(|_| SearchFailure::error("无法初始化搜索服务 HTTP 客户端"))
     }
 
     fn unconfigured_reason(&self) -> String {
-        match self.config.provider {
+        let config = self.config_snapshot();
+        match config.provider {
             None => "未指定搜索提供方（请设置 BATON_SEARCH_PROVIDER）".to_string(),
             Some(SearchProvider::Searxng) => {
                 "searxng 缺少 base_url（请设置 BATON_SEARCH_BASE_URL）".to_string()
@@ -262,6 +333,9 @@ impl SearchService {
             }
             Some(SearchProvider::Brave) => {
                 "brave 缺少 API key（请设置 BATON_SEARCH_API_KEY）".to_string()
+            }
+            Some(SearchProvider::DeepSeek) => {
+                "deepseek 缺少 API key（请设置 BATON_SEARCH_API_KEY 或 api_key_env）".to_string()
             }
             Some(SearchProvider::DuckDuckGo) => "duckduckgo 搜索服务未就绪".to_string(),
         }
@@ -273,6 +347,7 @@ impl SearchService {
         &self,
         provider: SearchProvider,
         query: &str,
+        policy: &SharePolicy,
     ) -> Result<Vec<RawSearchResult>, SearchFailure> {
         let base = self
             .effective_base_url()
@@ -282,6 +357,7 @@ impl SearchService {
             SearchProvider::Tavily => self.search_tavily(&base, query).await,
             SearchProvider::Brave => self.search_brave(&base, query).await,
             SearchProvider::DuckDuckGo => self.search_duckduckgo(&base, query).await,
+            SearchProvider::DeepSeek => self.search_deepseek(&base, query, policy).await,
         }
     }
 
@@ -297,8 +373,8 @@ impl SearchService {
             .query(&[("q", query), ("format", "json")])
             .header(ACCEPT, "application/json");
         let body = self.send(SearchProvider::Searxng.as_str(), request).await?;
-        let value = parse_json_body(&body)?;
-        let items = json_results_array(&value, "results", "results")?;
+        let value = parse_json_body(&body).map_err(|e| e.mark_http())?;
+        let items = json_results_array(&value, "results", "results").map_err(|e| e.mark_http())?;
         let mut raw = Vec::new();
         for item in items {
             if !item.is_object() {
@@ -336,12 +412,12 @@ impl SearchService {
         });
         let request = client
             .post(endpoint)
-            .bearer_auth(api_key)
+            .bearer_auth(&api_key)
             .header(ACCEPT, "application/json")
             .json(&payload);
         let body = self.send(SearchProvider::Tavily.as_str(), request).await?;
-        let value = parse_json_body(&body)?;
-        let items = json_results_array(&value, "results", "results")?;
+        let value = parse_json_body(&body).map_err(|e| e.mark_http())?;
+        let items = json_results_array(&value, "results", "results").map_err(|e| e.mark_http())?;
         let mut raw = Vec::new();
         for item in items {
             if !item.is_object() {
@@ -371,14 +447,14 @@ impl SearchService {
         let request = client
             .get(endpoint)
             .query(&[("q", query), ("count", count.as_str())])
-            .header("X-Subscription-Token", api_key)
+            .header("X-Subscription-Token", api_key.as_str())
             .header(ACCEPT, "application/json");
         let body = self.send(SearchProvider::Brave.as_str(), request).await?;
-        let value = parse_json_body(&body)?;
-        let web = value
-            .get("web")
-            .ok_or_else(|| SearchFailure::error("搜索服务响应格式不符合预期：缺少 web 对象"))?;
-        let items = json_results_array(web, "results", "web.results")?;
+        let value = parse_json_body(&body).map_err(|e| e.mark_http())?;
+        let web = value.get("web").ok_or_else(|| {
+            SearchFailure::error("搜索服务响应格式不符合预期：缺少 web 对象").mark_http()
+        })?;
+        let items = json_results_array(web, "results", "web.results").map_err(|e| e.mark_http())?;
         let mut raw = Vec::new();
         for item in items {
             if !item.is_object() {
@@ -393,6 +469,87 @@ impl SearchService {
                 .and_then(Value::as_str)
                 .unwrap_or("");
             raw.push(RawSearchResult::new(title, url, summary));
+        }
+        Ok(raw)
+    }
+
+    async fn search_deepseek(
+        &self,
+        base: &str,
+        query: &str,
+        policy: &SharePolicy,
+    ) -> Result<Vec<RawSearchResult>, SearchFailure> {
+        let endpoint = provider_endpoint(base, SearchProvider::DeepSeek)?;
+        let api_key = self
+            .api_key()
+            .ok_or_else(|| SearchFailure::error("搜索服务未配置：deepseek 缺少 API key"))?;
+        let client = self.http_client()?;
+        let config = self.config_snapshot();
+        let mut payload = serde_json::json!({
+            "query": query,
+            "count": config.count.clamp(1, 50),
+            "need_content": config.need_content,
+        });
+        if let Some(ori) = config
+            .ori_question
+            .as_deref()
+            .map(|value| privacy::sanitize_text(policy, value))
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        {
+            payload["ori_question"] = serde_json::json!(ori);
+        }
+        if let Some(localization) = config
+            .localization
+            .as_deref()
+            .map(|value| privacy::sanitize_text(policy, value))
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+        {
+            payload["localization"] = serde_json::json!(localization);
+        }
+        let request = client
+            .post(endpoint)
+            .bearer_auth(&api_key)
+            .header(ACCEPT, "application/json")
+            .json(&payload);
+        let body = self
+            .send(SearchProvider::DeepSeek.as_str(), request)
+            .await?;
+        let value = parse_json_body(&body).map_err(|e| e.mark_http())?;
+        let items = json_results_array(&value, "results", "results").map_err(|e| e.mark_http())?;
+        let mut raw = Vec::new();
+        for item in items {
+            if !item.is_object() {
+                continue;
+            }
+            let Some(url) = item.get("url").and_then(Value::as_str) else {
+                continue;
+            };
+            let title = str_field(item, "title").unwrap_or("");
+            let summary = first_str_field(item, &["summary", "snippet", "content"]).unwrap_or("");
+            let site_name = str_field(item, "site_name")
+                .map(|value| clean_external_text(value, 120))
+                .filter(|value| !value.is_empty());
+            let date = str_field(item, "date")
+                .map(|value| clean_external_text(value, 80))
+                .filter(|value| !value.is_empty());
+            let score = item
+                .get("rerank_score")
+                .and_then(Value::as_f64)
+                .or_else(|| item.get("authority").and_then(Value::as_f64))
+                .filter(|value| value.is_finite());
+            raw.push(RawSearchResult {
+                title: title.to_string(),
+                url: url.to_string(),
+                summary: summary.to_string(),
+                site_name,
+                date,
+                score,
+            });
+            if raw.len() >= MAX_RAW_RESULTS {
+                break;
+            }
         }
         Ok(raw)
     }
@@ -412,7 +569,7 @@ impl SearchService {
             .send(SearchProvider::DuckDuckGo.as_str(), request)
             .await?;
         let html = String::from_utf8_lossy(&body);
-        parse_duckduckgo_html(&html)
+        parse_duckduckgo_html(&html).map_err(|e| e.mark_http())
     }
 
     // -- HTTP plumbing --------------------------------------------------------
@@ -425,7 +582,7 @@ impl SearchService {
         let response = request
             .send()
             .await
-            .map_err(|error| request_failure(&error))?;
+            .map_err(|error| request_failure(&error).mark_http())?;
         let status = response.status();
         if !status.is_success() {
             tracing::warn!(
@@ -433,12 +590,13 @@ impl SearchService {
                 status = status.as_u16(),
                 "search provider returned non-success HTTP status"
             );
-            return Err(SearchFailure::error(format!(
-                "搜索服务返回 HTTP {}",
-                status.as_u16()
-            )));
+            return Err(
+                SearchFailure::error(http_status_error(provider, status.as_u16())).mark_http(),
+            );
         }
-        read_response_body(response).await
+        read_response_body(response)
+            .await
+            .map_err(SearchFailure::mark_http)
     }
 }
 
@@ -447,31 +605,43 @@ impl SearchService {
 // ---------------------------------------------------------------------------
 
 #[derive(Debug, Clone)]
-enum SearchFailure {
-    Timeout(String),
-    Error(String),
+struct SearchFailure {
+    status: ModuleStatus,
+    message: String,
+    http_attempted: bool,
 }
 
 impl SearchFailure {
     fn timeout(message: impl Into<String>) -> Self {
-        Self::Timeout(message.into())
+        Self {
+            status: ModuleStatus::Timeout,
+            message: message.into(),
+            http_attempted: false,
+        }
     }
 
     fn error(message: impl Into<String>) -> Self {
-        Self::Error(message.into())
+        Self {
+            status: ModuleStatus::Error,
+            message: message.into(),
+            http_attempted: false,
+        }
+    }
+
+    fn mark_http(mut self) -> Self {
+        self.http_attempted = true;
+        self
     }
 
     fn into_outcome(self, provider: String, started: Instant) -> SearchOutcome {
-        let (status, message) = match self {
-            Self::Timeout(message) => (ModuleStatus::Timeout, message),
-            Self::Error(message) => (ModuleStatus::Error, message),
-        };
         SearchOutcome {
-            status,
+            status: self.status,
             results: Vec::new(),
             provider,
-            error: Some(message),
+            error: Some(self.message),
             duration_ms: elapsed_ms(started),
+            usage: None,
+            external_calls: u64::from(self.http_attempted),
         }
     }
 }
@@ -581,6 +751,9 @@ struct RawSearchResult {
     title: String,
     url: String,
     summary: String,
+    site_name: Option<String>,
+    date: Option<String>,
+    score: Option<f64>,
 }
 
 impl RawSearchResult {
@@ -589,6 +762,9 @@ impl RawSearchResult {
             title: title.to_string(),
             url: url.to_string(),
             summary: summary.to_string(),
+            site_name: None,
+            date: None,
+            score: None,
         }
     }
 }
@@ -598,6 +774,45 @@ struct MergedResult {
     url: String,
     sources: Vec<SearchSource>,
     summary_parts: Vec<String>,
+    site_name: Option<String>,
+    date: Option<String>,
+    score: Option<f64>,
+}
+
+fn deepseek_usage(duration_ms: u64) -> ModelUsage {
+    ModelUsage {
+        provider: Some("deepseek".to_string()),
+        model: Some("deepseek-search".to_string()),
+        cost_usd: DEEPSEEK_COST_PER_CALL_USD,
+        calls: 1,
+        latency_ms: Some(duration_ms),
+        ..ModelUsage::default()
+    }
+}
+
+fn str_field<'a>(item: &'a Value, name: &str) -> Option<&'a str> {
+    item.get(name)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+}
+
+fn first_str_field<'a>(item: &'a Value, names: &[&str]) -> Option<&'a str> {
+    names.iter().find_map(|name| str_field(item, name))
+}
+
+fn http_status_error(provider: &str, status: u16) -> String {
+    if provider == SearchProvider::DeepSeek.as_str() {
+        match status {
+            401 => "搜索服务鉴权失败（HTTP 401，请检查 API key）".to_string(),
+            402 => "搜索服务额度不足或未开通（HTTP 402）".to_string(),
+            429 => "搜索服务请求过于频繁或额度不足（HTTP 429）".to_string(),
+            500..=599 => format!("搜索服务暂时不可用（HTTP {status}）"),
+            _ => format!("搜索服务返回 HTTP {status}"),
+        }
+    } else {
+        format!("搜索服务返回 HTTP {status}")
+    }
 }
 
 fn merge_results(raw: Vec<RawSearchResult>, max_results: usize) -> Vec<SearchResult> {
@@ -649,6 +864,9 @@ fn merge_results(raw: Vec<RawSearchResult>, max_results: usize) -> Vec<SearchRes
                 url: original_url,
                 sources,
                 summary_parts,
+                site_name: item.site_name.clone(),
+                date: item.date.clone(),
+                score: item.score,
             });
         }
     }
@@ -661,6 +879,9 @@ fn merge_results(raw: Vec<RawSearchResult>, max_results: usize) -> Vec<SearchRes
             url: entry.url,
             summary: finalize_summary(&entry.summary_parts),
             sources: entry.sources,
+            site_name: entry.site_name,
+            date: entry.date,
+            score: entry.score,
         })
         .collect()
 }
@@ -873,6 +1094,20 @@ fn provider_endpoint(base: &str, provider: SearchProvider) -> Result<String, Sea
                 format!("{current}/html/")
             }
         }
+        SearchProvider::DeepSeek => {
+            if current.ends_with("/tools/search") {
+                current
+            } else if current.is_empty() {
+                let host = url.host_str().unwrap_or("");
+                if host.eq_ignore_ascii_case("api.deepseek.com") {
+                    "/v1/tools/search".to_string()
+                } else {
+                    "/tools/search".to_string()
+                }
+            } else {
+                format!("{current}/tools/search")
+            }
+        }
     };
     url.set_path(&path);
     Ok(url.to_string())
@@ -1047,6 +1282,9 @@ fn parse_duckduckgo_html(html: &str) -> Result<Vec<RawSearchResult>, SearchFailu
                 title,
                 url,
                 summary,
+                site_name: None,
+                date: None,
+                score: None,
             });
         }
     }

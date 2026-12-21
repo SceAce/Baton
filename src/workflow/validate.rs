@@ -4,6 +4,7 @@
 //! schema-valid `PlanOutput` or it is rejected as a whole. No partially parsed
 //! plan may ever be committed by the engine.
 
+use crate::tools::ToolManager;
 use crate::types::{MaterialRequirement, PlanOutput, TaskKind, TaskSpec, WaitingHint};
 use serde_json::Value;
 
@@ -15,23 +16,26 @@ pub(crate) const MAX_TITLE_CHARS: usize = 200;
 /// Fields the model must always emit (`waiting` is optional).
 const REQUIRED_FIELDS: [&str; 5] = ["facts", "assumptions", "excluded", "tasks", "conclusion"];
 
-const TASK_KINDS: [TaskKind; 6] = [
-    TaskKind::TextAnalysis,
-    TaskKind::Inspect,
-    TaskKind::Shell,
-    TaskKind::Search,
-    TaskKind::Fingerprint,
-    TaskKind::Dialogue,
-];
+/// Parse and validate the textual content of a chat-completions reply using the
+/// built-in tool catalog.
+#[allow(dead_code)]
+pub(crate) fn parse_plan_output(content: &str) -> Result<PlanOutput, String> {
+    let tools = ToolManager::builtin();
+    parse_plan_output_with_tools(content, &tools)
+}
 
-/// Parse and validate the textual content of a chat-completions reply.
+/// Parse and validate the textual content of a chat-completions reply against
+/// the given dynamic ToolsManager catalog.
 ///
 /// A single outer ```json ... ``` fence is tolerated (models like to wrap JSON
 /// even when told not to); everything inside it must still be strict JSON.
-/// Any missing required field, unknown task kind or malformed task rejects the
-/// whole plan with a short Chinese error message that never quotes the reply
-/// body.
-pub(crate) fn parse_plan_output(content: &str) -> Result<PlanOutput, String> {
+/// Any missing required field, unknown/disabled tool or malformed task rejects
+/// the whole plan with a short Chinese error message that never quotes the
+/// reply body.
+pub(crate) fn parse_plan_output_with_tools(
+    content: &str,
+    tools: &ToolManager,
+) -> Result<PlanOutput, String> {
     let trimmed = content.trim();
     if trimmed.is_empty() {
         return Err("模型响应内容为空".to_string());
@@ -54,7 +58,7 @@ pub(crate) fn parse_plan_output(content: &str) -> Result<PlanOutput, String> {
     let facts = validate_string_list(obj.get("facts"), "facts")?;
     let assumptions = validate_string_list(obj.get("assumptions"), "assumptions")?;
     let excluded = validate_string_list(obj.get("excluded"), "excluded")?;
-    let tasks = validate_tasks(obj.get("tasks"))?;
+    let tasks = validate_tasks(obj.get("tasks"), tools)?;
     let conclusion = validate_conclusion(obj.get("conclusion"))?;
     let waiting = validate_waiting(obj.get("waiting"))?;
 
@@ -114,7 +118,7 @@ fn validate_string_list(value: Option<&Value>, field: &str) -> Result<Vec<String
     Ok(out)
 }
 
-fn validate_tasks(value: Option<&Value>) -> Result<Vec<TaskSpec>, String> {
+fn validate_tasks(value: Option<&Value>, tools: &ToolManager) -> Result<Vec<TaskSpec>, String> {
     let Some(value) = value else {
         return Err("缺少必要字段：tasks".to_string());
     };
@@ -129,12 +133,12 @@ fn validate_tasks(value: Option<&Value>) -> Result<Vec<TaskSpec>, String> {
     }
     let mut out = Vec::with_capacity(items.len());
     for (idx, item) in items.iter().enumerate() {
-        out.push(validate_task(item, idx + 1)?);
+        out.push(validate_task(item, idx + 1, tools)?);
     }
     Ok(out)
 }
 
-fn validate_task(item: &Value, idx: usize) -> Result<TaskSpec, String> {
+fn validate_task(item: &Value, idx: usize, tools: &ToolManager) -> Result<TaskSpec, String> {
     let Some(obj) = item.as_object() else {
         return Err(format!("tasks 第 {idx} 项必须是对象"));
     };
@@ -146,9 +150,16 @@ fn validate_task(item: &Value, idx: usize) -> Result<TaskSpec, String> {
         return Err(format!("tasks 第 {idx} 项的 kind 必须是字符串"));
     };
     let kind_str = kind_str.trim();
-    let Some(kind) = TASK_KINDS.iter().copied().find(|k| k.as_str() == kind_str) else {
-        return Err(format!("tasks 第 {idx} 项包含未知任务种类"));
+    let spec = match tools.resolve_tool(kind_str) {
+        Ok(spec) => spec,
+        Err(message) if message == "未知任务种类" => {
+            return Err(format!("tasks 第 {idx} 项包含未知任务种类"));
+        }
+        Err(message) => {
+            return Err(format!("tasks 第 {idx} 项{message}"));
+        }
     };
+    let kind = spec.kind;
 
     let Some(title_raw) = obj.get("title") else {
         return Err(format!("tasks 第 {idx} 项缺少 title 字段"));
@@ -172,13 +183,22 @@ fn validate_task(item: &Value, idx: usize) -> Result<TaskSpec, String> {
     if !input.is_object() {
         return Err(format!("tasks 第 {idx} 项的 input 必须是 JSON 对象"));
     }
+    let mut normalized_input = input.clone();
+    if kind == TaskKind::Custom {
+        if let Some(input_obj) = normalized_input.as_object_mut() {
+            input_obj.insert("_tool".to_string(), Value::String(spec.name.clone()));
+        }
+    }
+    tools
+        .validate_tool_input(&spec, &normalized_input)
+        .map_err(|message| format!("tasks 第 {idx} 项 {message}"))?;
 
     let requirements = validate_requirements(obj.get("requirements"), idx)?;
 
     Ok(TaskSpec {
         kind,
         title: title.to_string(),
-        input: input.clone(),
+        input: normalized_input,
         requirements,
     })
 }
@@ -302,6 +322,10 @@ fn validate_waiting(value: Option<&Value>) -> Result<Option<WaitingHint>, String
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tools::store::{
+        CliToolConfig, SshHostsConfig, ToolLayerConfig, ToolScope, ToolSettings,
+    };
+    use crate::types::TaskKind;
     use serde_json::json;
 
     fn base_obj() -> Value {
@@ -544,5 +568,285 @@ mod tests {
         let out = parse(base_obj()).unwrap();
         assert!(out.conclusion.is_none());
         assert!(out.tasks.is_empty());
+    }
+
+    #[test]
+    fn rejects_invalid_tool_inputs_via_tools_manager() {
+        let cases: Vec<(serde_json::Value, &str)> = vec![
+            (
+                json!([{"kind": "text_analysis", "title": "缺模式", "input": {}}]),
+                "缺少分析模式",
+            ),
+            (
+                json!([{"kind": "text_analysis", "title": "坏模式", "input": {"mode": "bogus"}}]),
+                "不支持的文本分析模式",
+            ),
+            (
+                json!([{"kind": "text_analysis", "title": "类型错", "input": {"mode": 1}}]),
+                "input.mode 必须是字符串",
+            ),
+            (
+                json!([{"kind": "shell", "title": "缺命令", "input": {}}]),
+                "缺少命令",
+            ),
+            (
+                json!([{"kind": "shell", "title": "超时错", "input": {"command": "echo hi", "timeout_secs": "x"}}]),
+                "timeout_secs",
+            ),
+            (
+                json!([{"kind": "inspect", "title": "检查", "input": {"material_ids": "m1"}}]),
+                "material_ids",
+            ),
+            (
+                json!([{"kind": "search", "title": "搜索", "input": {"query": 3}}]),
+                "input.query 必须是字符串",
+            ),
+            (
+                json!([{"kind": "fingerprint", "title": "指纹", "input": {"filename": ""}}]),
+                "input.filename",
+            ),
+            (
+                json!([{"kind": "dialogue", "title": "对话", "input": {"question": 1}}]),
+                "input.question 必须是字符串",
+            ),
+        ];
+        for (tasks, needle) in cases {
+            let mut obj = base_obj();
+            obj["tasks"] = tasks;
+            let error = parse(obj).unwrap_err();
+            assert!(
+                error.contains(needle),
+                "expected error containing {needle:?}, got: {error}"
+            );
+            assert!(error.contains("tasks 第 1 项"), "error: {error}");
+        }
+    }
+
+    fn tools_for_plan_tests() -> ToolManager {
+        let mut layer = ToolLayerConfig {
+            settings: ToolSettings {
+                disabled_builtins: vec!["dialogue".to_string()],
+                disabled_mcp_tools: Vec::new(),
+            },
+            ..ToolLayerConfig::default()
+        };
+        layer.cli_tools.insert(
+            "checksec".to_string(),
+            CliToolConfig {
+                title: "Checksec 检查".to_string(),
+                description: "检查 ELF 二进制保护机制".to_string(),
+                scope: ToolScope::Local,
+                path: "/usr/bin/checksec".to_string(),
+                args_template: "--file={filename} --output={format}".to_string(),
+                prompt_usage: None,
+                timeout_secs: 30,
+                requires_materials: true,
+                use_sudo: false,
+                ssh_host: None,
+                enabled: true,
+                tags: Vec::new(),
+            },
+        );
+        ToolManager::from_layer(layer, SshHostsConfig::default())
+    }
+
+    #[test]
+    fn custom_tool_plan_gets_custom_kind_and_reserved_tool_field() {
+        let tools = tools_for_plan_tests();
+        let mut obj = base_obj();
+        obj["tasks"] = json!([{
+            "kind": "checksec",
+            "title": "检查 ELF 保护",
+            "input": {"filename": "chall.bin", "format": "json"}
+        }]);
+        let out = parse_plan_output_with_tools(&obj.to_string(), &tools).unwrap();
+        assert_eq!(out.tasks.len(), 1);
+        assert_eq!(out.tasks[0].kind, TaskKind::Custom);
+        assert_eq!(
+            out.tasks[0].input,
+            json!({"filename": "chall.bin", "format": "json", "_tool": "checksec"})
+        );
+
+        // A model-provided `_tool` is overwritten with the real tool name.
+        let mut obj = base_obj();
+        obj["tasks"] = json!([{
+            "kind": "checksec",
+            "title": "检查 ELF 保护",
+            "input": {"filename": "chall.bin", "format": "json", "_tool": "spoofed"}
+        }]);
+        let out = parse_plan_output_with_tools(&obj.to_string(), &tools).unwrap();
+        assert_eq!(out.tasks[0].input["_tool"], "checksec");
+    }
+
+    #[test]
+    fn custom_tool_plan_validation_rejects_bad_inputs_and_disabled_tools() {
+        let tools = tools_for_plan_tests();
+        let cases: Vec<(serde_json::Value, &str)> = vec![
+            (
+                json!([{"kind": "checksec", "title": "缺字段", "input": {"filename": "a"}}]),
+                "缺少必填字段",
+            ),
+            (
+                json!([{"kind": "checksec", "title": "空字段", "input": {"filename": " ", "format": "json"}}]),
+                "不能为空",
+            ),
+            (
+                json!([{"kind": "checksec", "title": "类型错", "input": {"filename": "a", "format": 1}}]),
+                "非空字符串",
+            ),
+            (
+                json!([{"kind": "checksec", "title": "未知字段", "input": {"filename": "a", "format": "json", "extra": "x"}}]),
+                "未知字段",
+            ),
+            (
+                json!([{"kind": "dialogue", "title": "禁用工具", "input": {"question": "x"}}]),
+                "工具已禁用",
+            ),
+            (
+                json!([{"kind": "nonexistent", "title": "未知工具", "input": {}}]),
+                "未知任务种类",
+            ),
+        ];
+        for (tasks, needle) in cases {
+            let mut obj = base_obj();
+            obj["tasks"] = tasks;
+            let error = parse_plan_output_with_tools(&obj.to_string(), &tools).unwrap_err();
+            assert!(
+                error.contains(needle),
+                "expected error containing {needle:?}, got: {error}"
+            );
+            assert!(!error.contains("nonexistent"), "error: {error}");
+        }
+    }
+
+    #[test]
+    fn cli_and_mcp_tools_are_in_catalog_validated_and_disabled_tools_rejected() {
+        use crate::tools::mcp::McpToolInfo;
+        use crate::tools::store::{McpServerConfig, McpTransport};
+        let mut layer = ToolLayerConfig {
+            settings: ToolSettings {
+                disabled_builtins: vec!["dialogue".to_string()],
+                disabled_mcp_tools: vec!["mcp__fake__off".to_string()],
+            },
+            ..ToolLayerConfig::default()
+        };
+        layer.cli_tools.insert(
+            "checksec".to_string(),
+            CliToolConfig {
+                title: "Checksec".to_string(),
+                description: "check elf".to_string(),
+                scope: ToolScope::Local,
+                path: "/usr/bin/checksec".to_string(),
+                args_template: "--file={filename}".to_string(),
+                prompt_usage: None,
+                timeout_secs: 30,
+                requires_materials: true,
+                use_sudo: false,
+                ssh_host: None,
+                enabled: true,
+                tags: Vec::new(),
+            },
+        );
+        layer.cli_tools.insert(
+            "disabledcli".to_string(),
+            CliToolConfig {
+                title: "Disabled CLI".to_string(),
+                description: "disabled".to_string(),
+                scope: ToolScope::Local,
+                path: "/bin/true".to_string(),
+                args_template: String::new(),
+                prompt_usage: None,
+                timeout_secs: 30,
+                requires_materials: true,
+                use_sudo: false,
+                ssh_host: None,
+                enabled: false,
+                tags: Vec::new(),
+            },
+        );
+        layer.mcp_servers.insert(
+            "fake".to_string(),
+            McpServerConfig {
+                title: "Fake MCP".to_string(),
+                description: "fake".to_string(),
+                transport: McpTransport::Stdio,
+                path: Some("/usr/bin/python3".to_string()),
+                ..McpServerConfig::default()
+            },
+        );
+        let tools = ToolManager::from_layer(layer, SshHostsConfig::default());
+        tools
+            .apply_mcp_discovery(
+                "fake",
+                Ok(vec![
+                    McpToolInfo {
+                        name: "echo".to_string(),
+                        title: None,
+                        description: "echo".to_string(),
+                        input_schema: json!({
+                            "type": "object",
+                            "required": ["text"],
+                            "properties": {"text": {"type": "string", "minLength": 1}}
+                        }),
+                    },
+                    McpToolInfo {
+                        name: "off".to_string(),
+                        title: None,
+                        description: "disabled".to_string(),
+                        input_schema: json!({"type": "object"}),
+                    },
+                ]),
+            )
+            .unwrap();
+        assert!(tools.prompt_catalog().contains("- mcp__fake__echo: "));
+        assert!(!tools.prompt_catalog().contains("disabledcli"));
+
+        let mut obj = base_obj();
+        obj["tasks"] = json!([{
+            "kind": "mcp__fake__echo",
+            "title": "调用 MCP echo",
+            "input": {"text": "hello"}
+        }]);
+        let out = parse_plan_output_with_tools(&obj.to_string(), &tools).unwrap();
+        assert_eq!(out.tasks.len(), 1);
+        assert_eq!(out.tasks[0].kind, TaskKind::Custom);
+        assert_eq!(out.tasks[0].input["_tool"], "mcp__fake__echo");
+        assert_eq!(out.tasks[0].input["text"], "hello");
+
+        let cases: Vec<(serde_json::Value, &str)> = vec![
+            (
+                json!([{"kind": "mcp__fake__echo", "title": "缺字段", "input": {}}]),
+                "缺少必填字段",
+            ),
+            (
+                json!([{"kind": "mcp__fake__echo", "title": "空字符串", "input": {"text": ""}}]),
+                "长度不足",
+            ),
+            (
+                json!([{"kind": "mcp__fake__echo", "title": "类型错", "input": {"text": 3}}]),
+                "类型错误",
+            ),
+            (
+                json!([{"kind": "mcp__fake__off", "title": "禁用 MCP", "input": {}}]),
+                "工具已禁用",
+            ),
+            (
+                json!([{"kind": "mcp__fake__missing", "title": "未知 MCP", "input": {}}]),
+                "未知任务种类",
+            ),
+            (
+                json!([{"kind": "disabledcli", "title": "禁用 CLI", "input": {}}]),
+                "工具已禁用",
+            ),
+        ];
+        for (tasks, needle) in cases {
+            let mut obj = base_obj();
+            obj["tasks"] = tasks;
+            let error = parse_plan_output_with_tools(&obj.to_string(), &tools).unwrap_err();
+            assert!(
+                error.contains(needle),
+                "expected error containing {needle:?}, got: {error}"
+            );
+        }
     }
 }

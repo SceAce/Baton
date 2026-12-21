@@ -1947,3 +1947,196 @@ fn classify_returns_original_bytes_sha_and_normalized_basename() {
     assert_eq!(result.extension.as_deref(), Some("gz"));
     assert_eq!(result.archive.expect("archive").format, "gzip");
 }
+
+// ---------------------------------------------------------------------------
+// Large uploads and virtual-machine materials
+// ---------------------------------------------------------------------------
+
+#[test]
+fn classify_treats_zero_max_bytes_as_unlimited_and_keeps_positive_limits() {
+    let file = classify_file("big.txt", b"0123456789ABCDEF", 0).expect("0 means unlimited");
+    assert_eq!(file.kind, MaterialKind::Text);
+    assert_eq!(file.bytes.len(), 16);
+
+    let meta = classify_metadata("big.txt", b"0123456789", 5_000_000_000, 0)
+        .expect("0 means unlimited for large metadata");
+    assert_eq!(meta.kind, MaterialKind::Text);
+
+    let error = classify_metadata("big.txt", b"0123456789", 100, 10)
+        .expect_err("positive limit must still reject");
+    assert_eq!(error.code, "file_too_large");
+    assert!(error.message.contains("100"));
+    assert!(error.message.contains("10"));
+
+    let error = classify_file("big.txt", b"0123456789A", 10).expect_err("per-file limit");
+    assert_eq!(error.code, "file_too_large");
+}
+
+#[test]
+fn classify_accepts_virtual_machine_extensions_with_reasonable_metadata() {
+    let cases: &[(&str, MaterialKind, &str)] = &[
+        ("disk.vmdk", MaterialKind::Other, "application/x-vmdk"),
+        ("disk.vdi", MaterialKind::Other, "application/x-vdi"),
+        ("disk.vhd", MaterialKind::Other, "application/x-vhd"),
+        ("disk.vhdx", MaterialKind::Other, "application/x-vhdx"),
+        ("disk.qcow", MaterialKind::Other, "application/x-qcow"),
+        ("disk.qcow2", MaterialKind::Other, "application/x-qcow2"),
+        (
+            "appliance.ova",
+            MaterialKind::Archive,
+            "application/x-virtualbox-ova",
+        ),
+        ("appliance.ovf", MaterialKind::Text, "application/xml"),
+        ("machine.vbox", MaterialKind::Text, "application/xml"),
+        ("machine.vmsd", MaterialKind::Text, "text/plain"),
+        (
+            "state.vmsn",
+            MaterialKind::Other,
+            "application/octet-stream",
+        ),
+    ];
+    let supported = supported_extensions();
+    for (name, kind, mime) in cases {
+        let extension = name.rsplit('.').next().unwrap();
+        assert!(
+            supported.iter().any(|item| item == extension),
+            "VM extension .{extension} must be advertised"
+        );
+        let file = classify_file(name, b"some sample bytes", MAX)
+            .unwrap_or_else(|error| panic!("{name} rejected: {error:?}"));
+        assert_eq!(file.kind, *kind, "kind mismatch for {name}");
+        assert_eq!(file.mime, *mime, "mime mismatch for {name}");
+    }
+
+    // XML-ish VM descriptors are Text even when they contain markup.
+    let ovf = classified("machine.ovf", b"<?xml version=\"1.0\"?><ovf/>");
+    assert_eq!(ovf.kind, MaterialKind::Text);
+    let ovf_probe = probe_bytes("machine.ovf", b"<?xml version=\"1.0\"?><ovf/>");
+    assert_eq!(ovf_probe.extension.as_deref(), Some("ovf"));
+    assert!(ovf_probe.text.is_some());
+
+    // Disk image extensions produce the disk/image note in Probe.
+    let vmdk_probe = probe_bytes("disk.vmdk", b"VMDK\x03\x00\x00\x00payload");
+    assert!(
+        vmdk_probe.notes.iter().any(|n| n.contains("磁盘/镜像")),
+        "notes: {:?}",
+        vmdk_probe.notes
+    );
+}
+
+#[test]
+fn probe_large_uses_bounded_head_and_marks_skipped_full_parse() {
+    let sha = "b".repeat(64);
+    let text_head = b"alpha\nbeta\nalpha\n";
+    let meta = classify_metadata("huge.txt", text_head, 5_000_000_000, 0)
+        .expect("large text classification");
+    assert_eq!(meta.kind, MaterialKind::Text);
+    assert_eq!(meta.mime, "text/plain");
+    let text_probe = probe_material_large(&LargeProbeInput {
+        material_id: "mat_large_text",
+        filename: &meta.filename,
+        kind: meta.kind,
+        mime: &meta.mime,
+        head: text_head,
+        size: 5_000_000_000,
+        sha256: &sha,
+        target: Some("large target"),
+        provided_info: vec!["hint".to_string()],
+    });
+    assert_eq!(text_probe.size, 5_000_000_000);
+    assert_eq!(text_probe.sha256, sha);
+    assert_eq!(text_probe.kind, MaterialKind::Text);
+    assert_eq!(text_probe.mime, "text/plain");
+    assert!(
+        text_probe.text.is_none(),
+        "must not report whole-file text stats"
+    );
+    assert!(text_probe.unknown_fields.contains(&"text".to_string()));
+    assert!(text_probe.unknown_fields.contains(&"encoding".to_string()));
+    assert!(text_probe
+        .notes
+        .iter()
+        .any(|n| n.contains("文件较大") && n.contains("未加载全文解析")));
+    assert!(text_probe.interaction.is_some());
+
+    // A UTF-8 prefix truncated in the middle of a multi-byte character still
+    // classifies as Text.
+    let mut cn_head = "中文文本".as_bytes().to_vec();
+    cn_head.push(0xe4);
+    let cn_meta = classify_metadata("large.txt", &cn_head, 1_000_000, 0)
+        .expect("truncated UTF-8 prefix should classify");
+    assert_eq!(cn_meta.kind, MaterialKind::Text);
+
+    // VM disk image (Other) keeps its kind/mime and disk note.
+    let vm_head = b"VMDK\x03\x00\x00\x00payload";
+    let vm_meta = classify_metadata("disk.vmdk", vm_head, 2_000_000_000, 0)
+        .expect("large vmdk classification");
+    assert_eq!(vm_meta.kind, MaterialKind::Other);
+    assert_eq!(vm_meta.mime, "application/x-vmdk");
+    let vm_probe = probe_material_large(&LargeProbeInput {
+        material_id: "mat_large_vm",
+        filename: &vm_meta.filename,
+        kind: vm_meta.kind,
+        mime: &vm_meta.mime,
+        head: vm_head,
+        size: 2_000_000_000,
+        sha256: &sha,
+        target: None,
+        provided_info: Vec::new(),
+    });
+    assert_eq!(vm_probe.size, 2_000_000_000);
+    assert!(vm_probe.notes.iter().any(|n| n.contains("磁盘/镜像")));
+    assert!(vm_probe.notes.iter().any(|n| n.contains("文件较大")));
+
+    // Large ZIP: record format only, no central-directory parse over a partial head.
+    let zip = make_zip(&[ZipEntryFixture {
+        name: "a.txt",
+        data: b"hi",
+        encrypted: false,
+    }]);
+    let zip_meta =
+        classify_metadata("huge.zip", &zip, 3_000_000_000, 0).expect("large zip classification");
+    assert_eq!(zip_meta.kind, MaterialKind::Archive);
+    let zip_probe = probe_material_large(&LargeProbeInput {
+        material_id: "mat_large_zip",
+        filename: &zip_meta.filename,
+        kind: zip_meta.kind,
+        mime: &zip_meta.mime,
+        head: &zip,
+        size: 3_000_000_000,
+        sha256: &sha,
+        target: None,
+        provided_info: Vec::new(),
+    });
+    assert_eq!(zip_probe.kind, MaterialKind::Archive);
+    let archive = zip_probe.archive.expect("archive probe present");
+    assert_eq!(archive.format, "zip");
+    assert!(archive.entries.is_empty());
+    assert!(zip_probe
+        .unknown_fields
+        .contains(&"entry_count".to_string()));
+    assert!(zip_probe
+        .notes
+        .iter()
+        .any(|n| n.contains("文件较大") && n.contains("未加载全文解析")));
+
+    // Large ELF header prefix parses the header without touching the whole file.
+    let elf_head = elf_header(2, 1, 2, 62, 0x401000);
+    let elf_meta = classify_metadata("huge.elf", &elf_head, 1_000_000_000, 0)
+        .expect("large elf classification");
+    assert_eq!(elf_meta.kind, MaterialKind::Elf);
+    let elf_probe = probe_material_large(&LargeProbeInput {
+        material_id: "mat_large_elf",
+        filename: &elf_meta.filename,
+        kind: elf_meta.kind,
+        mime: &elf_meta.mime,
+        head: &elf_head,
+        size: 1_000_000_000,
+        sha256: &sha,
+        target: None,
+        provided_info: Vec::new(),
+    });
+    assert_eq!(elf_probe.kind, MaterialKind::Elf);
+    assert!(elf_probe.elf.is_some());
+    assert!(elf_probe.notes.iter().any(|n| n.contains("文件较大")));
+}

@@ -8,7 +8,13 @@ use serde_json::Value;
 
 pub const API_VERSION: &str = "v1";
 pub const DEFAULT_MAX_WORKERS: usize = 5;
-pub const DEFAULT_MAX_UPLOAD_BYTES: usize = 10 * 1024 * 1024;
+/// `0` means unlimited upload size. Explicit non-zero values keep enforcing the
+/// historical total-size limit.
+pub const DEFAULT_MAX_UPLOAD_BYTES: usize = 0;
+/// Files up to this size are read into memory for full probing (text stats,
+/// ZIP central directory, ELF metadata, ...). Larger uploads stream to disk and
+/// only record bounded header metadata plus a full streaming SHA-256.
+pub const PROBE_IN_MEMORY_LIMIT_BYTES: u64 = 32 * 1024 * 1024;
 pub const DEFAULT_MAX_FILES_PER_UPLOAD: usize = 20;
 pub const DEFAULT_MAX_TASKS_PER_ROUND: usize = 20;
 pub const DEFAULT_MAX_ROUNDS_PER_PROBLEM: u64 = 200;
@@ -349,6 +355,13 @@ pub struct FingerprintResult {
     pub error: Option<String>,
     #[serde(default)]
     pub duration_ms: u64,
+    /// Token/cost usage reported by the embedding or local-model backend.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ModelUsage>,
+    /// Number of real HTTP calls actually made (0 for local matching or
+    /// failures that happened before any request was sent).
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub external_calls: u64,
 }
 
 impl FingerprintResult {
@@ -363,6 +376,8 @@ impl FingerprintResult {
             backend: backend.into(),
             error: Some(error.into()),
             duration_ms: 0,
+            usage: None,
+            external_calls: 0,
         }
     }
 }
@@ -395,13 +410,21 @@ pub struct SearchSource {
     pub url: String,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct SearchResult {
     pub title: String,
     pub url: String,
     pub summary: String,
     #[serde(default)]
     pub sources: Vec<SearchSource>,
+    /// Optional provider metadata (e.g. DeepSeek search results).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub date: Option<String>,
+    /// Provider relevance score (e.g. DeepSeek `rerank_score`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -413,6 +436,12 @@ pub struct SearchOutcome {
     pub error: Option<String>,
     #[serde(default)]
     pub duration_ms: u64,
+    /// Usage/cost estimate for paid providers (currently DeepSeek search).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ModelUsage>,
+    /// 1 only when an HTTP request was actually sent to a provider.
+    #[serde(default, skip_serializing_if = "is_zero_u64")]
+    pub external_calls: u64,
 }
 
 impl SearchOutcome {
@@ -427,6 +456,8 @@ impl SearchOutcome {
             provider: provider.into(),
             error: Some(error.into()),
             duration_ms: 0,
+            usage: None,
+            external_calls: 0,
         }
     }
 }
@@ -463,6 +494,9 @@ pub struct DialogueStep {
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_chars: Option<usize>,
+    /// Model usage for this stage when the call completed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<ModelUsage>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -540,6 +574,8 @@ pub enum TaskKind {
     Fingerprint,
     /// Ask the dialogue module for suggestions (never directly modifies facts).
     Dialogue,
+    /// Execute a user-defined custom tool (`shell_template`) selected by `input._tool`.
+    Custom,
 }
 
 impl TaskKind {
@@ -551,6 +587,7 @@ impl TaskKind {
             Self::Search => "search",
             Self::Fingerprint => "fingerprint",
             Self::Dialogue => "dialogue",
+            Self::Custom => "custom",
         }
     }
 
@@ -558,7 +595,12 @@ impl TaskKind {
     pub fn uses_materials(self) -> bool {
         matches!(
             self,
-            Self::TextAnalysis | Self::Inspect | Self::Shell | Self::Fingerprint | Self::Dialogue
+            Self::TextAnalysis
+                | Self::Inspect
+                | Self::Shell
+                | Self::Fingerprint
+                | Self::Dialogue
+                | Self::Custom
         )
     }
 }
@@ -835,12 +877,33 @@ impl PlannerMode {
     }
 }
 
+/// One attempt made by the model router (including failed pool members).
+#[derive(Clone, Debug, Serialize, Deserialize, Default)]
+pub struct ModelAttempt {
+    #[serde(default)]
+    pub provider: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<u16>,
+    #[serde(default)]
+    pub ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default)]
+    pub latency_ms: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct ModelUsage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pool: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub role: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prompt_tokens: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -849,6 +912,57 @@ pub struct ModelUsage {
     pub cost_usd: f64,
     #[serde(default)]
     pub calls: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latency_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<ModelAttempt>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub fallback_used: bool,
+}
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn is_zero_u64(value: &u64) -> bool {
+    *value == 0
+}
+
+impl ModelUsage {
+    /// Merge another usage record into this one (used to aggregate stages).
+    pub fn merge_from(&mut self, other: &ModelUsage) {
+        if self.provider.is_none() {
+            self.provider = other.provider.clone();
+        }
+        if self.model.is_none() {
+            self.model = other.model.clone();
+        }
+        if self.pool.is_none() {
+            self.pool = other.pool.clone();
+        }
+        if self.role.is_none() {
+            self.role = other.role.clone();
+        }
+        self.prompt_tokens = match (self.prompt_tokens, other.prompt_tokens) {
+            (Some(a), Some(b)) => Some(a.saturating_add(b)),
+            (None, Some(b)) => Some(b),
+            (a, None) => a,
+        };
+        self.completion_tokens = match (self.completion_tokens, other.completion_tokens) {
+            (Some(a), Some(b)) => Some(a.saturating_add(b)),
+            (None, Some(b)) => Some(b),
+            (a, None) => a,
+        };
+        self.cost_usd = ((self.cost_usd + other.cost_usd) * 1_000_000.0).round() / 1_000_000.0;
+        self.calls = self.calls.saturating_add(other.calls);
+        self.latency_ms = match (self.latency_ms, other.latency_ms) {
+            (Some(a), Some(b)) => Some(a.saturating_add(b)),
+            (None, Some(b)) => Some(b),
+            (a, None) => a,
+        };
+        self.attempts.extend(other.attempts.iter().cloned());
+        self.fallback_used = self.fallback_used || other.fallback_used;
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -932,6 +1046,96 @@ pub struct CandidateContext {
     pub decision_note: Option<String>,
 }
 
+/// One bounded fingerprint summary item handed to the planner as read-only
+/// reference data. Candidate values are never included here.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DecisionFingerprint {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_id: Option<MaterialId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_version_id: Option<MaterialId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub filename: Option<String>,
+    /// `initial`, `task` or `report`.
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
+    pub backend: String,
+    pub status: ModuleStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kb_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+/// One side of a contradictory-report conflict, sanitized and truncated.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DecisionConflictSide {
+    pub value: String,
+    pub report_id: ReportId,
+    pub task_id: TaskId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_title: Option<String>,
+    pub attempt_id: AttemptId,
+    #[serde(default)]
+    pub material_versions: Vec<MaterialId>,
+    pub summary: String,
+    #[serde(default)]
+    pub evidence: Vec<String>,
+}
+
+/// Conflict summary handed to the planner. Conflicts are pending human review
+/// and must never be resolved by the planner on its own.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DecisionConflict {
+    pub key: String,
+    pub status: String,
+    pub message: String,
+    #[serde(default)]
+    pub sides: Vec<DecisionConflictSide>,
+}
+
+/// Compact origin summary for a shared/aggregated source.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DecisionSourceOrigin {
+    pub kind: String,
+    pub ref_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_id: Option<TaskId>,
+    #[serde(default)]
+    pub material_versions: Vec<MaterialId>,
+    #[serde(default)]
+    pub mentions: u64,
+}
+
+/// Source/common-origin summary handed to the planner as read-only reference.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DecisionSource {
+    pub key: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub kinds: Vec<String>,
+    #[serde(default)]
+    pub independent_evidence_count: usize,
+    #[serde(default)]
+    pub shared: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub origins: Vec<DecisionSourceOrigin>,
+}
+
 /// The complete, share-safe input for one fresh decision session.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct DecisionContext {
@@ -948,6 +1152,16 @@ pub struct DecisionContext {
     pub candidates: Vec<CandidateContext>,
     pub state: FactState,
     pub recent_conclusions: Vec<ConclusionView>,
+    /// Bounded fingerprint summaries (initial + recent task runs), read-only
+    /// reference data that never becomes a confirmed fact automatically.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub fingerprints: Vec<DecisionFingerprint>,
+    /// Bounded conflict summaries pending human confirmation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub conflicts: Vec<DecisionConflict>,
+    /// Bounded shared-source / common-origin summaries.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub sources: Vec<DecisionSource>,
     pub retry_granted: bool,
     pub usage: UsageView,
     pub now: String,
@@ -1200,6 +1414,11 @@ pub struct DecisionRunView {
     pub error_code: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error_message: Option<String>,
+    /// Per-member model attempts retained for failed (and successful) runs so
+    /// the UI/API can show every timeout/HTTP/hedged-cancel diagnostic instead
+    /// of only the final error.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub attempts: Vec<ModelAttempt>,
     pub started_at: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub finished_at: Option<String>,
@@ -1448,6 +1667,91 @@ pub struct CapabilitiesView {
     pub max_files_per_upload: usize,
     pub event_retention: Option<usize>,
     pub supported_extensions: Vec<String>,
+}
+
+fn default_tool_enabled() -> bool {
+    true
+}
+
+fn default_tool_source() -> String {
+    "builtin".to_string()
+}
+
+/// One registered tool as exposed by `/api/tools` and the ToolsManager layer.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolView {
+    pub name: String,
+    pub title: String,
+    pub description: String,
+    pub input_schema: Value,
+    pub prompt_usage: String,
+    pub requires_materials: bool,
+    /// `local` or `external` (may call a configured external service).
+    pub network: String,
+    pub side_effects: Vec<String>,
+    pub available: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+    /// Whether the tool is enabled in the current configuration.
+    #[serde(default = "default_tool_enabled")]
+    pub enabled: bool,
+    /// `builtin`, `cli` or `mcp`.
+    #[serde(default = "default_tool_source")]
+    pub source: String,
+    /// `local` or `remote`.
+    #[serde(default = "default_tool_scope")]
+    pub scope: String,
+    /// Alias of `network` kept for clients that expect a network label.
+    #[serde(default = "default_tool_network")]
+    pub tool_network: String,
+    #[serde(default)]
+    pub path: Option<String>,
+    #[serde(default)]
+    pub args_template: Option<String>,
+    #[serde(default)]
+    pub ssh_host: Option<String>,
+    #[serde(default)]
+    pub use_sudo: bool,
+    #[serde(default)]
+    pub mcp_server: Option<String>,
+    #[serde(default)]
+    pub mcp_tool_name: Option<String>,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub can_edit: bool,
+    #[serde(default)]
+    pub can_delete: bool,
+    #[serde(default)]
+    pub command_template: Option<String>,
+    #[serde(default)]
+    pub timeout_secs: Option<u64>,
+}
+
+fn default_tool_scope() -> String {
+    "local".to_string()
+}
+
+fn default_tool_network() -> String {
+    "local".to_string()
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ToolsSettingsView {
+    #[serde(default)]
+    pub disabled_builtins: Vec<String>,
+    #[serde(default)]
+    pub disabled_mcp_tools: Vec<String>,
+    #[serde(default)]
+    pub local_sudo_password_configured: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ToolsResponse {
+    pub count: usize,
+    #[serde(default)]
+    pub settings: ToolsSettingsView,
+    pub tools: Vec<ToolView>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

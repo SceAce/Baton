@@ -89,6 +89,8 @@ async fn ec06_explicit_candidate_replay_is_idempotent_and_merges_sources() {
             st.tasks.len() == 2
                 && st.tasks.iter().all(|t| t.status == TaskStatus::Completed)
                 && st.reports.len() == 2
+                && st.reports.iter().all(|r| r.processed_round.is_some())
+                && st.problem.status == ProblemStatus::WaitingUser
         },
     )
     .await;
@@ -1112,6 +1114,8 @@ async fn ec06_same_candidate_from_two_tasks_merges_sources() {
             st.tasks.len() == 2
                 && st.tasks.iter().all(|t| t.status == TaskStatus::Completed)
                 && st.reports.len() == 2
+                && st.reports.iter().all(|r| r.processed_round.is_some())
+                && st.problem.status == ProblemStatus::WaitingUser
                 && st
                     .candidates
                     .iter()

@@ -1486,15 +1486,23 @@ async fn ec11_same_name_reupload_creates_v2_keeps_old_version_and_old_reports() 
             .collect::<Vec<_>>()
     );
     // Exactly one initial fingerprint per material version and one task
-    // fingerprint per fingerprint task; all candidates point at the matching
-    // version, so old and new material evidence never mix.
+    // fingerprint per fingerprint task; all material-backed candidates point at
+    // the matching version, so old and new material evidence never mix.
+    // Automatic report fingerprints are separate rows (kind="report",
+    // material_id=None): one per completed shell report (the two shell reports
+    // from each round; fingerprint task reports are skipped by design).
+    let material_fps: Vec<&FingerprintView> = done
+        .fingerprints
+        .iter()
+        .filter(|fp| fp.material_id.is_some())
+        .collect();
     assert_eq!(
-        done.fingerprints.len(),
+        material_fps.len(),
         4,
-        "指纹总数：{:?}",
+        "材料版本指纹总数：{:?}",
         done.fingerprints
     );
-    for fp in &done.fingerprints {
+    for fp in &material_fps {
         let material_id = fp.material_id.as_deref().expect("指纹应关联材料版本");
         let version = done
             .materials
@@ -1511,6 +1519,29 @@ async fn ec11_same_name_reupload_creates_v2_keeps_old_version_and_old_reports() 
                 .iter()
                 .map(|c| c.material_version_id.clone())
                 .collect::<Vec<_>>()
+        );
+    }
+    let report_fps: Vec<&FingerprintView> = done
+        .fingerprints
+        .iter()
+        .filter(|fp| fp.kind == "report")
+        .collect();
+    assert_eq!(
+        report_fps.len(),
+        3,
+        "三个 shell 报告应各产生一条 report 指纹（指纹任务报告跳过）：{:?}",
+        done.fingerprints
+    );
+    for fp in &report_fps {
+        assert!(fp.material_id.is_none(), "report 指纹不绑定材料版本");
+        assert!(fp.task_id.is_some());
+        assert!(fp.attempt_id.is_some());
+        assert!(
+            fp.candidates
+                .iter()
+                .all(|c| c.material_version_id.is_none()),
+            "report 指纹候选不应伪造材料版本：{:?}",
+            fp.candidates
         );
     }
     let initial_fps: Vec<&FingerprintView> = done

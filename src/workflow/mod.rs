@@ -20,10 +20,13 @@ mod validate;
 pub use llm::LlmPlanner;
 pub use mock::MockPlanner;
 
-use crate::config::WorkflowConfig;
-use crate::types::{DecisionContext, ModelUsage, PlanResult, PlannerMode, WaitingCode};
+use crate::config::{AppConfig, WorkflowConfig};
+use crate::llm::ModelRouter;
+use crate::types::{
+    DecisionContext, ModelAttempt, ModelUsage, PlanResult, PlannerMode, WaitingCode,
+};
 use async_trait::async_trait;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
 /// Classification of a planner failure. Each kind maps to a stable error code
 /// and waiting code so the engine/UI can report *why* a round failed.
@@ -43,6 +46,14 @@ pub struct PlannerError {
     /// Usage parsed from the model reply, when available, so the engine can
     /// still record calls/tokens/cost for a rejected reply.
     pub usage: Option<ModelUsage>,
+    /// Whether the engine may automatically retry this failure while keeping
+    /// the problem running. Retryable transport/timeout/5xx failures are
+    /// retried up to the engine budget; deterministic 4xx configuration/billing
+    /// errors, exhausted truncation errors and unconfigured models are not.
+    pub auto_retryable: bool,
+    /// Per-pool-member diagnostics captured by the model router. Empty for
+    /// planners that do not go through the router (mock/scripted).
+    pub attempts: Vec<ModelAttempt>,
 }
 
 impl PlannerError {
@@ -51,6 +62,8 @@ impl PlannerError {
             kind: PlannerErrorKind::Unconfigured,
             message: message.into(),
             usage: None,
+            auto_retryable: true,
+            attempts: Vec::new(),
         }
     }
 
@@ -59,6 +72,8 @@ impl PlannerError {
             kind: PlannerErrorKind::InvalidResponse,
             message: message.into(),
             usage: None,
+            auto_retryable: true,
+            attempts: Vec::new(),
         }
     }
 
@@ -67,6 +82,8 @@ impl PlannerError {
             kind: PlannerErrorKind::Timeout,
             message: message.into(),
             usage: None,
+            auto_retryable: true,
+            attempts: Vec::new(),
         }
     }
 
@@ -75,12 +92,27 @@ impl PlannerError {
             kind: PlannerErrorKind::Unavailable,
             message: message.into(),
             usage: None,
+            auto_retryable: true,
+            attempts: Vec::new(),
         }
     }
 
     /// Attach usage parsed from the model reply (used for invalid responses).
     pub fn with_usage(mut self, usage: ModelUsage) -> Self {
         self.usage = Some(usage);
+        self
+    }
+
+    /// Attach per-member router attempt diagnostics.
+    pub fn with_attempts(mut self, attempts: Vec<ModelAttempt>) -> Self {
+        self.attempts = attempts;
+        self
+    }
+
+    /// Mark this failure as requiring an explicit human retry: the engine will
+    /// record the failed run and enter `waiting_user` immediately.
+    pub fn without_auto_retry(mut self) -> Self {
+        self.auto_retryable = false;
         self
     }
 
@@ -143,6 +175,58 @@ impl Planner for UnconfiguredPlanner {
     }
 }
 
+/// Planner wrapper whose inner planner can be swapped at runtime by the
+/// configuration API. `name()` derives a stable name from the active mode so
+/// the `&str` trait signature stays compatible.
+pub struct ReloadablePlanner {
+    inner: RwLock<Arc<dyn Planner>>,
+}
+
+impl ReloadablePlanner {
+    pub fn new(planner: Arc<dyn Planner>) -> Self {
+        Self {
+            inner: RwLock::new(planner),
+        }
+    }
+
+    pub fn replace(&self, planner: Arc<dyn Planner>) {
+        let mut guard = self.inner.write().unwrap_or_else(|e| e.into_inner());
+        *guard = planner;
+    }
+
+    fn snapshot(&self) -> Arc<dyn Planner> {
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+}
+
+impl std::fmt::Debug for ReloadablePlanner {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReloadablePlanner")
+            .field("mode", &self.mode())
+            .finish()
+    }
+}
+
+#[async_trait]
+impl Planner for ReloadablePlanner {
+    fn mode(&self) -> PlannerMode {
+        self.snapshot().mode()
+    }
+
+    fn name(&self) -> &str {
+        match self.mode() {
+            PlannerMode::Real => "openai-compatible",
+            PlannerMode::Mock => "mock",
+            PlannerMode::Unconfigured => "unconfigured",
+        }
+    }
+
+    async fn decide(&self, ctx: &DecisionContext) -> Result<PlanResult, PlannerError> {
+        let planner = self.snapshot();
+        planner.decide(ctx).await
+    }
+}
+
 /// Build the planner selected by the workflow configuration.
 ///
 /// * `Mock` → [`MockPlanner`] with the configured per-call cost;
@@ -172,6 +256,52 @@ pub fn planner_from_config(config: &WorkflowConfig) -> Arc<dyn Planner> {
     }
 }
 
+/// Build the planner from an [`AppConfig`] (TOML providers/models/pools/roles
+/// or materialized legacy env configuration) and an optional prebuilt router.
+///
+/// Real mode without a usable endpoint/model stays [`UnconfiguredPlanner`];
+/// there is never a silent fallback to mock.
+pub fn planner_from_app_config(
+    config: &AppConfig,
+    router: Option<Arc<ModelRouter>>,
+) -> Arc<dyn Planner> {
+    let tools = crate::tools::ToolManager::from_config(config);
+    planner_from_app_config_with_tools(config, router, tools)
+}
+
+/// Build the planner from an [`AppConfig`] while sharing an existing
+/// ToolsManager handle. This keeps Workflow prompt/validation in sync with
+/// live tool CRUD, SSH host changes and MCP discovery.
+pub fn planner_from_app_config_with_tools(
+    config: &AppConfig,
+    router: Option<Arc<ModelRouter>>,
+    tools: crate::tools::ToolManager,
+) -> Arc<dyn Planner> {
+    match config.workflow.mode {
+        PlannerMode::Mock => Arc::new(MockPlanner::new(config.workflow.mock_cost_per_call_usd)),
+        PlannerMode::Real => {
+            let has_base = config
+                .workflow
+                .base_url
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|base| !base.is_empty());
+            let has_model = config
+                .workflow
+                .model
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|model| !model.is_empty());
+            if !(has_base && has_model) {
+                return Arc::new(UnconfiguredPlanner);
+            }
+            let router = router.unwrap_or_else(|| Arc::new(config.effective_router()));
+            Arc::new(LlmPlanner::with_router(config.workflow.clone(), router).with_tools(tools))
+        }
+        PlannerMode::Unconfigured => Arc::new(UnconfiguredPlanner),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,6 +322,9 @@ mod tests {
             candidates: Vec::new(),
             state: FactState::default(),
             recent_conclusions: Vec::new(),
+            fingerprints: Vec::new(),
+            conflicts: Vec::new(),
+            sources: Vec::new(),
             retry_granted: false,
             usage: UsageView::default(),
             now: "2026-01-01T00:00:00.000Z".to_string(),
@@ -244,6 +377,7 @@ mod tests {
             assert_eq!(error.code(), code);
             assert_eq!(error.waiting_code(), waiting);
             assert!(error.usage.is_none());
+            assert!(error.auto_retryable);
             assert!(error.to_string().contains(code));
         }
 
@@ -251,6 +385,11 @@ mod tests {
         assert!(timeout.message.contains("超时"));
         assert_eq!(timeout.code(), "model_timeout");
         assert_eq!(timeout.waiting_code(), WaitingCode::ModelError);
+
+        let manual = PlannerError::invalid("truncated").without_auto_retry();
+        assert_eq!(manual.kind, PlannerErrorKind::InvalidResponse);
+        assert!(!manual.auto_retryable);
+        assert_eq!(manual.code(), "model_invalid");
     }
 
     #[test]
@@ -262,6 +401,7 @@ mod tests {
             completion_tokens: Some(5),
             cost_usd: 0.5,
             calls: 1,
+            ..ModelUsage::default()
         };
         let error = PlannerError::invalid("缺字段").with_usage(usage);
         assert_eq!(error.kind, PlannerErrorKind::InvalidResponse);

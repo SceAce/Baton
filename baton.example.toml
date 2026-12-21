@@ -1,0 +1,150 @@
+# Baton V1 主配置示例（复制到 ~/.config/baton/config.toml，或用 --config / BATON_CONFIG 指定）
+# 权限建议 0600。不要把包含真实密钥的配置文件提交到仓库。
+# 优先级：CLI（--bind/--data-dir/--mock/--config）> BATON_* 环境变量 > 本文件 > 默认值。
+# 旧 BATON_* 环境变量配置仍然完全兼容；未提供 provider/pool/role 时按旧模式工作。
+#
+# 工具层配置与主配置分离（旧 [tool_settings] / [custom_tools] 已不再生效）：
+# - ~/.config/baton/tools.toml：内置工具禁用列表、CLI 工具、MCP server（可用 BATON_TOOLS_CONFIG 覆盖）
+# - ~/.config/baton/ssh_hosts.toml：SSH 主机、密码/私钥口令、本机 sudo 密码（可用 BATON_SSH_HOSTS_CONFIG 覆盖）
+# 两个文件均由 API 原子写入并强制 0600；示例见 tools.example.toml、ssh_hosts.example.toml 与 docs/TOOLS.md。
+# 模型配置方案（多份 providers/models/pools/roles 快照）单独保存在同目录 model_profiles.toml（可用 BATON_MODEL_PROFILES_CONFIG 覆盖），
+# 由“模型与配置”顶部“模型方案”栏或 /api/config/profiles 管理；保存方案只写 model_profiles.toml，不修改本文件；应用方案（apply）时才把方案写回本文件并热更新。
+
+[server]
+bind = "127.0.0.1:8787"
+data_dir = "./baton-data"
+
+[limits]
+max_workers = 5
+max_upload_bytes = 0  # 0 = 不限制附件总大小（显式正数则限制）
+max_files = 20
+max_tasks_per_round = 20
+max_rounds_per_problem = 200
+shell_timeout_secs = 60
+output_limit_bytes = 1048576
+# 仅报告触发下一轮决策时，若同题仍有运行中的兄弟任务，最多等待合批的毫秒数；0 关闭
+report_batch_wait_ms = 3000
+# 模型池错峰并发对冲延迟（毫秒）：成员超过该时间未响应则并发启动下一个池成员，先成功者生效；0 关闭对冲
+model_hedge_delay_ms = 8000
+# max_cost_usd = 5.0
+# max_wall_seconds = 3600
+
+# ---------------------------------------------------------------------------
+# 供应商：OpenAI 兼容 Chat Completions / Embeddings 端点。
+# api_key 可直接写在本地 0600 配置中，也可用 api_key_env 引用环境变量。
+# ---------------------------------------------------------------------------
+[providers.example-cloud]
+kind = "openai_compatible"
+base_url = "https://api.example.com/v1"
+api_key_env = "EXAMPLE_API_KEY"      # 或 api_key = "sk-..."（仅本地文件）
+timeout_secs = 60
+
+[providers.example-local]
+kind = "openai_compatible"
+base_url = "http://127.0.0.1:8080/v1"
+timeout_secs = 180
+
+[providers.example-embed]
+kind = "openai_compatible"
+base_url = "http://127.0.0.1:8090/v1"
+timeout_secs = 60
+
+# ---------------------------------------------------------------------------
+# 模型：给上游 model id 起一个本地名字，并绑定 provider/参数/费用估算。
+# ---------------------------------------------------------------------------
+[models.strong]
+provider = "example-cloud"
+model = "strong-chat-model"
+temperature = 0.1
+# 单次输出 token 上限（可选，>0 且 <=1000000）
+max_tokens = 8192
+# 上下文长度（token，可选，>0 且 <=10000000）；配置后 Workflow 会据此裁剪发送给主模型的上下文
+# context_length = 128000
+# 思考强度（可选）：none | minimal | low | medium | high；off 等价 none，留空/auto/default 不发送
+# reasoning_effort = "medium"
+input_cost_per_1k = 0.0
+output_cost_per_1k = 0.0
+timeout_secs = 60
+
+[models.daily]
+provider = "example-cloud"
+model = "daily-chat-model"
+temperature = 0.1
+max_tokens = 8192
+# context_length = 32768
+# reasoning_effort = "low"
+timeout_secs = 60
+
+[models.low]
+provider = "example-local"
+model = "qwen4-35b-a3b-gsq-rco-iq3_xxs"
+temperature = 0.1
+max_tokens = 4096
+# context_length = 8000
+# reasoning_effort = "none"
+timeout_secs = 180
+
+[models.embedding]
+provider = "example-embed"
+model = "qwen3-embedding-0.6b"
+timeout_secs = 60
+
+# ---------------------------------------------------------------------------
+# 模型池：成员按顺序尝试，失败/超时/429/5xx 等会故障切换到下一个成员。
+# 未命中的 pool 名会回退为“引用单个 model 名”。
+# ---------------------------------------------------------------------------
+[pools.high]
+members = ["strong", "daily"]
+
+[pools.daily]
+members = ["daily", "strong"]
+
+[pools.low]
+members = ["low", "daily"]
+
+# ---------------------------------------------------------------------------
+# 角色映射：每个角色引用 pool 名或 model 名。
+# 建议：Workflow 主模型用日常池；探索/低成本辅助用低层池；
+# Dialogue organizer 用低层池、reasoning 用高智商池；embedding 用单独嵌入模型。
+# ---------------------------------------------------------------------------
+[roles]
+workflow_main = "daily"
+exploration = "low"
+dialogue_organizer = "low"
+dialogue_reasoning = "high"
+embedding = "embedding"
+
+# ---------------------------------------------------------------------------
+# 搜索：deepseek | searxng | tavily | brave | duckduckgo
+# DeepSeek: POST <base_url>/tools/search，默认 https://api.deepseek.com/v1
+# ---------------------------------------------------------------------------
+[search]
+provider = "deepseek"
+base_url = "https://api.deepseek.com/v1"
+api_key_env = "DEEPSEEK_API_KEY"
+timeout_secs = 20
+max_results = 6
+count = 6
+need_content = false
+# ori_question = ""
+# localization = ""
+
+# ---------------------------------------------------------------------------
+# 指纹：local（关键词知识库）| embedding（远程每请求发送KB）| local_model（本地embedding端点 + 预计算向量索引）| unconfigured
+# local_model 索引 JSONL 每行: {"kb_id":"...","model":"...","vector":[...]}
+# ---------------------------------------------------------------------------
+[fingerprint]
+mode = "local"
+kb_path = "data/knowledge/ctf_kb.jsonl"
+# index_path = "data/knowledge/embeddings.jsonl"
+# model = "baton-ctf-qwen3-embedding-0.6b"
+min_score = 0.28
+max_candidates = 3
+timeout_secs = 30
+
+[dialogue]
+timeout_secs = 60
+
+# 说明：本文件只保存服务、限制、供应商/模型/模型池/角色、搜索与指纹配置。
+# 工具层（CLI 工具、MCP server、内置禁用列表）在 tools.toml；
+# SSH 主机与本地 sudo 凭据在 ssh_hosts.toml；不要把工具或 SSH 凭据写回本文件。

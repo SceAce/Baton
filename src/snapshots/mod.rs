@@ -659,6 +659,26 @@ fn write_snapshot_into_temp(
     Ok((manifest, total_bytes))
 }
 
+/// Preserve source permission bits (including executable bits) on a copied
+/// file while guaranteeing the owner can still read/write it.
+#[cfg(unix)]
+fn set_permissions_from_meta(
+    source_meta: &fs::Metadata,
+    destination: &Path,
+) -> std::io::Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    let mode = (source_meta.permissions().mode() & 0o777) | 0o600;
+    fs::set_permissions(destination, fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_permissions_from_meta(
+    _source_meta: &fs::Metadata,
+    _destination: &Path,
+) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Copy `source` to `destination` while hashing the bytes actually written.
 /// Refuses symlinks and non-regular files. Returns `(bytes, sha256)`.
 fn copy_file_with_hash(
@@ -707,6 +727,8 @@ fn copy_file_with_hash(
     writer
         .sync_all()
         .map_err(|err| SnapshotError::write_failed(format!("同步快照文件失败：{err}")))?;
+    set_permissions_from_meta(&meta, destination)
+        .map_err(|err| SnapshotError::write_failed(format!("设置快照文件权限失败：{err}")))?;
     Ok((total, crate::util::hex_encode(&hasher.finalize())))
 }
 
@@ -1174,6 +1196,9 @@ fn copy_and_verify_restored(
             expected.path
         )));
     }
+    set_permissions_from_meta(&meta, destination).map_err(|err| {
+        SnapshotError::io(format!("设置恢复文件权限失败（{}）：{err}", expected.path))
+    })?;
 
     // Verify the file that actually landed in the workspace.
     let dest_meta = fs::symlink_metadata(destination).map_err(|err| {
@@ -2066,5 +2091,50 @@ mod tests {
         }
         // sha256 helper sanity: manifest hashes are lower-case hex.
         assert_eq!(sha256_hex(b"hello").len(), 64);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn snapshot_and_restore_preserve_executable_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new().unwrap();
+        let dir = tmp.path();
+        let faults = Faults::default();
+        let workspace_rel = "problems/p1/attempts/a1/workspace";
+        let workspace = dir.join(workspace_rel);
+        let script = workspace.join("run.sh");
+        write_file(&script, b"#!/bin/sh\necho hi\n");
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let (record, _manifest) =
+            write_attempt_snapshot(dir, "p1", "t1", "a1", 1, &[], workspace_rel, &faults).unwrap();
+        let snapshot_script = dir
+            .join("problems/p1/snapshots")
+            .join(&record.id)
+            .join("run.sh");
+        let snapshot_mode = fs::symlink_metadata(&snapshot_script)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(
+            snapshot_mode & 0o111,
+            0,
+            "snapshot copy must retain executable bits, mode={snapshot_mode:o}"
+        );
+
+        let view = view_from_record(&record, "p1", "t1", "a1", 1);
+        let restore_rel = "problems/p1/attempts/a2/workspace";
+        restore_into_workspace(dir, &view, restore_rel).unwrap();
+        let restored = dir.join(restore_rel).join("run.sh");
+        assert_eq!(fs::read(&restored).unwrap(), b"#!/bin/sh\necho hi\n");
+        let restored_mode = fs::symlink_metadata(&restored)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_ne!(
+            restored_mode & 0o111,
+            0,
+            "restored file must retain executable bits, mode={restored_mode:o}"
+        );
+        assert_eq!(restored_mode & 0o777, 0o755);
     }
 }
