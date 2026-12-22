@@ -9,8 +9,8 @@ use axum::extract::multipart::{Multipart, MultipartRejection};
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{DefaultBodyLimit, Path, Query, State};
 use axum::http::header::{
-    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
-    X_FRAME_OPTIONS,
+    CACHE_CONTROL, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, ORIGIN, REFERRER_POLICY,
+    X_CONTENT_TYPE_OPTIONS, X_FRAME_OPTIONS,
 };
 use axum::http::{HeaderMap, HeaderValue, Request, StatusCode};
 use axum::middleware::{self, Next};
@@ -159,8 +159,18 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/problems/{id}/candidates/{candidate_id}/decision",
             post(candidate_decision),
         )
+        .route(
+            "/api/problems/{id}/knowledge/{knowledge_id}/verification",
+            post(verify_knowledge),
+        )
         .route("/api/problems/{id}/events", get(get_events))
         .route("/api/problems/{id}/stream", get(stream_events))
+        .route("/api/problems/{id}/history", get(get_history))
+        .route("/api/problems/{id}/overview", get(get_overview))
+        .route(
+            "/api/problems/{id}/project-revisions",
+            get(get_project_revisions),
+        )
         .fallback(fallback);
     let router = if state.config.max_upload_bytes == 0 {
         // 0 means unlimited uploads: do not install an 8 MiB fallback limit.
@@ -175,8 +185,124 @@ pub fn router(state: Arc<AppState>) -> Router {
         router.layer(DefaultBodyLimit::max(max_body))
     };
     router
+        .layer(middleware::from_fn(local_request_guard))
         .layer(middleware::from_fn(security_headers))
         .with_state(state)
+}
+
+/// Whether a Host header value denotes the local loopback interface.
+fn valid_http_port(value: &str) -> bool {
+    !value.is_empty() && value.chars().all(|ch| ch.is_ascii_digit()) && value.parse::<u16>().is_ok()
+}
+
+fn host_is_loopback(host: &str) -> bool {
+    let trimmed = host.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let host_part = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((value, after)) = rest.split_once(']') else {
+            return false;
+        };
+        if !after.is_empty() {
+            let Some(port) = after.strip_prefix(':') else {
+                return false;
+            };
+            if !valid_http_port(port) {
+                return false;
+            }
+        }
+        value
+    } else if trimmed.matches(':').count() > 1 {
+        // Bare IPv6 literal without brackets or port.
+        trimmed
+    } else if let Some((value, port)) = trimmed.split_once(':') {
+        if !valid_http_port(port) {
+            return false;
+        }
+        value
+    } else {
+        trimmed
+    };
+    matches!(
+        host_part.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1"
+    )
+}
+
+/// Whether a browser Origin value targets the local loopback interface.
+fn origin_is_allowed(origin: &str) -> bool {
+    let trimmed = origin.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("null") {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(trimmed) else {
+        return false;
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    match url.host() {
+        Some(url::Host::Domain(domain)) => domain.eq_ignore_ascii_case("localhost"),
+        Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+        Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+        None => false,
+    }
+}
+
+/// Local-only boundary: reject non-loopback Host (DNS rebinding), and reject
+/// cross-site browser writes using Origin / Sec-Fetch-Site. Non-browser local
+/// clients (curl, tests) without Origin remain allowed.
+async fn local_request_guard(req: Request<Body>, next: Next) -> Response {
+    let method = req.method().clone();
+    let host_header = req
+        .headers()
+        .get(HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_string);
+    let uri_host = req.uri().host().map(str::to_string);
+    let host = host_header.or(uri_host);
+    match host {
+        Some(value) if host_is_loopback(&value) => {}
+        Some(_) => {
+            return AppError::forbidden(
+                "forbidden_host",
+                "仅允许通过本机回环地址（localhost / 127.0.0.1 / ::1）访问 Baton",
+            )
+            .into_response();
+        }
+        None => {
+            return AppError::forbidden("missing_host", "请求缺少 Host 头，已拒绝").into_response();
+        }
+    }
+    let is_write = !matches!(
+        method,
+        axum::http::Method::GET | axum::http::Method::HEAD | axum::http::Method::OPTIONS
+    );
+    if is_write {
+        if let Some(origin) = req
+            .headers()
+            .get(ORIGIN)
+            .and_then(|value| value.to_str().ok())
+        {
+            if !origin_is_allowed(origin) {
+                return AppError::forbidden("forbidden_origin", "跨站来源的写请求已被拒绝")
+                    .into_response();
+            }
+        }
+        if let Some(site) = req
+            .headers()
+            .get("sec-fetch-site")
+            .and_then(|value| value.to_str().ok())
+        {
+            let site = site.to_ascii_lowercase();
+            if !matches!(site.as_str(), "same-origin" | "none") {
+                return AppError::forbidden("forbidden_fetch_site", "跨站浏览器写请求已被拒绝")
+                    .into_response();
+            }
+        }
+    }
+    next.run(req).await
 }
 
 async fn security_headers(req: Request<Body>, next: Next) -> Response {
@@ -628,6 +754,77 @@ async fn candidate_decision(
     }))
 }
 
+async fn verify_knowledge(
+    State(state): State<Arc<AppState>>,
+    Path((id, knowledge_id)): Path<(String, String)>,
+    payload: Result<Json<KnowledgeVerificationRequest>, JsonRejection>,
+) -> AppResult<Json<SimpleResponse>> {
+    let req = json_body(payload)?;
+    let state_view = state.verify_knowledge(&id, &knowledge_id, req).await?;
+    Ok(Json(SimpleResponse {
+        ok: true,
+        state: state_view,
+    }))
+}
+
+// ---------------------------------------------------------------------------
+// Durable history and five-question read views
+// ---------------------------------------------------------------------------
+
+async fn get_history(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
+) -> AppResult<Json<StateChangesResponse>> {
+    let after_raw = params
+        .get("after_change_seq")
+        .or_else(|| params.get("after"));
+    let after_seq = match after_raw {
+        None => None,
+        Some(text) => Some(text.trim().parse::<i64>().map_err(|_| {
+            AppError::bad_request("invalid_after", "after_change_seq 必须是非负整数")
+        })?),
+    };
+    if after_seq.is_some_and(|v| v < 0) {
+        return Err(AppError::bad_request(
+            "invalid_after",
+            "after_change_seq 必须是非负整数",
+        ));
+    }
+    let limit = params
+        .get("limit")
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(100);
+    Ok(Json(
+        state
+            .store
+            .list_state_changes(&id, after_seq, limit)
+            .await?,
+    ))
+}
+
+async fn get_overview(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> AppResult<Json<ProblemOverview>> {
+    Ok(Json(state.store.problem_overview(&id).await?))
+}
+
+async fn get_project_revisions(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> AppResult<Json<ProjectRevisionsResponse>> {
+    let Some(record) = state.store.get_problem_record(&id).await? else {
+        return Err(AppError::not_found("problem_not_found", "题目不存在"));
+    };
+    let revisions = state.store.list_project_revisions(&id).await?;
+    Ok(Json(ProjectRevisionsResponse {
+        problem_id: id,
+        project_revision: record.target_revision,
+        revisions,
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // Events and SSE
 // ---------------------------------------------------------------------------
@@ -748,4 +945,39 @@ async fn stream_events(
 #[allow(dead_code)]
 fn _preview(text: &str) -> String {
     truncate_chars(text, 80)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_loopback_validation() {
+        assert!(host_is_loopback("localhost"));
+        assert!(host_is_loopback("localhost:8080"));
+        assert!(host_is_loopback("127.0.0.1:3000"));
+        assert!(host_is_loopback("[::1]:8080"));
+        assert!(host_is_loopback("::1"));
+        assert!(!host_is_loopback("example.com"));
+        assert!(!host_is_loopback("localhost.example.com"));
+        assert!(!host_is_loopback("10.0.0.1:8080"));
+        assert!(!host_is_loopback(""));
+        assert!(!host_is_loopback("localhost:notaport"));
+        assert!(!host_is_loopback("localhost:"));
+        assert!(!host_is_loopback("[::1]evil"));
+        assert!(!host_is_loopback("[::1]8080"));
+        assert!(!host_is_loopback("[::1]:"));
+        assert!(!host_is_loopback("[::1]:notaport"));
+    }
+
+    #[test]
+    fn origin_loopback_validation() {
+        assert!(origin_is_allowed("http://localhost:3000"));
+        assert!(origin_is_allowed("http://127.0.0.1:3000"));
+        assert!(origin_is_allowed("http://[::1]:3000"));
+        assert!(!origin_is_allowed("https://example.com"));
+        assert!(!origin_is_allowed("null"));
+        assert!(!origin_is_allowed("file:///tmp/x"));
+        assert!(!origin_is_allowed(""));
+    }
 }

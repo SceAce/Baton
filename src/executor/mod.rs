@@ -47,7 +47,7 @@ use crate::store::{
 };
 use crate::tools::ToolManager;
 use crate::types::{
-    AttemptStatus, Blocker, MaterialView, ModelUsage, ReportStatus, SnapshotManifest,
+    AttemptStatus, Blocker, MaterialView, ModelUsage, ReportStatus, SnapshotManifest, TaskKind,
 };
 use crate::util::now_rfc3339;
 use futures_util::FutureExt;
@@ -125,6 +125,9 @@ impl TaskOutcome {
 pub struct Executor {
     pub(crate) store: Arc<Store>,
     pub(crate) config: Arc<AppConfig>,
+    /// Hot-reloaded config snapshot for handlers that must observe runtime
+    /// changes (for example `[probe]` enablement) without restarting.
+    live_config: RwLock<Arc<AppConfig>>,
     pub(crate) search: Arc<SearchService>,
     pub(crate) dialogue: Arc<DialogueService>,
     pub(crate) fingerprint: Arc<FingerprintService>,
@@ -144,15 +147,23 @@ impl Executor {
         fingerprint: Arc<FingerprintService>,
     ) -> Self {
         let tools = Arc::new(ToolManager::from_config(&config));
+        let live_config = RwLock::new(config.clone());
         Self {
             store,
             config,
+            live_config,
             search,
             dialogue,
             fingerprint,
             tools,
             exploration_router: RwLock::new(None),
         }
+    }
+
+    /// Replace the live config snapshot used by task handlers (hot reload).
+    pub fn set_live_config(&self, config: &AppConfig) {
+        let mut guard = self.live_config.write().unwrap_or_else(|e| e.into_inner());
+        *guard = Arc::new(config.clone());
     }
 
     /// Attach a shared ToolsManager registry (config/API can provide the same instance).
@@ -360,6 +371,38 @@ impl Executor {
         }
     }
 
+    /// Whether this task needs material copies in its workspace.
+    ///
+    /// Built-in tools follow `TaskKind::uses_materials()`. Custom CLI/MCP tools
+    /// use the live `requires_materials` flag from the registry, so a tool that
+    /// declares it needs no materials does not copy large VM attachments into
+    /// every attempt (and does not hit the snapshot size cap for that reason).
+    fn task_requires_materials(&self, task: &crate::store::ExecutionTask) -> bool {
+        match task.kind {
+            TaskKind::Custom => task
+                .input
+                .get("_tool")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+                .and_then(|name| self.tools.resolve_tool(name).ok())
+                .map(|spec| spec.requires_materials)
+                .unwrap_or(true),
+            TaskKind::Fingerprint
+                if task
+                    .input
+                    .get("query")
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|query| !query.trim().is_empty()) =>
+            {
+                // Free-text fingerprint queries read the KB, not the workspace.
+                // Explicit `requirements` are still resolved by prepare_materials.
+                false
+            }
+            kind => kind.uses_materials(),
+        }
+    }
+
     /// Prepare the workspace/materials and dispatch the task handler.
     async fn run_pipeline(
         &self,
@@ -414,11 +457,13 @@ impl Executor {
                 outcome.allow_snapshot = false;
                 return outcome;
             }
+            let requires_materials = self.task_requires_materials(&ctx.task);
             let prepared: PreparedMaterials = prepare::prepare_materials(
                 self.store.as_ref(),
                 &ctx.task,
                 &ctx.materials,
                 &paths.workspace_abs,
+                requires_materials,
             );
             for line in &prepared.log_lines {
                 log.line(line);
@@ -515,10 +560,15 @@ impl Executor {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let live_config = self
+            .live_config
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let mut outcome = {
             let mut tc = tasks::TaskExec {
                 store: self.store.as_ref(),
-                config: self.config.as_ref(),
+                config: live_config.as_ref(),
                 search: self.search.as_ref(),
                 dialogue: self.dialogue.as_ref(),
                 fingerprint: self.fingerprint.as_ref(),

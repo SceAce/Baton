@@ -15,6 +15,7 @@ pub mod config_api;
 pub mod config_profiles;
 pub mod demo;
 pub mod dialogue;
+pub mod embedding_service;
 pub mod engine;
 pub mod error;
 pub mod executor;

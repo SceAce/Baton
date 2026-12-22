@@ -22,6 +22,7 @@ pub use mock::MockPlanner;
 
 use crate::config::{AppConfig, WorkflowConfig};
 use crate::llm::ModelRouter;
+use crate::tools::ToolAvailability;
 use crate::types::{
     DecisionContext, ModelAttempt, ModelUsage, PlanResult, PlannerMode, WaitingCode,
 };
@@ -296,7 +297,12 @@ pub fn planner_from_app_config_with_tools(
                 return Arc::new(UnconfiguredPlanner);
             }
             let router = router.unwrap_or_else(|| Arc::new(config.effective_router()));
-            Arc::new(LlmPlanner::with_router(config.workflow.clone(), router).with_tools(tools))
+            let availability = ToolAvailability::from_config(config);
+            Arc::new(
+                LlmPlanner::with_router(config.workflow.clone(), router)
+                    .with_tools(tools)
+                    .with_tool_availability(availability),
+            )
         }
         PlannerMode::Unconfigured => Arc::new(UnconfiguredPlanner),
     }
@@ -309,6 +315,7 @@ mod tests {
 
     fn empty_ctx() -> DecisionContext {
         DecisionContext {
+            knowledge: Vec::new(),
             problem_id: "p1".to_string(),
             title: "测试题目".to_string(),
             target: "请分析题目".to_string(),

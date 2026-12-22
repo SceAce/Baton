@@ -1395,7 +1395,7 @@ const IMPORT_PROMPT: &str = r#"你是安全工具采集助手。请检查当前�
 
 ## 字段规则
 - cli_tools 每项：
-  - `name`：工具唯一 ID，必须匹配 `^[a-z][a-z0-9_-]{0,47}$`，不能与内置工具（text_analysis、inspect、shell、search、fingerprint、dialogue）重名，也不能以 `mcp__` 开头。
+  - `name`：工具唯一 ID，必须匹配 `^[a-z][a-z0-9_-]{0,47}$`，不能与内置工具（text_analysis、inspect、shell、search、fingerprint、dialogue、model_probe、remote_probe、read_evidence）重名，也不能以 `mcp__` 开头。
   - `title`：中文/英文显示名（≤100 字符）；`description`：用途说明（≤1000 字符）。
   - `scope`：`"local"` 表示本机执行；`"remote"` 表示通过 SSH 在远程主机执行（此时必须填写 `ssh_host`）。
   - `path`：可执行文件路径（本地或远程上的路径，必填，≤1024 字符）。如果工具是 `python3 /path/script.py` 这种形式，请把 path 设为 `/usr/bin/python3`，把脚本路径和参数放进 `args_template`。

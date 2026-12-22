@@ -1382,6 +1382,7 @@ async fn ec06_old_and_new_material_version_candidates_stay_separate() {
             let new_task = task_by_title(st, "新材料版本任务");
             old_task.status == TaskStatus::Completed
                 && new_task.status == TaskStatus::Completed
+                && st.problem.status == ProblemStatus::WaitingUser
                 && candidates_with_value(st, value).len() == 2
                 && candidates_with_value(st, value)
                     .iter()

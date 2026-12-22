@@ -9,6 +9,7 @@ pub use actions::{CreateProblemParams, UploadFile};
 use crate::config::{AppConfig, Faults};
 use crate::config_api::ConfigRuntime;
 use crate::dialogue::DialogueService;
+use crate::embedding_service;
 use crate::error::{AppError, AppResult};
 use crate::executor::Executor;
 use crate::fingerprint::FingerprintService;
@@ -272,6 +273,8 @@ pub struct AppState {
     pub executor: Arc<Executor>,
     pub observer: Arc<ObserverService>,
     pub runtime: Arc<Runtime>,
+    /// Child process for the auto-started local embedding service, if any.
+    pub managed_embedding: tokio::sync::Mutex<Option<tokio::process::Child>>,
 }
 
 impl AppState {
@@ -341,6 +344,7 @@ impl AppState {
             executor,
             observer,
             runtime,
+            managed_embedding: tokio::sync::Mutex::new(None),
         });
         // Attempt a short discovery pass for enabled MCP servers at startup.
         // Failures are recorded in the MCP status cache and never block boot.
@@ -443,6 +447,12 @@ impl AppState {
         for _ in 0..5 {
             tokio::task::yield_now().await;
         }
+        // Stop a locally auto-started embedding service before releasing the
+        // data directory lock.
+        let managed = self.managed_embedding.lock().await.take();
+        if let Some(child) = managed {
+            embedding_service::stop_child(child).await;
+        }
         // Release the data-directory lock so a restarted process can attach.
         let _ = self
             .runtime
@@ -464,7 +474,50 @@ impl AppState {
         build_capabilities(&self.config_runtime.effective_snapshot())
     }
 
-    /// Backfill missing `kind="report"` fingerprints for historical completed
+    /// Ensure the local fingerprint embedding service is running when
+    /// configured for automatic startup. Called at process startup and after
+    /// configuration hot reloads; a managed child is reused and stopped on
+    /// shutdown. Already-reachable external/local services are left untouched.
+    pub async fn ensure_embedding_service(&self) {
+        let cfg = self.config_runtime.effective_snapshot();
+        if !embedding_service::should_auto_start(&cfg) {
+            let existing = self.managed_embedding.lock().await.take();
+            if let Some(child) = existing {
+                embedding_service::stop_child(child).await;
+                tracing::info!("stopped auto-started embedding service after config change");
+            }
+            return;
+        }
+        {
+            let mut guard = self.managed_embedding.lock().await;
+            if let Some(child) = guard.as_mut() {
+                match child.try_wait() {
+                    Ok(None) => return,
+                    _ => {
+                        *guard = None;
+                    }
+                }
+            }
+        }
+        match embedding_service::start_if_needed(&cfg, &cfg.data_dir).await {
+            Ok(Some(child)) => {
+                tracing::info!(
+                    data_dir = %cfg.data_dir.display(),
+                    "local embedding service auto-start ready"
+                );
+                *self.managed_embedding.lock().await = Some(child);
+            }
+            Ok(None) => {}
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "local embedding service auto-start failed; fingerprint local_model may report connection errors"
+                );
+            }
+        }
+    }
+
+    /// Backfill missing `kind="report"` fingerprints for historical completed    /// Backfill missing `kind="report"` fingerprints for historical completed
     /// reports of active problems. Startup runs this asynchronously; it is
     /// idempotent (deduplicated by attempt id) and safe to await again.
     pub async fn backfill_report_fingerprints(self: &Arc<Self>) -> usize {
@@ -1114,9 +1167,39 @@ async fn transition_to_waiting(
             }
             let new_version = version + 1;
             let waiting_json = serde_json::to_string(&reason_clone).unwrap_or_else(|_| "{}".into());
+            let wait_code = reason_clone.code.as_str().to_string();
+            let wait_message = reason_clone.message.clone();
             tx.execute(
                 "UPDATE problems SET status='waiting_user', waiting_json=?1, control_version=?2, updated_at=?3 WHERE id=?4 AND status='running'",
                 rusqlite::params![waiting_json, new_version, now, pid],
+            )?;
+            let change_set_id = new_id("chs");
+            let mut status_change = crate::store::StateChangeInput::new(
+                "engine",
+                "engine",
+                "engine",
+                "problem",
+                &pid,
+                "status_changed",
+            );
+            status_change.before_ref = Some("status:running".to_string());
+            status_change.after_ref = Some("status:waiting_user".to_string());
+            status_change.reason_code = Some(wait_code.clone());
+            status_change.reason = Some(wait_message.clone());
+            status_change.change_set_id = Some(change_set_id.clone());
+            crate::store::record_state_change_tx(tx, &pid, &status_change, &now)?;
+            crate::store::record_blocker_opened_tx(
+                tx,
+                &pid,
+                &wait_code,
+                &wait_message,
+                "scheduler:waiting_transition",
+                "engine",
+                "engine",
+                "engine",
+                None,
+                Some(&change_set_id),
+                &now,
             )?;
             Store::append_event_tx(
                 tx,
@@ -1167,10 +1250,36 @@ async fn transition_stopping_to_stopped(
                 return Ok(false);
             }
             let new_version = version + 1;
+            let change_set_id = new_id("chs");
             tx.execute(
                 "UPDATE problems SET status='stopped', control_version=?1, waiting_json=NULL, retry_granted=0, updated_at=?2 WHERE id=?3 AND status='stopping'",
                 rusqlite::params![new_version, now, pid],
             )?;
+            crate::store::resolve_open_blockers_tx(
+                tx,
+                &pid,
+                "engine",
+                "engine",
+                "engine",
+                "stopped",
+                "题目停止时解除未决等待条件",
+                None,
+                Some(&change_set_id),
+                &now,
+            )?;
+            let mut status_change = crate::store::StateChangeInput::new(
+                "engine",
+                "engine",
+                "engine",
+                "problem",
+                &pid,
+                "status_changed",
+            );
+            status_change.before_ref = Some("status:stopping".to_string());
+            status_change.after_ref = Some("status:stopped".to_string());
+            status_change.reason_code = Some("workers_finished".to_string());
+            status_change.change_set_id = Some(change_set_id.clone());
+            crate::store::record_state_change_tx(tx, &pid, &status_change, &now)?;
             Store::append_event_tx(
                 tx,
                 &pid,

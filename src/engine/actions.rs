@@ -6,7 +6,7 @@ use super::{
     AppState, InitializingGuard,
 };
 use crate::error::{AppError, AppResult};
-use crate::probe::{self, ProbeInput};
+use crate::probe::{self, MaterialProbeRequest, ProbeInput};
 use crate::snapshots;
 use crate::store::{BudgetState, NewMaterial, ProblemRecord};
 use crate::types::*;
@@ -17,7 +17,7 @@ use crate::util::{
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::json;
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -571,6 +571,54 @@ fn upload_request_hash(
     sha256_hex(canonical_json(&value).as_bytes())
 }
 
+fn merge_initial_candidates(
+    target: &mut FingerprintResult,
+    extra: FingerprintResult,
+    max_candidates: usize,
+) {
+    let mut by_id: HashMap<String, crate::types::FingerprintCandidate> = HashMap::new();
+    let mut push = |candidate: crate::types::FingerprintCandidate| {
+        let kb_id = candidate.kb_id.clone();
+        if let Some(existing) = by_id.get_mut(&kb_id) {
+            for field in &candidate.matched_fields {
+                if !existing.matched_fields.contains(field) {
+                    existing.matched_fields.push(field.clone());
+                }
+            }
+            if candidate.score > existing.score {
+                existing.score = candidate.score;
+                existing.title = candidate.title;
+                existing.source = candidate.source;
+                existing.excerpt = candidate.excerpt;
+                if candidate.material_version_id.is_some() {
+                    existing.material_version_id = candidate.material_version_id;
+                }
+            }
+        } else {
+            by_id.insert(kb_id, candidate);
+        }
+    };
+    for candidate in target.candidates.drain(..) {
+        push(candidate);
+    }
+    for candidate in extra.candidates {
+        push(candidate);
+    }
+    let mut merged: Vec<_> = by_id.into_values().collect();
+    merged.sort_by(|left, right| {
+        right
+            .score
+            .partial_cmp(&left.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| left.kb_id.cmp(&right.kb_id))
+    });
+    merged.truncate(max_candidates.max(1));
+    if target.status == ModuleStatus::NoMatch && !merged.is_empty() {
+        target.status = ModuleStatus::Ok;
+    }
+    target.candidates = merged;
+}
+
 async fn ensure_initial_fingerprints(state: &Arc<AppState>, problem_id: &str) {
     let Ok(snapshot) = state.load_state(problem_id).await else {
         return;
@@ -585,12 +633,25 @@ async fn ensure_initial_fingerprints(state: &Arc<AppState>, problem_id: &str) {
         .filter(|f| f.kind == "initial")
         .filter_map(|f| f.material_id.clone())
         .collect();
+    let effective_config = state.config_runtime.effective_snapshot();
+    let probe_enabled = effective_config.probe.enabled
+        && !matches!(effective_config.workflow.mode, PlannerMode::Mock)
+        && !effective_config.mock_override
+        && effective_config
+            .roles
+            .get(crate::llm::Role::Exploration)
+            .is_some();
+    let probe_router = if probe_enabled {
+        Some(Arc::new(effective_config.effective_router()))
+    } else {
+        None
+    };
     let external_fingerprint = state.fingerprint.uses_external_backend();
     for m in &snapshot.materials {
         if existing.contains(&m.id) {
             continue;
         }
-        if external_fingerprint {
+        if external_fingerprint || probe_enabled {
             if let Ok(Some(fresh)) = state.store.get_problem_record(problem_id).await {
                 if limit_info(&fresh).cost_reached {
                     tracing::info!(
@@ -623,12 +684,86 @@ async fn ensure_initial_fingerprints(state: &Arc<AppState>, problem_id: &str) {
             kind: m.kind,
             size: m.size,
             probe: m.probe.clone(),
-            local_text,
+            local_text: local_text.clone(),
             share_allowed: m.share_allowed,
         };
+        let mut probe_query: Option<String> = None;
+        let mut extra_usage: Option<ModelUsage> = None;
+        let mut extra_external_calls = 0u64;
+        if let Some(router) = probe_router.as_ref() {
+            let request = MaterialProbeRequest {
+                goal: &record.target,
+                filename: &m.filename,
+                kind: m.kind,
+                mime: &m.mime,
+                size: m.size,
+                probe: &m.probe,
+                excerpt: if m.share_allowed {
+                    local_text.as_deref()
+                } else {
+                    None
+                },
+                focus: None,
+                policy: &policy,
+            };
+            let probe_result =
+                probe::analyze_material(&effective_config.probe, router, &request).await;
+            extra_external_calls = probe_result.external_calls;
+            extra_usage = probe_result.usage.clone();
+            if let Some(analysis) = probe_result.analysis.as_ref() {
+                let mut parts: Vec<String> = Vec::new();
+                if !analysis.fingerprint_text.trim().is_empty() {
+                    parts.push(analysis.fingerprint_text.trim().to_string());
+                }
+                for query in &analysis.knowledge_queries {
+                    if !query.trim().is_empty() {
+                        parts.push(query.trim().to_string());
+                    }
+                }
+                if !parts.is_empty() {
+                    probe_query = Some(truncate_chars(&parts.join("\n"), 8000));
+                }
+                tracing::debug!(
+                    problem_id = %problem_id,
+                    material_id = %m.id,
+                    "model probe produced analysis for initial fingerprint"
+                );
+            } else if let Some(error) = &probe_result.error {
+                tracing::info!(
+                    problem_id = %problem_id,
+                    material_id = %m.id,
+                    error = %error,
+                    "model probe unavailable for initial fingerprint"
+                );
+            }
+        }
         let mut result = state.fingerprint.match_material(&input, &policy).await;
+        if let Some(query_text) = probe_query.as_deref() {
+            let probe_match = state.fingerprint.match_text(query_text, &policy).await;
+            if let Some(usage) = probe_match.usage.as_ref() {
+                match extra_usage.as_mut() {
+                    Some(existing) => existing.merge_from(usage),
+                    None => extra_usage = Some(usage.clone()),
+                }
+            }
+            extra_external_calls = extra_external_calls.saturating_add(probe_match.external_calls);
+            merge_initial_candidates(
+                &mut result,
+                probe_match,
+                effective_config.fingerprint.max_candidates,
+            );
+        }
+        let mut merged_usage = result.usage.clone();
+        if let Some(extra) = extra_usage {
+            match merged_usage.as_mut() {
+                Some(existing) => existing.merge_from(&extra),
+                None => merged_usage = Some(extra),
+            }
+        }
+        let external_calls = result.external_calls.saturating_add(extra_external_calls);
+        result.usage = merged_usage.clone();
+        result.external_calls = external_calls;
         let usage = result.usage.clone();
-        let external_calls = result.external_calls;
         if usage.is_some() || external_calls > 0 {
             if let Err(err) = state
                 .store
@@ -852,6 +987,7 @@ impl AppState {
             .store
             .with_tx(move |tx| {
                 let now = now_rfc3339();
+                let change_set_id = new_id("chs");
                 let row = tx
                     .query_row(
                         "SELECT status, control_version, input_revision, waiting_json FROM problems WHERE id=?1",
@@ -866,9 +1002,11 @@ impl AppState {
                         },
                     )
                     .optional()?;
-                let Some((status, version, input_revision, _waiting_json)) = row else {
+                let Some((status, version, input_revision, waiting_json)) = row else {
                     return Ok(());
                 };
+                let waiting_reason: Option<WaitingReason> =
+                    waiting_json.and_then(|raw| serde_json::from_str(&raw).ok());
                 if matches!(status.as_str(), "stopping" | "completed" | "ended") {
                     return Ok(());
                 }
@@ -1079,6 +1217,38 @@ impl AppState {
                     ],
                 )?;
                 if new_status != status {
+                    let mut status_change = crate::store::StateChangeInput::new(
+                        "engine",
+                        "engine",
+                        "engine",
+                        "problem",
+                        &pid,
+                        "status_changed",
+                    );
+                    status_change.before_ref =
+                        Some(format!("status:{status}@v{version}"));
+                    status_change.after_ref =
+                        Some(format!("status:{new_status}@v{new_version}"));
+                    status_change.reason_code = Some("auto_resume_material".to_string());
+                    status_change.change_set_id = Some(change_set_id.clone());
+                    crate::store::record_state_change_tx(tx, &pid, &status_change, &now)?;
+                    if new_status != "waiting_user" {
+                        if let Some(reason) = &waiting_reason {
+                            crate::store::resolve_open_blockers_for_reason_tx(
+                                tx,
+                                &pid,
+                                reason.code.as_str(),
+                                "engine",
+                                "engine",
+                                "engine",
+                                "material_added",
+                                "补交材料后清除对应的等待条件",
+                                None,
+                                Some(&change_set_id),
+                                &now,
+                            )?;
+                        }
+                    }
                     crate::store::Store::append_event_tx(
                         tx,
                         &pid,
@@ -1151,6 +1321,7 @@ struct ProblemTxState {
     waiting: Option<WaitingReason>,
     budget: BudgetState,
     cost_spent_usd: f64,
+    target_revision: i64,
 }
 
 fn load_problem_tx_state(
@@ -1182,6 +1353,7 @@ fn load_problem_tx_state(
                     waiting: waiting_json.and_then(|s| serde_json::from_str::<WaitingReason>(&s).ok()),
                     budget,
                     cost_spent_usd: r.get(7)?,
+                    target_revision: r.get(8)?,
                 })
             },
         )
@@ -1551,6 +1723,37 @@ impl AppState {
                     &now,
                 )?;
                 if transition {
+                    let change_set_id = new_id("chs");
+                    let mut status_change = crate::store::StateChangeInput::new(
+                        "user",
+                        "local",
+                        "engine",
+                        "problem",
+                        &pid,
+                        "status_changed",
+                    );
+                    status_change.before_ref =
+                        Some(format!("status:waiting_user@v{}", p.control_version));
+                    status_change.after_ref = Some(format!("status:running@v{new_version}"));
+                    status_change.reason_code = Some("auto_resume_message".to_string());
+                    status_change.request_id = Some(rid.clone());
+                    status_change.change_set_id = Some(change_set_id.clone());
+                    crate::store::record_state_change_tx(tx, &pid, &status_change, &now)?;
+                    if let Some(reason) = &p.waiting {
+                        crate::store::resolve_open_blockers_for_reason_tx(
+                            tx,
+                            &pid,
+                            reason.code.as_str(),
+                            "user",
+                            "local",
+                            "engine",
+                            "auto_resume_message",
+                            "新消息到达并恢复运行，清除对应等待条件",
+                            Some(&rid),
+                            Some(&change_set_id),
+                            &now,
+                        )?;
+                    }
                     crate::store::Store::append_event_tx(
                         tx,
                         &pid,
@@ -1584,11 +1787,17 @@ impl AppState {
                 "request_id 过长（最多 200 字符）",
             ));
         }
-        let hash = message_hash("target_update", &target, req.force_redo, false);
+        let hash = crate::util::hash_json(&json!({
+            "kind": "target_update",
+            "target": target,
+            "force_redo": req.force_redo,
+            "expected_project_revision": req.expected_project_revision,
+        }));
         let retention = self.store.event_retention();
         let pid = problem_id.to_string();
         let rid = request_id.clone();
         let force_redo = req.force_redo;
+        let expected_project_revision = req.expected_project_revision;
         self.store
             .with_tx(move |tx| {
                 let now = now_rfc3339();
@@ -1611,6 +1820,20 @@ impl AppState {
                 let Some(p) = load_problem_tx_state(tx, &pid)? else {
                     return Err(AppError::not_found("problem_not_found", "题目不存在"));
                 };
+                let Some(expected_revision) = expected_project_revision else {
+                    return Err(AppError::precondition_required(
+                        "precondition_required",
+                        "修改工程定义必须提供 expected_project_revision，请刷新页面后再操作",
+                    )
+                    .with_details(json!({"project_revision": p.target_revision})));
+                };
+                if expected_revision != p.target_revision {
+                    return Err(AppError::conflict(
+                        "stale_project_revision",
+                        "工程定义已被他人修改，请刷新后再操作",
+                    )
+                    .with_details(json!({"project_revision": p.target_revision})));
+                }
                 match p.status.as_str() {
                     "completed" | "ended" => {
                         return Err(AppError::conflict("problem_finished", "题目已结束，不能更正目标"));
@@ -1622,6 +1845,7 @@ impl AppState {
                 }
                 let budget_json = serde_json::to_string(&p.budget).unwrap_or_else(|_| "{}".into());
                 let budget_reached = budget_reached_now(&budget_json, p.cost_spent_usd);
+                let change_set_id = new_id("chs");
                 let message_id = new_id("msg");
                 tx.execute(
                     "INSERT INTO messages(id, problem_id, request_id, request_hash, role, kind, content, force_redo, grant_retry, processed_round, created_at)
@@ -1641,6 +1865,70 @@ impl AppState {
                     params![pid],
                     |r| r.get(0),
                 )?;
+                let current_title: String = tx.query_row(
+                    "SELECT title FROM problems WHERE id=?1",
+                    params![pid],
+                    |r| r.get(0),
+                )?;
+                crate::store::insert_project_revision_tx(
+                    tx,
+                    &pid,
+                    new_target_rev,
+                    &current_title,
+                    &target,
+                    Some(new_target_rev - 1),
+                    "user",
+                    "local",
+                    Some("target updated by user"),
+                    &now,
+                )?;
+                let mut project_change = crate::store::StateChangeInput::new(
+                    "user",
+                    "local",
+                    "engine",
+                    "project",
+                    &pid,
+                    "project_revision_updated",
+                );
+                project_change.before_ref = Some(format!("project:{pid}@r{}", new_target_rev - 1));
+                project_change.after_ref = Some(format!("project:{pid}@r{new_target_rev}"));
+                project_change.reason_code = Some("target_update".to_string());
+                project_change.reason = Some("用户更正题目目标".to_string());
+                project_change.request_id = Some(rid.clone());
+                project_change.change_set_id = Some(change_set_id.clone());
+                crate::store::record_state_change_tx(tx, &pid, &project_change, &now)?;
+                if transition {
+                    if let Some(reason) = &p.waiting {
+                        crate::store::resolve_open_blockers_for_reason_tx(
+                            tx,
+                            &pid,
+                            reason.code.as_str(),
+                            "user",
+                            "local",
+                            "engine",
+                            "target_updated",
+                            "目标更正后清除对应的旧等待条件",
+                            Some(&rid),
+                            Some(&change_set_id),
+                            &now,
+                        )?;
+                    }
+                    let mut status_change = crate::store::StateChangeInput::new(
+                        "user",
+                        "local",
+                        "engine",
+                        "problem",
+                        &pid,
+                        "status_changed",
+                    );
+                    status_change.before_ref =
+                        Some(format!("status:{}@v{}", p.status, p.control_version));
+                    status_change.after_ref = Some(format!("status:{new_status}@v{new_version}"));
+                    status_change.reason_code = Some("auto_resume_target".to_string());
+                    status_change.request_id = Some(rid.clone());
+                    status_change.change_set_id = Some(change_set_id.clone());
+                    crate::store::record_state_change_tx(tx, &pid, &status_change, &now)?;
+                }
                 crate::store::Store::append_event_tx(
                     tx,
                     &pid,
@@ -1726,6 +2014,16 @@ impl AppState {
                 }
                 let mut cancel_attempts = Vec::new();
                 let mut detach_round = false;
+                let original_status = p.status.clone();
+                let original_version = p.control_version;
+                let change_set_id = new_id("chs");
+                let waiting_code_before = p.waiting.as_ref().map(|w| w.code);
+                let paused_blocker_code_before = if p.status == "paused" {
+                    crate::store::latest_open_blocker_info_conn(tx, &pid)?
+                        .map(|(code, _)| WaitingCode::parse(&code))
+                } else {
+                    None
+                };
                 match action2.as_str() {
                     "pause" => {
                         if matches!(p.status.as_str(), "running" | "waiting_user") {
@@ -1750,6 +2048,25 @@ impl AppState {
                         }
                     }
                     "resume" => {
+                        // Continuing a problem that still has a user-facing
+                        // waiting condition keeps waiting_user; it does not
+                        // grant retry or close the condition.
+                        if p.status == "waiting_user"
+                            && matches!(
+                                p.waiting.as_ref().map(|w| w.code),
+                                Some(
+                                    WaitingCode::AwaitingUser
+                                        | WaitingCode::MissingMaterial
+                                        | WaitingCode::NeedClarification
+                                )
+                            )
+                        {
+                            return Ok(ControlTxOutcome {
+                                replay: false,
+                                cancel_attempts,
+                                detach_round,
+                            });
+                        }
                         match p.status.as_str() {
                             "running" => {}
                             "paused" | "waiting_user" => {
@@ -1760,9 +2077,86 @@ impl AppState {
                                     req2.budget_adjustment.as_ref(),
                                     &now,
                                 )?;
+                                let new_version = p.control_version + 1;
+                                let budget_json = new_budget
+                                    .as_ref()
+                                    .map(|b| serde_json::to_string(b).unwrap_or_else(|_| "{}".into()));
+                                // Pausing a waiting problem hides its current
+                                // waiting reason but keeps the underlying
+                                // blocker open. Continuing such a paused
+                                // problem restores waiting_user with the
+                                // original condition instead of silently
+                                // granting a retry.
+                                let pending_input: i64 = tx.query_row(
+                                    "SELECT (SELECT COUNT(*) FROM messages WHERE problem_id=?1 AND processed_round IS NULL) + (SELECT COUNT(*) FROM reports WHERE problem_id=?1 AND processed_round IS NULL AND late=0)",
+                                    params![pid],
+                                    |r| r.get(0),
+                                )?;
+                                if p.status == "paused" && pending_input == 0 {
+                                    if let Some((code, message)) =
+                                        crate::store::latest_open_blocker_info_conn(tx, &pid)?
+                                    {
+                                        let restored = WaitingReason::new(
+                                            WaitingCode::parse(&code),
+                                            message.clone(),
+                                        );
+                                        let waiting_json = serde_json::to_string(&restored)
+                                            .unwrap_or_else(|_| "{}".into());
+                                        tx.execute(
+                                            "UPDATE problems SET status='waiting_user', waiting_json=?1, control_version=?2, model_retry_count=0, budget_json=COALESCE(?3, budget_json), updated_at=?4 WHERE id=?5",
+                                            params![waiting_json, new_version, budget_json, now, pid],
+                                        )?;
+                                        let mut status_change =
+                                            crate::store::StateChangeInput::new(
+                                                "user",
+                                                "local",
+                                                "engine",
+                                                "problem",
+                                                &pid,
+                                                "status_changed",
+                                            );
+                                        status_change.before_ref = Some(format!(
+                                            "status:paused@v{}",
+                                            p.control_version
+                                        ));
+                                        status_change.after_ref = Some(format!(
+                                            "status:waiting_user@v{new_version}"
+                                        ));
+                                        status_change.reason_code =
+                                            Some("resume_waiting".to_string());
+                                        status_change.reason = Some(message);
+                                        status_change.request_id = Some(rid.clone());
+                                        status_change.change_set_id =
+                                            Some(change_set_id.clone());
+                                        crate::store::record_state_change_tx(
+                                            tx,
+                                            &pid,
+                                            &status_change,
+                                            &now,
+                                        )?;
+                                        crate::store::Store::append_event_tx(
+                                            tx,
+                                            &pid,
+                                            "control_changed",
+                                            json!({
+                                                "action": "resume_waiting",
+                                                "status": "waiting_user",
+                                                "control_version": new_version,
+                                                "waiting_reason": restored,
+                                                "budget_adjusted": new_budget.is_some(),
+                                            }),
+                                            retention,
+                                            &now,
+                                        )?;
+                                        return Ok(ControlTxOutcome {
+                                            replay: false,
+                                            cancel_attempts,
+                                            detach_round,
+                                        });
+                                    }
+                                }
                                 let from_waiting = p.status == "waiting_user";
                                 let new_status = "running";
-                                let new_version = p.control_version + 1;
                                 let new_epoch = p.control_epoch;
                                 let new_input = if from_waiting {
                                     p.input_revision + 1
@@ -1770,9 +2164,6 @@ impl AppState {
                                     p.input_revision
                                 };
                                 let new_retry = if from_waiting || p.retry_granted { 1 } else { 0 };
-                                let budget_json = new_budget
-                                    .as_ref()
-                                    .map(|b| serde_json::to_string(b).unwrap_or_else(|_| "{}".into()));
                                 tx.execute(
                                     "UPDATE problems SET status=?1, control_version=?2, control_epoch=?3, input_revision=?4, retry_granted=?5, waiting_json=NULL, model_retry_count=0, budget_json=COALESCE(?6, budget_json), updated_at=?7 WHERE id=?8",
                                     params![new_status, new_version, new_epoch, new_input, new_retry, budget_json, now, pid],
@@ -1996,6 +2387,74 @@ impl AppState {
                     }
                     _ => unreachable!(),
                 }
+                let (after_status, after_version): (String, i64) = tx.query_row(
+                    "SELECT status, control_version FROM problems WHERE id=?1",
+                    params![pid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )?;
+                if after_status != original_status || after_version != original_version {
+                    let mut status_change = crate::store::StateChangeInput::new(
+                        "user",
+                        "local",
+                        "engine",
+                        "problem",
+                        &pid,
+                        "status_changed",
+                    );
+                    status_change.before_ref =
+                        Some(format!("status:{original_status}@v{original_version}"));
+                    status_change.after_ref =
+                        Some(format!("status:{after_status}@v{after_version}"));
+                    status_change.reason_code = Some(action2.clone());
+                    status_change.reason = req2
+                        .note
+                        .as_deref()
+                        .map(|s| truncate_chars(s.trim(), 300))
+                        .filter(|s| !s.is_empty());
+                    status_change.request_id = Some(rid.clone());
+                    status_change.change_set_id = Some(change_set_id.clone());
+                    crate::store::record_state_change_tx(tx, &pid, &status_change, &now)?;
+                }
+                if after_status != "waiting_user" {
+                    match action2.as_str() {
+                        "stop" | "finish" | "restart" => {
+                            crate::store::resolve_open_blockers_tx(
+                                tx,
+                                &pid,
+                                "user",
+                                "local",
+                                "engine",
+                                &action2,
+                                &format!("控制动作 {action2} 清除了当前等待条件"),
+                                Some(&rid),
+                                Some(&change_set_id),
+                                &now,
+                            )?;
+                        }
+                        "resume" => {
+                            let code = waiting_code_before.or(paused_blocker_code_before);
+                            if let Some(code) = code {
+                                crate::store::resolve_open_blockers_for_reason_tx(
+                                    tx,
+                                    &pid,
+                                    code.as_str(),
+                                    "user",
+                                    "local",
+                                    "engine",
+                                    "resume",
+                                    "继续运行后清除对应的等待条件",
+                                    Some(&rid),
+                                    Some(&change_set_id),
+                                    &now,
+                                )?;
+                            }
+                        }
+                        // Explicit retry grants one retry attempt; it does not
+                        // resolve missing-material or clarification conditions.
+                        "retry" => {}
+                        _ => {}
+                    }
+                }
                 Ok(ControlTxOutcome {
                     replay: false,
                     cancel_attempts,
@@ -2049,6 +2508,7 @@ impl AppState {
             "candidate_id": candidate_id,
             "action": action,
             "note": req.note,
+            "expected_status": req.expected_status,
         }));
         let scope = "candidate_decision";
         let retention = self.store.event_retention();
@@ -2059,6 +2519,11 @@ impl AppState {
             .note
             .as_deref()
             .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let expected_status = req
+            .expected_status
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
             .filter(|s| !s.is_empty());
         self.store
             .with_tx(move |tx| {
@@ -2082,6 +2547,18 @@ impl AppState {
                 let Some((old_status, versions_json)) = row else {
                     return Err(AppError::not_found("candidate_not_found", "候选不存在"));
                 };
+                if let Some(expected) = &expected_status {
+                    if expected != &old_status {
+                        return Err(AppError::conflict(
+                            "stale_candidate_decision",
+                            "候选状态已变化，请刷新后再操作",
+                        )
+                        .with_details(json!({
+                            "candidate_id": cid,
+                            "status": old_status,
+                        })));
+                    }
+                }
                 let new_status = if action2 == "confirm" { "confirmed" } else { "excluded" };
                 if old_status == new_status {
                     return Ok(());
@@ -2090,6 +2567,20 @@ impl AppState {
                     "UPDATE candidates SET status=?1, decided_at=?2, decision_note=?3, updated_at=?2 WHERE id=?4",
                     params![new_status, now, note, cid],
                 )?;
+                let mut candidate_change = crate::store::StateChangeInput::new(
+                    "user",
+                    "local",
+                    "engine",
+                    "candidate",
+                    &cid,
+                    "candidate_decided",
+                );
+                candidate_change.before_ref = Some(format!("candidate:{cid}@{old_status}"));
+                candidate_change.after_ref = Some(format!("candidate:{cid}@{new_status}"));
+                candidate_change.reason_code = Some(action2.clone());
+                candidate_change.reason = note.clone();
+                candidate_change.request_id = Some(request_id.clone());
+                crate::store::record_state_change_tx(tx, &pid, &candidate_change, &now)?;
                 let event_kind = if new_status == "confirmed" {
                     "candidate_confirmed"
                 } else {
@@ -2107,6 +2598,119 @@ impl AppState {
                         "note": note,
                     }),
                     retention,
+                    &now,
+                )?;
+                Ok(())
+            })
+            .await?;
+        self.load_state(problem_id).await
+    }
+
+    /// Human verification / dispute / refutation of one knowledge revision.
+    /// Appends a new immutable revision; model actors cannot override it later.
+    pub async fn verify_knowledge(
+        self: &Arc<Self>,
+        problem_id: &str,
+        knowledge_id: &str,
+        req: KnowledgeVerificationRequest,
+    ) -> AppResult<ProblemState> {
+        let action = req.action.trim().to_ascii_lowercase();
+        let verification = match action.as_str() {
+            "verify" => "verified",
+            "dispute" => "disputed",
+            "refute" => "refuted",
+            _ => {
+                return Err(AppError::bad_request(
+                    "invalid_action",
+                    "action 必须是 verify、dispute 或 refute",
+                ));
+            }
+        };
+        let reason = req.reason.trim().to_string();
+        if reason.is_empty() {
+            return Err(AppError::bad_request(
+                "reason_required",
+                "核验、争议或证伪必须填写理由",
+            ));
+        }
+        if reason.chars().count() > 2000 {
+            return Err(AppError::bad_request(
+                "reason_too_long",
+                "理由不能超过 2000 个字符",
+            ));
+        }
+        if req.evidence_refs.len() > 16 {
+            return Err(AppError::bad_request(
+                "too_many_evidence_refs",
+                "证据引用最多 16 项",
+            ));
+        }
+        let request_id = req
+            .request_id
+            .clone()
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| new_id("knv"));
+        if request_id.chars().count() > 200 {
+            return Err(AppError::bad_request(
+                "invalid_request_id",
+                "request_id 过长（最多 200 字符）",
+            ));
+        }
+        let payload_hash = hash_json(&json!({
+            "knowledge_id": knowledge_id,
+            "action": action,
+            "reason": reason,
+            "evidence_refs": req.evidence_refs,
+            "expected_revision": req.expected_revision,
+        }));
+        let pid = problem_id.to_string();
+        let kid = knowledge_id.to_string();
+        let rid = request_id.clone();
+        let verification_owned = verification.to_string();
+        let refs = req.evidence_refs;
+        let expected = req.expected_revision;
+        self.store
+            .with_tx(move |tx| {
+                let now = now_rfc3339();
+                if record_idempotency_tx(
+                    tx,
+                    Some(&rid),
+                    "knowledge_verification",
+                    &pid,
+                    &payload_hash,
+                    &now,
+                )? {
+                    return Ok(());
+                }
+                let exists: Option<String> = tx
+                    .query_row("SELECT id FROM problems WHERE id=?1", params![pid], |r| {
+                        r.get(0)
+                    })
+                    .optional()?;
+                if exists.is_none() {
+                    return Err(AppError::not_found("problem_not_found", "题目不存在"));
+                }
+                let actor = crate::store::KnowledgeActor {
+                    actor_type: "user",
+                    actor_id: "local",
+                    component: "engine",
+                    round: None,
+                    run_id: None,
+                    request_id: Some(&rid),
+                    reason: Some(&reason),
+                    strict_evidence: true,
+                    change_set_id: None,
+                };
+                crate::store::verify_knowledge_tx(
+                    tx,
+                    &pid,
+                    &kid,
+                    &verification_owned,
+                    &reason,
+                    &refs,
+                    expected,
+                    &actor,
                     &now,
                 )?;
                 Ok(())
@@ -2315,6 +2919,20 @@ impl AppState {
                     &now,
                 )?;
                 if transition {
+                    let mut status_change = crate::store::StateChangeInput::new(
+                        "user",
+                        "local",
+                        "engine",
+                        "problem",
+                        &pid,
+                        "status_changed",
+                    );
+                    status_change.before_ref =
+                        Some(format!("status:{}@v{}", p.status, p.control_version));
+                    status_change.after_ref = Some(format!("status:running@v{new_version}"));
+                    status_change.reason_code = Some("auto_resume_task_retry".to_string());
+                    status_change.request_id = Some(request_id.clone());
+                    crate::store::record_state_change_tx(tx, &pid, &status_change, &now)?;
                     crate::store::Store::append_event_tx(
                         tx,
                         &pid,
@@ -2526,6 +3144,38 @@ impl AppState {
                     &now,
                 )?;
                 if new_status != p.status {
+                    let change_set_id = new_id("chs");
+                    let mut status_change = crate::store::StateChangeInput::new(
+                        "user",
+                        "local",
+                        "engine",
+                        "problem",
+                        &pid,
+                        "status_changed",
+                    );
+                    status_change.before_ref =
+                        Some(format!("status:{}@v{}", p.status, p.control_version));
+                    status_change.after_ref =
+                        Some(format!("status:{new_status}@v{new_version}"));
+                    status_change.reason_code = Some("auto_resume_restore".to_string());
+                    status_change.request_id = Some(request_id.clone());
+                    status_change.change_set_id = Some(change_set_id.clone());
+                    crate::store::record_state_change_tx(tx, &pid, &status_change, &now)?;
+                    if let Some(reason) = &p.waiting {
+                        crate::store::resolve_open_blockers_for_reason_tx(
+                            tx,
+                            &pid,
+                            reason.code.as_str(),
+                            "user",
+                            "local",
+                            "engine",
+                            "snapshot_restore",
+                            "从快照恢复后清除对应的等待条件",
+                            Some(&request_id),
+                            Some(&change_set_id),
+                            &now,
+                        )?;
+                    }
                     crate::store::Store::append_event_tx(
                         tx,
                         &pid,

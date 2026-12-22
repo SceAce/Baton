@@ -141,6 +141,30 @@ kb_path = "data/knowledge/ctf_kb.jsonl"
 min_score = 0.28
 max_candidates = 3
 timeout_secs = 30
+# embedding / local_model 模式下同时跑本地关键词匹配并用 RRF 融合候选（默认 false）
+# 真实 0.6B 模型评测（dev/test）：fusion = true + min_score = 0.3865 + 关键词通道门槛 0.6
+# 时 test Top-1/Top-3/MRR 为 77.5%/92.7%/0.854（单模型 55.6%/70.5%/0.643）；
+# 希望更高召回可降低 min_score（0.298 时 Top-1 68.2%、正例有候选率 96.8%，但负例接受率更高）。
+# fusion = true
+
+# 本地嵌入服务自动拉起（fingerprint.mode = "local_model" 且 base_url 指向 loopback 时）：
+# 启动时若 /health 不可达，会自动运行 scripts/fingerprint/serve_embeddings.py，
+# 等待就绪后再提供服务，并在 Baton 退出时终止该子进程；远程端点不会自动启动。
+[embedding_service]
+auto_start = true
+# python = "/tmp/baton-fp-venv/bin/python"   # 留空自动探测常见 venv/python3（需 torch/transformers/peft/numpy）
+script = "scripts/fingerprint/serve_embeddings.py"
+# model = "models/fingerprint/qwen3-embedding-0.6b-ctf"
+startup_timeout_secs = 60
+# log_path = "./baton-data/embedding-service.log"
+
+# Probe 模型（可选）：启用后使用 exploration 角色对材料元数据/允许分享的摘录和远程探测
+# 响应做只读分析，输出摘要、观察、fingerprint_text 与 knowledge_queries；结果仅作参考。
+# 远程探测工具 remote_probe 在 analyze=true 且本段启用时也会调用它。
+[probe]
+enabled = false
+max_input_chars = 6000
+timeout_secs = 60
 
 [dialogue]
 timeout_secs = 60

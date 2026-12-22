@@ -4,7 +4,11 @@
 use super::{context_digest_tx, AppState};
 use crate::error::{AppError, AppResult};
 use crate::privacy::sanitize_text;
-use crate::store::{task_dedupe_key, ProblemRecord};
+use crate::store::{
+    add_knowledge_item_tx, load_knowledge_items_tx, record_blocker_opened_tx,
+    record_state_change_tx, retract_knowledge_tx, supersede_knowledge_tx,
+    sync_knowledge_from_lists_tx, task_dedupe_key, KnowledgeActor, ProblemRecord, StateChangeInput,
+};
 use crate::types::*;
 use crate::util::{new_id, now_rfc3339, truncate_chars};
 use crate::workflow::{PlannerError, PlannerErrorKind};
@@ -91,6 +95,16 @@ pub(crate) fn report_fingerprint_text(report: &ReportView, policy: &SharePolicy)
         REPORT_FP_SUMMARY_MAX_CHARS,
         REPORT_FINGERPRINT_MAX_CHARS,
     );
+    if let Some(title) = report.task_title.as_deref() {
+        append_fp_part(
+            &mut out,
+            policy,
+            "task: ",
+            title,
+            200,
+            REPORT_FINGERPRINT_MAX_CHARS,
+        );
+    }
     for entry in &report.known {
         append_fp_part(
             &mut out,
@@ -967,6 +981,7 @@ fn build_context_fingerprints(
         latest.insert((key, fp.kind.clone()), fp.id.clone());
     }
     let latest_ids: HashSet<String> = latest.into_values().collect();
+    let mut seen_kb_ids: HashSet<String> = HashSet::new();
     let mut out = Vec::new();
     for fp in &snapshot.fingerprints {
         // Only keep the latest fingerprint for each (material, kind) pair.
@@ -1013,6 +1028,12 @@ fn build_context_fingerprints(
         for candidate in &fp.candidates {
             if out.len() >= DECISION_MAX_FINGERPRINTS {
                 break;
+            }
+            // The same knowledge entry can be returned by several materials or
+            // reports; expose it once per decision context so repeated matches
+            // do not crowd out other candidates under the item/char budget.
+            if !candidate.kb_id.trim().is_empty() && !seen_kb_ids.insert(candidate.kb_id.clone()) {
+                continue;
             }
             let item = DecisionFingerprint {
                 material_id: fp.material_id.clone(),
@@ -1434,6 +1455,62 @@ fn bounded_state_list(policy: &SharePolicy, raw: &[String]) -> Vec<String> {
     selected
 }
 
+fn bounded_knowledge_items(
+    policy: &SharePolicy,
+    items: &[KnowledgeItemView],
+) -> Vec<KnowledgeItemView> {
+    const MAX_ITEMS: usize = 60;
+    const MAX_TEXT_CHARS: usize = 600;
+    const MAX_TOTAL_CHARS: usize = 12_000;
+    let mut out: Vec<KnowledgeItemView> = Vec::new();
+    let mut used = 0usize;
+    for item in items.iter().rev() {
+        if item.status != "active" {
+            continue;
+        }
+        if out.len() >= MAX_ITEMS {
+            break;
+        }
+        let text = clip_chars(sanitize_text(policy, &item.text).trim(), MAX_TEXT_CHARS);
+        if text.is_empty() {
+            continue;
+        }
+        let chars = text.chars().count()
+            + item
+                .evidence_refs
+                .iter()
+                .map(|reference| reference.kind.chars().count() + reference.id.chars().count())
+                .sum::<usize>();
+        if used.saturating_add(chars) > MAX_TOTAL_CHARS {
+            break;
+        }
+        used = used.saturating_add(chars);
+        let mut safe = item.clone();
+        safe.text = text;
+        safe.verify_by = item
+            .verify_by
+            .as_ref()
+            .map(|value| clip_chars(sanitize_text(policy, value).trim(), 200))
+            .filter(|value| !value.is_empty());
+        safe.evidence_refs = item
+            .evidence_refs
+            .iter()
+            .take(8)
+            .map(|reference| KnowledgeEvidenceRef {
+                kind: clip_chars(sanitize_text(policy, &reference.kind).trim(), 40),
+                id: clip_chars(sanitize_text(policy, &reference.id).trim(), 160),
+                material_version_id: reference
+                    .material_version_id
+                    .as_ref()
+                    .map(|value| clip_chars(sanitize_text(policy, value).trim(), 160)),
+            })
+            .collect();
+        out.push(safe);
+    }
+    out.reverse();
+    out
+}
+
 async fn build_decision_context(
     state: &Arc<AppState>,
     snapshot: &ProblemState,
@@ -1555,6 +1632,12 @@ async fn build_decision_context(
         assumptions: bounded_state_list(policy, &record.state.assumptions),
         excluded: bounded_state_list(policy, &record.state.excluded),
     };
+    let knowledge_items = state
+        .store
+        .load_knowledge_items(&record.id)
+        .await
+        .unwrap_or_default();
+    let knowledge = bounded_knowledge_items(policy, &knowledge_items);
 
     let recent_conclusions: Vec<ConclusionView> = snapshot
         .conclusions
@@ -1630,6 +1713,7 @@ async fn build_decision_context(
         new_messages,
         candidates,
         state: state_view,
+        knowledge,
         recent_conclusions,
         fingerprints,
         conflicts,
@@ -1813,6 +1897,7 @@ fn commit_round_tx(
         .report_ids
         .iter()
         .map(|id| format!("report:{id}"))
+        .chain(round.message_ids.iter().map(|id| format!("message:{id}")))
         .collect();
     let mut created_task_ids: Vec<String> = Vec::new();
 
@@ -1977,11 +2062,109 @@ fn commit_round_tx(
         evidence.push(format!("task:{task_id}"));
     }
 
-    // Merge global knowledge state.
-    let old_state: FactState = serde_json::from_str(&state_json).unwrap_or_default();
-    let facts = merge_unique(&old_state.facts, &plan.facts, 300);
-    let assumptions = dedup_preserve(&plan.assumptions);
-    let excluded = merge_unique(&old_state.excluded, &plan.excluded, 300);
+    // Merge normalized knowledge state. `state_updates` (Plan Schema v2) is
+    // interpreted in exactly one place:
+    // - present object (including `{}`): only explicit operations; legacy
+    //   string lists are ignored completely (never read as a fallback).
+    // - missing: legacy lists are add-only proposals; missing items NEVER
+    //   mark existing knowledge superseded and revoked history never revives.
+    let _old_state: FactState = serde_json::from_str(&state_json).unwrap_or_default();
+    let change_set_id = new_id("chs");
+    if let Some(updates) = &plan.state_updates {
+        let actor = KnowledgeActor {
+            actor_type: "model",
+            actor_id: "workflow",
+            component: "workflow",
+            round: Some(round.round_no),
+            run_id: Some(&round.run_id),
+            request_id: None,
+            reason: None,
+            strict_evidence: true,
+            change_set_id: Some(&change_set_id),
+        };
+        // Whole-batch structural conflicts are rejected before any write; any
+        // later error still rolls back the entire transaction.
+        let mut retract_ids: Vec<String> = Vec::new();
+        for id in &updates.retract {
+            if retract_ids.contains(id) {
+                return Err(AppError::conflict(
+                    "duplicate_knowledge_target",
+                    format!("同一知识条目在撤回列表中重复出现：{id}"),
+                ));
+            }
+            retract_ids.push(id.clone());
+        }
+        let mut supersede_old_ids: Vec<String> = Vec::new();
+        for supersede in &updates.supersede {
+            if supersede_old_ids.contains(&supersede.old) {
+                return Err(AppError::conflict(
+                    "duplicate_knowledge_target",
+                    format!("同一知识条目在替代列表中重复出现：{}", supersede.old),
+                ));
+            }
+            if retract_ids.contains(&supersede.old) {
+                return Err(AppError::conflict(
+                    "conflicting_knowledge_operations",
+                    format!("同一知识条目不能同时撤回和替代：{}", supersede.old),
+                ));
+            }
+            supersede_old_ids.push(supersede.old.clone());
+        }
+        for id in &updates.retract {
+            retract_knowledge_tx(tx, problem_id, id, &actor, &now)?;
+        }
+        for supersede in &updates.supersede {
+            supersede_knowledge_tx(tx, problem_id, &supersede.old, &supersede.new, &actor, &now)?;
+        }
+        for (kind, list) in [
+            ("fact", &updates.add_facts),
+            ("assumption", &updates.add_assumptions),
+            ("excluded", &updates.add_excluded),
+        ] {
+            for input in list {
+                add_knowledge_item_tx(tx, problem_id, kind, input, "active", &actor, &now)?;
+            }
+        }
+    } else {
+        let facts = dedup_preserve(&plan.facts);
+        let assumptions = dedup_preserve(&plan.assumptions);
+        let excluded = dedup_preserve(&plan.excluded);
+        sync_knowledge_from_lists_tx(
+            tx,
+            problem_id,
+            &facts,
+            &assumptions,
+            &excluded,
+            &evidence,
+            Some(round.round_no),
+            Some(&round.run_id),
+            &now,
+        )?;
+    }
+    // Compatibility projection is always derived from the current effective
+    // knowledge rows; truncation only affects this output, never the tables.
+    let items = load_knowledge_items_tx(tx, problem_id)?;
+    let mut facts: Vec<String> = Vec::new();
+    let mut assumptions: Vec<String> = Vec::new();
+    let mut excluded: Vec<String> = Vec::new();
+    for item in items.into_iter().filter(|item| {
+        item.lifecycle == "active"
+            && item.project_revision == round.target_revision
+            && !matches!(item.verification.as_str(), "disputed" | "refuted")
+    }) {
+        match item.kind.as_str() {
+            "fact" if facts.len() < 300 && !facts.contains(&item.text) => {
+                facts.push(item.text);
+            }
+            "assumption" if assumptions.len() < 300 && !assumptions.contains(&item.text) => {
+                assumptions.push(item.text);
+            }
+            "excluded" if excluded.len() < 300 && !excluded.contains(&item.text) => {
+                excluded.push(item.text);
+            }
+            _ => {}
+        }
+    }
 
     // Confirmed candidates are evidence for conclusions (not raw values).
     let confirmed_ids: Vec<String> = {
@@ -2416,9 +2599,40 @@ async fn handle_round_failure(
                 )
             };
             let waiting_json = serde_json::to_string(&reason).unwrap_or_else(|_| "{}".into());
+            let wait_code = reason.code.as_str().to_string();
+            let wait_message = reason.message.clone();
             tx.execute(
                 "UPDATE problems SET status='waiting_user', waiting_json=?1, control_version=?2, updated_at=?3 WHERE id=?4 AND status='running'",
                 params![waiting_json, new_version, now, problem_id],
+            )?;
+            let change_set_id = new_id("chs");
+            let mut status_change = StateChangeInput::new(
+                "engine",
+                "engine",
+                "engine",
+                "problem",
+                &problem_id,
+                "status_changed",
+            );
+            status_change.before_ref = Some("status:running".to_string());
+            status_change.after_ref = Some("status:waiting_user".to_string());
+            status_change.reason_code = Some(wait_code.clone());
+            status_change.reason = Some(wait_message.clone());
+            status_change.run_id = Some(round.run_id.clone());
+            status_change.change_set_id = Some(change_set_id.clone());
+            record_state_change_tx(tx, &problem_id, &status_change, &now)?;
+            record_blocker_opened_tx(
+                tx,
+                &problem_id,
+                &wait_code,
+                &wait_message,
+                &format!("run:{}", round.run_id),
+                "engine",
+                "engine",
+                "engine",
+                Some(&round.run_id),
+                Some(&change_set_id),
+                &now,
             )?;
             crate::store::Store::append_event_tx(
                 tx,
@@ -2452,23 +2666,6 @@ fn add_usage_tx(
     now: &str,
 ) -> AppResult<()> {
     crate::store::add_usage_tx(tx, problem_id, Some(usage), 0, now)
-}
-
-fn merge_unique(base: &[String], extra: &[String], limit: usize) -> Vec<String> {
-    let mut out = Vec::new();
-    for item in base.iter().chain(extra.iter()) {
-        let trimmed = item.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if !out.iter().any(|x: &String| x == trimmed) {
-            out.push(trimmed.to_string());
-        }
-        if out.len() >= limit {
-            break;
-        }
-    }
-    out
 }
 
 fn dedup_preserve(items: &[String]) -> Vec<String> {
@@ -2714,6 +2911,7 @@ mod context_tests {
                 title: "测试".to_string(),
                 target: "目标".to_string(),
                 target_revision: 1,
+                project_revision: 1,
                 status: ProblemStatus::Running,
                 control_version: 1,
                 control_epoch: 0,
@@ -2737,6 +2935,7 @@ mod context_tests {
             conflicts,
             sources,
             state: FactStateView::default(),
+            knowledge: Vec::new(),
             usage: UsageView::default(),
             budget: BudgetView {
                 max_cost_usd: None,

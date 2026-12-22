@@ -11,7 +11,8 @@
 //! endpoint. There is no fallback to keyword matching.
 
 use super::embedding::cosine_similarity;
-use super::local::{load_kb, KbEntry};
+use super::fusion::pool_limit;
+use super::local::KbEntry;
 use crate::config::FingerprintConfig;
 use crate::llm::{router_from_fingerprint_config, ModelRouter, Role};
 use crate::types::{
@@ -19,7 +20,7 @@ use crate::types::{
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug)]
 pub(super) struct IndexEntry {
@@ -127,8 +128,8 @@ fn load_index_from_file(path: &Path) -> Result<Vec<IndexEntry>, String> {
 /// first use (or when the configured path changes).
 pub(super) fn cached_index(
     config: &FingerprintConfig,
-    cache: &Mutex<Option<CachedIndex>>,
-) -> Result<CachedIndex, String> {
+    cache: &Mutex<Option<Arc<CachedIndex>>>,
+) -> Result<Arc<CachedIndex>, String> {
     let Some(path) = config.index_path.clone() else {
         return Err("本地模型指纹缺少 index_path 配置".to_string());
     };
@@ -142,11 +143,11 @@ pub(super) fn cached_index(
     }
     let entries = load_index_from_file(&path)?;
     let dimension = entries.first().map(|entry| entry.vector.len()).unwrap_or(0);
-    let index = CachedIndex {
+    let index = Arc::new(CachedIndex {
         path,
         entries,
         dimension,
-    };
+    });
     {
         let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
         *guard = Some(index.clone());
@@ -239,14 +240,16 @@ fn map_embedding_error(
 pub(super) async fn match_local_model(
     config: &FingerprintConfig,
     router: Option<&ModelRouter>,
+    entries: &[KbEntry],
     input: &FingerprintInput,
     policy: &SharePolicy,
-    cache: &Mutex<Option<CachedIndex>>,
+    cache: &Mutex<Option<Arc<CachedIndex>>>,
 ) -> FingerprintResult {
     let query_text = build_local_model_query_text(input, policy);
     match_local_model_query(
         config,
         router,
+        entries,
         query_text,
         Some(input.material_id.as_str()),
         cache,
@@ -261,20 +264,22 @@ pub(super) async fn match_local_model(
 pub(super) async fn match_local_model_text(
     config: &FingerprintConfig,
     router: Option<&ModelRouter>,
+    entries: &[KbEntry],
     text: &str,
     policy: &SharePolicy,
-    cache: &Mutex<Option<CachedIndex>>,
+    cache: &Mutex<Option<Arc<CachedIndex>>>,
 ) -> FingerprintResult {
     let query_text = super::embedding::sanitize_query_text(policy, text);
-    match_local_model_query(config, router, query_text, None, cache).await
+    match_local_model_query(config, router, entries, query_text, None, cache).await
 }
 
 async fn match_local_model_query(
     config: &FingerprintConfig,
     router: Option<&ModelRouter>,
+    entries: &[KbEntry],
     query_text: String,
     material_version_id: Option<&str>,
-    cache: &Mutex<Option<CachedIndex>>,
+    cache: &Mutex<Option<Arc<CachedIndex>>>,
 ) -> FingerprintResult {
     let effective_model = config.model.as_deref().unwrap_or("").trim().to_string();
     let backend = if effective_model.is_empty() {
@@ -328,16 +333,6 @@ async fn match_local_model_query(
         return FingerprintResult::failure(ModuleStatus::Error, &backend, error);
     }
 
-    let entries = match load_kb(config) {
-        Ok(entries) => entries,
-        Err(error) => {
-            return FingerprintResult::failure(
-                ModuleStatus::Error,
-                &backend,
-                format!("无法加载指纹知识库：{error}"),
-            );
-        }
-    };
     let kb_by_id: HashMap<&str, &KbEntry> = entries
         .iter()
         .map(|entry| (entry.id.as_str(), entry))
@@ -441,7 +436,7 @@ async fn match_local_model_query(
             .unwrap_or(std::cmp::Ordering::Equal)
             .then_with(|| left.kb_id.cmp(&right.kb_id))
     });
-    candidates.truncate(config.max_candidates);
+    candidates.truncate(pool_limit(config));
     let status = if candidates.is_empty() {
         ModuleStatus::NoMatch
     } else {

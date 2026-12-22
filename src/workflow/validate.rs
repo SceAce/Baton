@@ -5,7 +5,10 @@
 //! plan may ever be committed by the engine.
 
 use crate::tools::ToolManager;
-use crate::types::{MaterialRequirement, PlanOutput, TaskKind, TaskSpec, WaitingHint};
+use crate::types::{
+    KnowledgeInput, MaterialRequirement, PlanOutput, StateUpdates, SupersedeInput, TaskKind,
+    TaskSpec, WaitingHint,
+};
 use serde_json::Value;
 
 /// Maximum number of tasks one decision round may contain.
@@ -61,8 +64,10 @@ pub(crate) fn parse_plan_output_with_tools(
     let tasks = validate_tasks(obj.get("tasks"), tools)?;
     let conclusion = validate_conclusion(obj.get("conclusion"))?;
     let waiting = validate_waiting(obj.get("waiting"))?;
+    let state_updates = validate_state_updates(obj.get("state_updates"))?;
 
     Ok(PlanOutput {
+        state_updates,
         facts,
         assumptions,
         excluded,
@@ -194,6 +199,12 @@ fn validate_task(item: &Value, idx: usize, tools: &ToolManager) -> Result<TaskSp
         .map_err(|message| format!("tasks 第 {idx} 项 {message}"))?;
 
     let requirements = validate_requirements(obj.get("requirements"), idx)?;
+    if !spec.requires_materials && !requirements.is_empty() {
+        return Err(format!(
+            "tasks 第 {idx} 项：工具 {} 不读取材料副本，不能声明 requirements",
+            spec.name
+        ));
+    }
 
     Ok(TaskSpec {
         kind,
@@ -317,6 +328,227 @@ fn validate_waiting(value: Option<&Value>) -> Result<Option<WaitingHint>, String
         }
         _ => Err("字段 waiting 必须是对象或 null".to_string()),
     }
+}
+
+fn validate_knowledge_input(
+    value: &Value,
+    field: &str,
+    require_evidence: bool,
+) -> Result<KnowledgeInput, String> {
+    let Some(obj) = value.as_object() else {
+        return Err(format!("{field} 必须是对象"));
+    };
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "text" | "evidence_refs" | "confidence" | "verify_by"
+        ) {
+            return Err(format!("{field} 含未知字段：{key}"));
+        }
+    }
+    let text = obj
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+        .ok_or_else(|| format!("{field}.text 不能为空"))?;
+    if text.chars().count() > 2000 {
+        return Err(format!("{field}.text 不能超过 2000 个字符"));
+    }
+    let mut evidence_refs: Vec<String> = Vec::new();
+    if let Some(raw_refs) = obj.get("evidence_refs") {
+        match raw_refs {
+            Value::Null => return Err(format!("{field}.evidence_refs 不能为 null")),
+            Value::Array(items) => {
+                if items.len() > 8 {
+                    return Err(format!("{field}.evidence_refs 最多 8 项"));
+                }
+                for (idx, item) in items.iter().enumerate() {
+                    let Some(text) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        return Err(format!(
+                            "{field}.evidence_refs 第 {} 项必须是非空字符串",
+                            idx + 1
+                        ));
+                    };
+                    if text.chars().count() > 200 {
+                        return Err(format!(
+                            "{field}.evidence_refs 第 {} 项不能超过 200 个字符",
+                            idx + 1
+                        ));
+                    }
+                    if !evidence_refs.iter().any(|existing| existing == text) {
+                        evidence_refs.push(text.to_string());
+                    }
+                }
+            }
+            _ => return Err(format!("{field}.evidence_refs 必须是字符串数组")),
+        }
+    }
+    if require_evidence && evidence_refs.is_empty() {
+        return Err(format!(
+            "{field}.evidence_refs 不能为空（事实必须引用证据）"
+        ));
+    }
+    let confidence = match obj.get("confidence") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let normalized = raw.trim().to_ascii_lowercase();
+            if matches!(normalized.as_str(), "high" | "medium" | "low") {
+                Some(normalized)
+            } else {
+                return Err(format!("{field}.confidence 必须是 high/medium/low"));
+            }
+        }
+        Some(_) => return Err(format!("{field}.confidence 必须是字符串")),
+    };
+    let verify_by = match obj.get("verify_by") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(raw)) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                return Err(format!("{field}.verify_by 不能为空字符串"));
+            }
+            if trimmed.chars().count() > 500 {
+                return Err(format!("{field}.verify_by 不能超过 500 个字符"));
+            }
+            Some(trimmed.to_string())
+        }
+        Some(_) => return Err(format!("{field}.verify_by 必须是字符串")),
+    };
+    Ok(KnowledgeInput {
+        text: text.to_string(),
+        evidence_refs,
+        confidence,
+        verify_by,
+    })
+}
+
+fn validate_knowledge_list(
+    value: Option<&Value>,
+    field: &str,
+    require_evidence: bool,
+    max_items: usize,
+) -> Result<Vec<KnowledgeInput>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    if value.is_null() {
+        return Err(format!("state_updates.{field} 不能为 null"));
+    }
+    let Some(items) = value.as_array() else {
+        return Err(format!("state_updates.{field} 必须是数组"));
+    };
+    if items.len() > max_items {
+        return Err(format!("state_updates.{field} 最多 {max_items} 项"));
+    }
+    items
+        .iter()
+        .enumerate()
+        .map(|(idx, item)| {
+            validate_knowledge_input(
+                item,
+                &format!("state_updates.{field} 第 {} 项", idx + 1),
+                require_evidence,
+            )
+        })
+        .collect()
+}
+
+fn validate_state_updates(value: Option<&Value>) -> Result<Option<StateUpdates>, String> {
+    // Missing key: legacy compatibility path (add-only proposals).
+    let Some(value) = value else {
+        return Ok(None);
+    };
+    // Explicit null or malformed shapes are rejected instead of silently
+    // falling back to legacy arrays.
+    if value.is_null() {
+        return Err(
+            "字段 state_updates 不能为 null；零项变更请省略该字段或使用空对象 {}".to_string(),
+        );
+    }
+    let Some(obj) = value.as_object() else {
+        return Err("字段 state_updates 必须是对象".to_string());
+    };
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "add_facts" | "add_assumptions" | "add_excluded" | "retract" | "supersede"
+        ) {
+            return Err(format!("state_updates 含未知操作：{key}"));
+        }
+    }
+    let add_facts = validate_knowledge_list(obj.get("add_facts"), "add_facts", true, 30)?;
+    let add_assumptions =
+        validate_knowledge_list(obj.get("add_assumptions"), "add_assumptions", false, 20)?;
+    let add_excluded = validate_knowledge_list(obj.get("add_excluded"), "add_excluded", false, 20)?;
+    let mut retract: Vec<String> = Vec::new();
+    if let Some(raw) = obj.get("retract") {
+        match raw {
+            Value::Null => return Err("state_updates.retract 不能为 null".to_string()),
+            Value::Array(items) => {
+                if items.len() > 50 {
+                    return Err("state_updates.retract 最多 50 项".to_string());
+                }
+                for (idx, item) in items.iter().enumerate() {
+                    let Some(id) = item.as_str().map(str::trim).filter(|s| !s.is_empty()) else {
+                        return Err(format!(
+                            "state_updates.retract 第 {} 项必须是非空字符串",
+                            idx + 1
+                        ));
+                    };
+                    retract.push(id.to_string());
+                }
+            }
+            _ => return Err("state_updates.retract 必须是字符串数组".to_string()),
+        }
+    }
+    let mut supersede: Vec<SupersedeInput> = Vec::new();
+    if let Some(raw) = obj.get("supersede") {
+        match raw {
+            Value::Null => return Err("state_updates.supersede 不能为 null".to_string()),
+            Value::Array(items) => {
+                if items.len() > 20 {
+                    return Err("state_updates.supersede 最多 20 项".to_string());
+                }
+                for (idx, item) in items.iter().enumerate() {
+                    let Some(item_obj) = item.as_object() else {
+                        return Err(format!(
+                            "state_updates.supersede 第 {} 项必须是对象",
+                            idx + 1
+                        ));
+                    };
+                    let old = item_obj
+                        .get("old")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            format!("state_updates.supersede 第 {} 项缺少 old", idx + 1)
+                        })?;
+                    let new_value = item_obj.get("new").ok_or_else(|| {
+                        format!("state_updates.supersede 第 {} 项缺少 new", idx + 1)
+                    })?;
+                    let new = validate_knowledge_input(
+                        new_value,
+                        &format!("state_updates.supersede 第 {} 项 new", idx + 1),
+                        false,
+                    )?;
+                    supersede.push(SupersedeInput {
+                        old: old.to_string(),
+                        new,
+                    });
+                }
+            }
+            _ => return Err("state_updates.supersede 必须是数组".to_string()),
+        }
+    }
+    Ok(Some(StateUpdates {
+        add_facts,
+        add_assumptions,
+        add_excluded,
+        retract,
+        supersede,
+    }))
 }
 
 #[cfg(test)]
@@ -848,5 +1080,145 @@ mod tests {
                 "expected error containing {needle:?}, got: {error}"
             );
         }
+    }
+
+    #[test]
+    fn rejects_requirements_for_tools_that_do_not_use_materials() {
+        let mut obj = base_obj();
+        obj["tasks"] = json!([{
+            "kind": "search",
+            "title": "公开搜索",
+            "input": {"query": "CTF writeup"},
+            "requirements": [{"name": "a.txt"}]
+        }]);
+        let error = parse_plan_output(&obj.to_string()).unwrap_err();
+        assert!(
+            error.contains("不能声明 requirements"),
+            "unexpected error: {error}"
+        );
+
+        // Shell reads materials, so the same requirements remain valid.
+        let mut ok = base_obj();
+        ok["tasks"] = json!([{
+            "kind": "shell",
+            "title": "检查文本",
+            "input": {"command": "cat a.txt"},
+            "requirements": [{"name": "a.txt"}]
+        }]);
+        assert!(parse_plan_output(&ok.to_string()).is_ok());
+    }
+
+    #[test]
+    fn fingerprint_task_accepts_free_text_query() {
+        let mut obj = base_obj();
+        obj["tasks"] = json!([{
+            "kind": "fingerprint",
+            "title": "按描述检索知识库",
+            "input": {"query": "RSA broadcast attack"}
+        }]);
+        let out = parse_plan_output(&obj.to_string()).unwrap();
+        assert_eq!(out.tasks.len(), 1);
+        assert_eq!(out.tasks[0].kind, TaskKind::Fingerprint);
+        assert_eq!(out.tasks[0].input["query"], "RSA broadcast attack");
+    }
+
+    #[test]
+    fn state_updates_validate_evidence_and_lifecycle_fields() {
+        let mut obj = base_obj();
+        obj["facts"] = json!([]);
+        obj["assumptions"] = json!([]);
+        obj["state_updates"] = json!({
+            "add_facts": [{
+                "text": "notes.txt 是文本",
+                "evidence_refs": ["material:mat_1"],
+                "confidence": "high"
+            }],
+            "add_assumptions": [{
+                "text": "可能是 UTF-8",
+                "verify_by": "检查编码"
+            }],
+            "add_excluded": [{"text": "不是压缩包"}],
+            "retract": ["kn_old"],
+            "supersede": [{
+                "old": "kn_assume",
+                "new": {"text": "已确认 UTF-8", "evidence_refs": ["material:mat_1"]}
+            }]
+        });
+        let out = parse(obj).expect("valid state_updates");
+        let updates = out.state_updates.expect("state_updates parsed");
+        assert_eq!(updates.add_facts.len(), 1);
+        assert_eq!(updates.add_facts[0].evidence_refs, vec!["material:mat_1"]);
+        assert_eq!(
+            updates.add_assumptions[0].verify_by.as_deref(),
+            Some("检查编码")
+        );
+        assert_eq!(updates.retract, vec!["kn_old"]);
+        assert_eq!(updates.supersede[0].old, "kn_assume");
+
+        let mut missing_evidence = base_obj();
+        missing_evidence["state_updates"] = json!({
+            "add_facts": [{"text": "无证据事实"}]
+        });
+        let err = parse(missing_evidence).unwrap_err();
+        assert!(err.contains("evidence_refs"), "{err}");
+
+        let mut bad_confidence = base_obj();
+        bad_confidence["state_updates"] = json!({
+            "add_assumptions": [{"text": "假设", "confidence": "certain"}]
+        });
+        assert!(parse(bad_confidence).unwrap_err().contains("confidence"));
+
+        let mut bad_shape = base_obj();
+        bad_shape["state_updates"] = json!(["not", "object"]);
+        assert!(parse(bad_shape).unwrap_err().contains("state_updates"));
+    }
+
+    #[test]
+    fn state_updates_distinguishes_missing_empty_null_and_unknown() {
+        // Missing key: legacy compatibility path.
+        let missing = base_obj();
+        let out = parse(missing).expect("missing state_updates is legacy path");
+        assert!(out.state_updates.is_none());
+
+        // Empty object: explicit zero operations, legacy arrays are ignored by
+        // the commit path because state_updates is present.
+        let mut empty = base_obj();
+        empty["state_updates"] = json!({});
+        let out = parse(empty).expect("empty object valid");
+        let updates = out.state_updates.expect("present empty updates");
+        assert!(updates.add_facts.is_empty());
+        assert!(updates.retract.is_empty());
+        assert!(updates.supersede.is_empty());
+
+        // Explicit null is rejected, never downgraded to legacy write.
+        let mut null = base_obj();
+        null["state_updates"] = Value::Null;
+        let err = parse(null).unwrap_err();
+        assert!(err.contains("state_updates"), "{err}");
+
+        // Unknown operation is rejected with the field path.
+        let mut unknown = base_obj();
+        unknown["state_updates"] = json!({"delete_everything": []});
+        let err = parse(unknown).unwrap_err();
+        assert!(err.contains("delete_everything"), "{err}");
+
+        // Null list field / unknown knowledge field / null evidence refs.
+        let mut null_list = base_obj();
+        null_list["state_updates"] = json!({"add_facts": null});
+        assert!(parse(null_list).is_err());
+
+        let mut bad_field = base_obj();
+        bad_field["state_updates"] = json!({
+            "add_assumptions": [{"text": "假设", "priority": "high"}]
+        });
+        let err = parse(bad_field).unwrap_err();
+        assert!(err.contains("priority"), "{err}");
+
+        let mut null_refs = base_obj();
+        null_refs["state_updates"] = json!({
+            "add_assumptions": [{"text": "假设", "evidence_refs": null}]
+        });
+        let err = parse(null_refs).unwrap_err();
+        assert!(err.contains("evidence_refs"), "{err}");
     }
 }

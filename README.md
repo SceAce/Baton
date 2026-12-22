@@ -41,6 +41,7 @@ sequenceDiagram
 
 参考连接[gpt的原始对话](https://chatgpt.com/share/6b266353-d0e8-83ee-a813-102728d17aa9)
 
+# BUILD
 
 编译启动相关:
 
@@ -91,7 +92,16 @@ cargo run -- --bind 127.0.0.1:8787 --data-dir ./baton-data
 ├───────────────────┼──────────────────────────────────────────────┤
 │ --acceptance      │ 运行完整验收（M2 与 EC 用例）后退出          │
 └───────────────────┴──────────────────────────────────────────────┘
-工具层配置在 `~/.config/baton/tools.toml`、`~/.config/baton/ssh_hosts.toml`
+
 ```
+
+# CONFIGURE
+
+工具层配置在 `~/.config/baton/tools.toml`、`~/.config/baton/ssh_hosts.toml`
+
 将下面的 prompt 提供给 Agent，可以一键配置工具<br>
 `阅读 http://127.0.0.1:8787/api/tools/agent-guide 文档，获取本机（或远程主机 <host>）上所有可用的安全/CTF CLI 工具和 MCP 配置并添加到 Baton 中。`
+
+
+# 待完成
+- 现在需要修复的`工具层`和`指纹匹配层`

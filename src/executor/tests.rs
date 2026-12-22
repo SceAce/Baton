@@ -1867,7 +1867,9 @@ async fn cancel_before_start_finalizes_cancelled_without_workspace_or_snapshot()
 #[tokio::test]
 async fn shell_environment_is_clean_and_output_is_bounded() {
     let h = harness_with(|cfg| {
-        cfg.output_limit_bytes = 1024;
+        // Keep the limit small enough to force truncation but large enough that
+        // the clean env output is visible even with a long host PATH.
+        cfg.output_limit_bytes = 4096;
     });
     // A unique variable in the parent process must never reach the child.
     let leak_name = "BATON_EXEC_TEST_LEAK_TOKEN";
@@ -1875,7 +1877,7 @@ async fn shell_environment_is_clean_and_output_is_bounded() {
     std::env::set_var(leak_name, leak_value);
 
     create_problem(&h, "p1", "环境与输出上限", vec![], &[]).await;
-    let command = r#"env; pwd > cwd.txt; printf '%s\n' "$HOME" > home.txt; printf '%s\n' "$TMPDIR" > tmpdir.txt; printf '%s/%s\n' "$LANG" "$LC_ALL" > lang.txt; i=0; while [ $i -lt 3000 ]; do printf A; i=$((i+1)); done; echo"#;
+    let command = r#"env; pwd > cwd.txt; printf '%s\n' "$HOME" > home.txt; printf '%s\n' "$TMPDIR" > tmpdir.txt; printf '%s/%s\n' "$LANG" "$LC_ALL" > lang.txt; i=0; while [ $i -lt 5000 ]; do printf A; i=$((i+1)); done; echo"#;
     start_task(
         &h,
         "p1",

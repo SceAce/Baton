@@ -1713,6 +1713,7 @@ function normalizeState(raw) {
     runs: asArray(raw.runs),
     snapshots: asArray(raw.snapshots),
     missing_materials: asArray(raw.missing_materials),
+    knowledge: asArray(raw.knowledge),
     state: {
       facts: asArray(factState.facts),
       assumptions: asArray(factState.assumptions),
@@ -5774,6 +5775,7 @@ function buildFingerprintsFragment(state) {
 function cognitionSignature(state) {
   return JSON.stringify([
     state.state || {},
+    state.knowledge || [],
     state.conflicts || [],
     state.sources || [],
     state.materials || [],
@@ -5942,6 +5944,138 @@ function buildSourcesCard(state) {
   return card;
 }
 
+function knowledgeKindLabel(kind) {
+  switch (kind) {
+    case 'fact': return '事实';
+    case 'assumption': return '假设';
+    case 'excluded': return '排除';
+    default: return String(kind || '条目');
+  }
+}
+
+function knowledgeStatusLabel(status) {
+  switch (status) {
+    case 'active': return '生效';
+    case 'superseded': return '已替换';
+    case 'retracted': return '已撤回';
+    default: return String(status || '未知');
+  }
+}
+
+function knowledgeVerificationLabel(verification) {
+  switch (verification) {
+    case 'verified': return '已核验';
+    case 'disputed': return '有争议';
+    case 'refuted': return '已证伪';
+    case 'unverified': return '未核验';
+    default: return String(verification || '未核验');
+  }
+}
+
+function knowledgeNatureLabel(nature) {
+  switch (nature) {
+    case 'observation': return '观察';
+    case 'claim': return '陈述';
+    case 'assumption': return '假设';
+    case 'conclusion': return '结论';
+    case 'exclusion': return '排除判断';
+    default: return String(nature || '');
+  }
+}
+
+function knowledgeConfidenceLabel(confidence) {
+  switch (confidence) {
+    case 'high': return '高置信';
+    case 'medium': return '中置信';
+    case 'low': return '低置信';
+    default: return String(confidence || '未标注');
+  }
+}
+
+function knowledgeEvidenceText(ref) {
+  if (!ref || typeof ref !== 'object') return String(ref || '');
+  const kind = String(ref.kind || 'ref');
+  const id = String(ref.id || '');
+  const version = ref.material_version_id ? `（材料版本 ${shortId(ref.material_version_id, 12)}）` : '';
+  return `${kind}:${id}${version}`;
+}
+
+function buildKnowledgeCard(state) {
+  const items = asArray(state.knowledge).filter((item) => item && typeof item === 'object');
+  if (!items.length) return null;
+  const active = items.filter((item) => (item.lifecycle || item.status) === 'active');
+  const history = items.filter((item) => (item.lifecycle || item.status) !== 'active');
+  const card = h('section', { class: 'card knowledge-card rail-section', attrs: { 'aria-labelledby': 'knowledge-heading' } });
+  card.appendChild(h('div', { class: 'card-head rail-head' },
+    h('div', { class: 'card-title-wrap' },
+      h('span', { class: 'card-icon', attrs: { 'aria-hidden': 'true' } }, svgIcon('target')),
+      h('h2', { class: 'card-title', id: 'knowledge-heading', text: '规范化知识条目' }),
+      h('span', { class: 'count-pill', text: String(active.length) }),
+    ),
+    h('span', { class: 'card-hint', text: '带证据引用与生命周期 · 历史保留' }),
+  ));
+  const renderItem = (item) => {
+    const refs = asArray(item.evidence_refs);
+    const tone = item.kind === 'fact' ? 'green' : item.kind === 'assumption' ? 'amber' : 'red';
+    const statusTone = item.status === 'active' ? 'green' : item.status === 'superseded' ? 'amber' : 'gray';
+    const verification = String(item.verification || 'unverified');
+    const verificationTone = verification === 'verified' ? 'green' : verification === 'disputed' ? 'amber' : verification === 'refuted' ? 'red' : 'gray';
+    const row = h('div', { class: `knowledge-item tone-${tone}` });
+    row.appendChild(h('div', { class: 'knowledge-row' },
+      badgeNode(knowledgeKindLabel(item.kind), tone),
+      badgeNode(knowledgeStatusLabel(item.lifecycle || item.status), statusTone),
+      badgeNode(knowledgeVerificationLabel(verification), verificationTone),
+      badgeNode(knowledgeConfidenceLabel(item.confidence), 'gray'),
+      h('span', { class: 'knowledge-text wrap-anywhere', text: String(item.text || '') }),
+    ));
+    const meta = [];
+    if (item.revision != null) meta.push(`修订 r${item.revision}`);
+    if (item.nature) meta.push(`性质：${knowledgeNatureLabel(item.nature)}`);
+    if (item.project_revision != null) meta.push(`工程版本 r${item.project_revision}`);
+    if (item.id) meta.push(`id ${shortId(item.id, 14)}`);
+    if (item.verify_by) meta.push(`验证方式：${item.verify_by}`);
+    if (item.created_round != null) meta.push(`第 ${item.created_round} 轮创建`);
+    if (item.updated_round != null && item.updated_round !== item.created_round) meta.push(`第 ${item.updated_round} 轮更新`);
+    if (item.supersedes) meta.push(`替换 ${shortId(item.supersedes, 14)}`);
+    if (item.superseded_by) meta.push(`被 ${shortId(item.superseded_by, 14)} 替代`);
+    const scope = item.material_scope;
+    if (scope && typeof scope === 'object' && scope.kind === 'material_set' && Array.isArray(scope.materials)) {
+      meta.push(`材料范围：${scope.materials.length} 个版本`);
+    } else if (scope && typeof scope === 'object' && scope.kind === 'unknown') {
+      meta.push('材料范围：未知');
+    }
+    if (meta.length) row.appendChild(h('div', { class: 'knowledge-meta', text: meta.join(' · ') }));
+    if (refs.length) {
+      row.appendChild(h('div', { class: 'knowledge-evidence' },
+        h('span', { class: 'knowledge-evidence-label', text: '证据引用：' }),
+        ...refs.map((ref) => h('code', { class: 'knowledge-ref mono', text: knowledgeEvidenceText(ref) })),
+      ));
+    } else {
+      row.appendChild(h('div', { class: 'knowledge-meta', text: '证据引用：无（旧版兼容条目）' }));
+    }
+    return row;
+  };
+  const activeList = h('div', { class: 'knowledge-list' }, active.length
+    ? active.map(renderItem)
+    : [h('div', { class: 'cognition-empty', text: '暂无生效的规范化知识条目。' })]);
+  card.appendChild(activeList);
+  if (history.length) {
+    const key = 'knowledge:history';
+    const details = h('details', {
+      class: 'knowledge-history rail-details ui-details',
+      dataset: { uiKey: key, focusKey: key },
+      open: app.ui.open.has(key),
+    });
+    details.appendChild(h('summary', null,
+      svgIcon('chevron-right', 'icon chev'),
+      h('span', { text: `历史条目（已替换/已撤回 ${history.length}）` }),
+    ));
+    details.appendChild(h('div', { class: 'knowledge-list' }, history.map(renderItem)));
+    card.appendChild(details);
+  }
+  return card;
+}
+
 function buildCognitionFragment(state) {
   const frag = document.createDocumentFragment();
   const factState = state.state || {};
@@ -5951,6 +6085,8 @@ function buildCognitionFragment(state) {
   const total = facts.length + assumptions.length + excluded.length;
   const conflictsCard = buildConflictsCard(state);
   if (conflictsCard) frag.appendChild(conflictsCard);
+  const knowledgeCard = buildKnowledgeCard(state);
+  if (knowledgeCard) frag.appendChild(knowledgeCard);
   const card = h('section', { class: 'card cognition-card rail-section', attrs: { 'aria-labelledby': 'cognition-heading' } });
   card.appendChild(h('div', { class: 'card-head rail-head' },
     h('div', { class: 'card-title-wrap' },
@@ -7750,7 +7886,7 @@ async function handleTargetSubmit(event) {
   setModalError('target-error', '');
   const pid = p.id;
   const scope = `target:${pid}`;
-  const payload = { target, force_redo: forceRedo };
+  const payload = { target, force_redo: forceRedo, expected_project_revision: p.target_revision };
   const requestId = stableRequestId(scope, JSON.stringify(payload));
   const body = { request_id: requestId, ...payload };
   const result = await runAction('target', () => api.updateTarget(pid, body), {
@@ -8263,10 +8399,14 @@ async function decideCandidate(candidateId, action) {
   if (app.busy.has(key)) return;
   if (action !== 'confirm' && action !== 'exclude') return;
   const pid = state.problem.id;
+  const candidate = asArray(state.candidates).find((c) => c && c.id === candidateId) || null;
+  const expectedStatus = candidate ? candidate.status : undefined;
   const scope = `candidate:${pid}:${candidateId}`;
-  const payload = { action };
+  const payload = expectedStatus ? { action, expected_status: expectedStatus } : { action };
   const requestId = stableRequestId(scope, JSON.stringify(payload));
-  const body = { request_id: requestId, action };
+  const body = expectedStatus
+    ? { request_id: requestId, action, expected_status: expectedStatus }
+    : { request_id: requestId, action };
   const confirm = action === 'confirm';
   await runAction(key, () => api.decideCandidate(pid, candidateId, body), {
     success: confirm ? '候选已确认' : '候选已排除',
@@ -8806,6 +8946,7 @@ function buildConfigDraft(raw) {
     min_score: configNumberString(f.min_score, 0.28),
     max_candidates: configNumberString(f.max_candidates, 3),
     timeout_secs: configNumberString(f.timeout_secs, 30),
+    fusion: f.fusion === true,
     base_url: configString(f.base_url),
     model: configString(f.model),
     api_key_env: configString(f.api_key_env),
@@ -9037,6 +9178,7 @@ function buildConfigPayload(draft) {
     min_score: configReadNumber(f.min_score, '指纹 min_score', 'cfg-fingerprint-min-score', { min: 0, max: 1 }),
     max_candidates: configReadNumber(f.max_candidates, '指纹 max_candidates', 'cfg-fingerprint-max-candidates', { integer: true, min: 1 }),
     timeout_secs: configReadNumber(f.timeout_secs, '指纹 timeout_secs', 'cfg-fingerprint-timeout', { integer: true, min: 1 }),
+    fusion: Boolean(f.fusion),
     index_path: configTrim(f.index_path) || null,
     base_url: fpBaseUrl || null,
     model: configTrim(f.model) || null,
@@ -12737,6 +12879,25 @@ function buildConfigFingerprintPanel() {
     });
     bindConfigInput(timeoutInput, (value) => { f.timeout_secs = value; }, { clearTestKey: testKey });
     fields.push(cfgField({ label: '超时（秒）', hint: '指纹匹配请求超时时间。' }, timeoutInput));
+
+    if (usesEmbedding) {
+      const fusionBox = h('input', {
+        type: 'checkbox',
+        id: 'cfg-fingerprint-fusion',
+        checked: Boolean(f.fusion),
+      });
+      fusionBox.addEventListener('change', () => {
+        f.fusion = fusionBox.checked;
+        clearConfigTestResultByKey(testKey);
+        markConfigDirty();
+        clearConfigModalError();
+      });
+      fields.push(h('label', { class: 'check check-card span-2', attrs: { for: 'cfg-fingerprint-fusion' } },
+        fusionBox,
+        h('span', { class: 'check-text' },
+          h('strong', { text: '混合检索 fusion（关键词 + 向量融合）' }),
+          h('span', { class: 'field-hint', text: 'embedding / local_model 模式下同时运行本地关键词匹配，并用 RRF 合并候选；关闭时保持单后端行为。' }))));
+    }
   }
 
   const testBtn = buildConfigTestButton({

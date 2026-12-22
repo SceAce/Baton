@@ -3127,3 +3127,133 @@ async fn match_text_local_model_error_mapping_and_unconfigured() {
     assert_eq!(result.status, ModuleStatus::Unconfigured);
     assert_eq!(result.external_calls, 0);
 }
+
+// ---------------------------------------------------------------------------
+// Caching and hybrid fusion
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn local_kb_is_cached_until_service_reconfigured() {
+    let dir = TempDir::new().expect("tempdir");
+    let kb_path = three_entry_kb(&dir);
+    let config = local_config(kb_path.clone());
+    let service = FingerprintService::new(&config);
+    let input = text_input("mat_kb_cache", "notes.txt", b"alpha", Some("alpha"));
+    let policy = SharePolicy::default();
+
+    let first = service.match_material(&input, &policy).await;
+    assert_eq!(first.status, ModuleStatus::Ok, "first: {first:?}");
+    assert_eq!(candidate_ids(&first), vec!["kb-a"]);
+
+    // Removing the file must not affect the cached KB.
+    std::fs::remove_file(&kb_path).expect("remove kb");
+    let second = service.match_material(&input, &policy).await;
+    assert_eq!(second.status, ModuleStatus::Ok, "second: {second:?}");
+    assert_eq!(candidate_ids(&second), vec!["kb-a"]);
+
+    // Reconfiguring clears the cache, so the missing custom KB is reported.
+    service.reconfigure(&config, None);
+    let third = service.match_material(&input, &policy).await;
+    assert_eq!(third.status, ModuleStatus::Error, "third: {third:?}");
+}
+
+#[tokio::test]
+async fn embedding_fusion_merges_keyword_and_semantic_candidates() {
+    let dir = TempDir::new().expect("tempdir");
+    let kb_path = write_kb(
+        &dir,
+        &[
+            kb_json(
+                "kb-a",
+                "A 条目",
+                "摘要 A",
+                "https://example.invalid/a",
+                &["alpha"],
+                "摘录 A",
+            ),
+            kb_json(
+                "kb-b",
+                "B 条目",
+                "摘要 B",
+                "https://example.invalid/b",
+                &["beta", "delta"],
+                "摘录 B",
+            ),
+            kb_json(
+                "kb-c",
+                "C 条目",
+                "摘要 C",
+                "https://example.invalid/c",
+                &["gamma"],
+                "摘录 C",
+            ),
+        ],
+    );
+    let server = MockServer::start(normal_handler).await;
+    let mut config = embedding_config(server.base_url(), kb_path, "embed-fusion", None);
+    config.min_score = 0.55;
+    config.max_candidates = 3;
+    config.fusion = true;
+    let service = FingerprintService::new(&config);
+    let result = service
+        .match_text(
+            "summary: alpha beta delta evidence",
+            &SharePolicy::default(),
+        )
+        .await;
+
+    assert_eq!(result.status, ModuleStatus::Ok, "result: {result:?}");
+    // Keyword channel admits kb-b only after two keyword hits (0.6); semantic
+    // channel returns kb-a (1.0) and kb-b (0.6). RRF ranks kb-b first because
+    // it appears in both channels; kb-a stays as the semantic-only runner-up.
+    assert_eq!(candidate_ids(&result), vec!["kb-b", "kb-a"]);
+    assert!(
+        result.backend.starts_with("hybrid:embedding:"),
+        "backend: {}",
+        result.backend
+    );
+    let top = &result.candidates[0];
+    assert!(top.matched_fields.contains(&"hybrid:both".to_string()));
+    assert!(top.matched_fields.contains(&"embedding".to_string()));
+    assert!(top.matched_fields.contains(&"content".to_string()));
+    assert!(top.score > 0.95, "top score: {}", top.score);
+    assert!(result.candidates[1].score < top.score);
+    assert!(!result.candidates[1]
+        .matched_fields
+        .contains(&"hybrid:both".to_string()));
+
+    // A single keyword hit (kb-a's alpha alone) must not enter the keyword
+    // channel: with fusion off, semantic still returns kb-a; with fusion on and
+    // no semantic overlap, single-hit keywords stay out.
+    let single = service
+        .match_text("summary: alpha only", &SharePolicy::default())
+        .await;
+    // Semantic still sees kb-a/kb-b via the constant mock vectors; verify the
+    // keyword channel did not admit kb-a by checking it has no keyword marker.
+    let kb_a = single
+        .candidates
+        .iter()
+        .find(|candidate| candidate.kb_id == "kb-a")
+        .expect("semantic kb-a candidate");
+    assert!(!kb_a.matched_fields.contains(&"content".to_string()));
+}
+
+#[tokio::test]
+async fn fusion_disabled_keeps_single_backend_semantics() {
+    let dir = TempDir::new().expect("tempdir");
+    let kb_path = three_entry_kb(&dir);
+    let server = MockServer::start(normal_handler).await;
+    let mut config = embedding_config(server.base_url(), kb_path, "embed-plain", None);
+    config.min_score = 0.55;
+    config.fusion = false;
+    let service = FingerprintService::new(&config);
+    let result = service
+        .match_text("summary: alpha and beta evidence", &SharePolicy::default())
+        .await;
+    assert_eq!(result.status, ModuleStatus::Ok, "result: {result:?}");
+    assert_eq!(candidate_ids(&result), vec!["kb-a", "kb-b"]);
+    assert_eq!(result.backend, "embedding:embed-plain");
+    assert!(result.candidates.iter().all(|candidate| !candidate
+        .matched_fields
+        .contains(&"hybrid:both".to_string())));
+}

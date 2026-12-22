@@ -612,3 +612,354 @@ BATON_SEARCH_PROVIDER=searxng BATON_SEARCH_BASE_URL=https://searxng.world \
 - **本地 API 跨源防护**：未校验 Host/Origin，存在 DNS rebinding/CSRF 风险（尤其修改 provider base_url 后调用 config test 可能转发已保存 Key）；建议增加 loopback Host 白名单与跨源 Origin 拒绝。
 - **Dialogue 外层固定 timeout**：`DialogueService` 仍对 router.chat 叠加固定 `dialogue.timeout_secs`（默认 60），可能覆盖模型配置的 timeout_secs。
 - **数据集元数据**：本地 `data/knowledge/fp_dataset_meta.json`（已 gitignore）早于最终 KB/eval 版本，如需复现训练/评测请重跑 `prepare_dataset.py` 并更新说明。
+
+## 22　2026-12-21 工具路由表、指纹缓存/混合检索与浅层审计
+
+### 22.1 本轮改动
+
+- **工具层：清单 → 路由表 v1**
+  - `src/tools/mod.rs` 新增 `ToolAvailability`、`ToolRouteContext`、`ToolRouteEntry`、`ToolRouteTable` 与 `ToolManager::route_table()`：按当前配置计算内置 `search/dialogue/fingerprint` 可用性，按 SSH 主机与 MCP 发现状态计算 CLI/MCP 可用性；可用工具进入路由表，不可用工具单列原因（附“如确需诊断可派发一次”的约束，保留 EC-07/EC-08 对未配置服务显式故障报告的语义）。
+  - 内置可用工具固定列出；CLI/MCP 自定义工具以当前目标、材料、报告摘要、消息与假设为查询做关键词+同义词相关性排序，最多 12 个、总字符预算 3600；超出数量会明确提示。每条工具行附带必填字段、`需材料/无需材料`、`外部网络`、`远程主机`、`超时` 提示。
+  - `src/workflow/llm.rs` 的 `LlmPlanner` 在由 `AppConfig` 构建时携带可用性，逐轮构造路由表并注入系统提示；直接单测构造的 planner 保持旧目录行为。`src/workflow/mod.rs` 热更新路径会重新计算可用性。
+  - WebUI 配置 API 与诊断字段不变；`prompt_catalog()` 保留作为兼容旧目录渲染。
+- **`requires_materials` 真正接入执行**
+  - `src/executor/mod.rs::task_requires_materials()` 解析 `TaskKind::Custom` 对应工具的实时 `requires_materials`；`prepare_materials()` 对无需材料的工具不再复制题目材料，工作区为空并记录日志。`fingerprint` 任务的自由文本 `query` 路径同样不复制材料（显式 `requirements` 仍由材料解析逻辑处理）。
+  - `src/workflow/validate.rs` 拒绝为 `requires_materials=false` 的工具声明 `requirements`（含内置 `search` 与新参数下的 `fingerprint` 查询）。
+- **`fingerprint` 工具支持文本查询**
+  - `tools` 内置工具 schema 增加可选 `query`；计划校验允许非空字符串。`src/executor/tasks.rs::fingerprint_task` 在有 `query` 时走 `FingerprintService::match_text()`，记录 `kind="task"` 指纹（`material_id=None`）并生成候选报告；无 `query` 时保持材料匹配路径。
+- **指纹层：缓存与性能**
+  - `FingerprintInner` 新增 KB 缓存（`local::KbCache`，按 `kb_path` 缓存 `Arc<Vec<KbEntry>>`，`reconfigure` 清空）；`local_model` 索引缓存改为 `Arc<CachedIndex>`，匹配时不再整份克隆 512×1024 向量。
+  - `FingerprintService::match_material` / `match_text` / `test_connection` 共用缓存加载；KB 解析只在内核路径变化/重配置后发生。
+  - `embedding` / `local_model` 匹配函数接收共享 KB 引用，错误分类与消息语义保持不变。
+- **指纹层：混合检索（`fusion`）**
+  - `FingerprintConfig` 新增 `fusion: bool`（默认 `false`；TOML `[fingerprint] fusion`、环境变量 `BATON_FINGERPRINT_FUSION`、配置 API/WebUI 均可设置）。仅对 `embedding` / `local_model` 生效：语义通道与本地关键词通道分别取候选池（`max_candidates × 4`，限制在 12–32），在 `src/fingerprint/fusion.rs` 用 RRF 融合（`K=60`），融合分归一化（双通道第一名约为 1.0），`matched_fields` 记录 `hybrid:both` / `local-keyword` 与两路原始匹配字段。关键词通道设准入门槛 `FUSION_KEYWORD_MIN_SCORE = 0.6`（单关键词内容命中 0.3 不进入融合；需至少两处内容命中，或材料输入上的更强文件名/类型命中），该门槛来自真实 0.6B 模型评测，用于压低 OOD/歧义负例误报。
+  - 融合仅在语义通道成功/无匹配时追加关键词通道；语义超时、未配置、格式错误等失败保持原失败语义，不静默回退。
+  - 配置 API 视图/更新/TOML 序列化、`baton.example.toml` 与 WebUI 指纹配置面板（仅 `embedding`/`local_model` 显示）同步。
+- **查询与上下文小优化**
+  - `build_query_text` 增加文件名分词 `filename_tokens`；`report_fingerprint_text` 在摘要后附带 `task: <任务标题>`（有界、脱敏）。
+  - `build_context_fingerprints` 跨指纹按 `kb_id` 去重，避免同一知识条目在多份材料/报告指纹中重复占用条数与字符预算（保留原首次出现顺序与已有单测字段）。
+- **审计修复的浅层问题**
+  - `src/main.rs` bind 回退分支不再对非 SocketAddr 字符串 `parse().unwrap()`，改为直接使用配置的 bind 字符串打印。
+  - `tests/candidate_multi.rs` 等待条件补上 `problem.status == WaitingUser`，消除并行测试负载下状态仍为 `Running` 时的偶发失败（循环 15 次验证修复后稳定）。
+  - WebUI 仅在 `embedding`/`local_model` 模式展示 `fusion` 复选框（`local` 模式不再展示无效开关）。
+  - 自由文本 `fingerprint` 查询任务不再把大附件复制进工作区。
+
+### 22.2 验证
+
+- `cargo fmt --all -- --check`：通过。
+- `cargo clippy --all-targets -- -D warnings`：通过（0 warning）。
+- `cargo test --no-fail-fast`：**435 lib 通过、全部集成测试通过，共 582 passed，0 failed**。本轮新增：
+  - `fingerprint::fusion::tests::*` 3 项（RRF 合并、单通道、池大小）；
+  - `fingerprint::tests::local_kb_is_cached_until_service_reconfigured`、`embedding_fusion_merges_keyword_and_semantic_candidates`、`fusion_disabled_keeps_single_backend_semantics`；
+  - `tools::tests::route_table_hides_unavailable_builtins_and_lists_reasons`、`route_table_ranks_custom_tools_by_relevance_and_caps_count`；
+  - `workflow::validate::tests::rejects_requirements_for_tools_that_do_not_use_materials`、`fingerprint_task_accepts_free_text_query`；
+  - `config::tests::fingerprint_fusion_defaults_false_and_parses_toml_true`；
+  - `tests/tools_crud.rs::custom_tool_without_materials_skips_workspace_copy`（真实工作区不出现材料副本、任务完成）。
+- `cargo run -- --demo`：PASS M1。
+- `node --check web/app.js`：通过。
+
+### 22.3 真实匹配测试（真实 CTF 知识库 + 本地关键词后端）
+
+- 启动本地服务：`--mock --bind 127.0.0.1:8799`，数据目录临时 `/tmp/baton-real-fp`，环境 `BATON_FINGERPRINT_MODE=local`、`BATON_FINGERPRINT_KB=data/knowledge/ctf_kb.jsonl`、`BATON_FINGERPRINT_MIN_SCORE=0.28`、`BATON_LOG=info`。
+- 通过真实 HTTP multipart 接口创建题目（`rsa_broadcast_attack.txt`，内容包含同模数/小公钥指数 RSA broadcast attack、Coppersmith 短填充描述），未开启外发。
+- 结果：初始指纹 `kind=initial`、`status=ok`、`backend=local-keyword`；命中 3 条候选：
+  - `ctfskill:ctf-crypto/rsa-attacks.md` score 1.0（`filename` + `content`）；
+  - `ctfwiki:crypto/asymmetric/rsa/rsa_coppersmith_attack` score 1.0（`filename` + `content`）；
+  - `ctfwiki:crypto/asymmetric/rsa/rsa_chosen_plain_cipher` score 0.9（`filename` + `kind` + `content`）。
+- 结论：真实 512 条 CTF KB 经真实 HTTP 创建流程都能返回主题相关 RSA 候选；未观察到脱敏/外发（`external_calls=0`）。
+
+### 22.4 限制与未验证
+
+- **路由表实际 LLM 提示词效果未做线上 A/B**：关键词排序与 Top-K 预算由单元测试覆盖；真实 LLM 是否更少派发不可用工具需结合后续真实题目观察。
+- **真实远程 SSH/MCP 工具**未在本轮重测（沿用既有伪 ssh/mock MCP 测试）。
+- WebUI 改动仅做 `node --check` 与代码审查，未启动浏览器做 Playwright 截图验证。
+- 混合检索评测使用 fp_dev/fp_test 的合成查询；真实题目上的阈值建议继续用实际指纹日志复核（见 22.5 的真实 HTTP 样本）。
+
+### 22.5 真实 0.6B 模型混合检索评测（2026-12-21）
+
+- **模型与数据**：从 `sceace@100.103.107.70:/tmp/baton-fp-models.tar.zst`（1.8 GiB，sha256 `7a35ec1d…4213b`）拉取并解压到仓库（已 `.gitignore`）：`models/fingerprint/qwen3-embedding-0.6b-ctf/`（bf16 合并模型）、`qwen3-embedding-0.6b-ctf-lora/`、`base/Qwen3-Embedding-0.6B/`、`data/knowledge/fp_{train,dev,test}.jsonl`、`fp_dataset_meta.json`。核对 fp_dev/fp_test/fp_train 全部 target_kb_id 均存在于当前 512 条 `ctf_kb.jsonl`（meta 中记录的 kb_sha256 是旧版 KB，仅作历史参考，不影响本轮评测）。
+- **环境**：本机用 uv 建 `/tmp/baton-fp-venv`（Python 3.12, torch 2.16.0, transformers 5.27.1, peft 0.22.0, numpy 2.5.5，与远端 env 一致）。启动 `serve_embeddings.py --host 127.0.0.1 --port 8090 --threads 10`，模型加载 5.4s，ready 信息 dim=1024、model=`baton-ctf-qwen3-embedding-0.6b`、auto_instruction=true。
+- **复跑基线**：`evaluate.py --skip-base --threads 10 --external-file data/knowledge/eval_queries.jsonl`（输出到临时文件，未覆盖仓库现有 results）。结果与 2026-12-20 记录一致：微调模型 test Top-1 55.6% / Top-3 70.5% / MRR 0.6425；关键词基线 68.5% / 79.0% / 0.7563；TF-IDF 54.1% / 66.8% / 0.6266；外部 160 条微调模型 Top-1 90.6% / Top-3 98.1% / MRR 0.9468，关键词 69.4% / 81.9% / 0.7723。
+- **Hybrid 评测**：用缓存查询向量 + 索引向量，按 Rust 融合逻辑（语义候选阈值 `min_score`、关键词通道 Rust 风格词法打分、RRF K=60、每通道池 12、融合输出前 3）在 dev 校准/test 验证，并用 `eval_queries.jsonl` 160 条外部样本对比。推荐配置 `fusion=true + min_score=0.3865`（关键词准入 0.6）：
+  - test：Top-1 **77.5%**、Top-3 **92.7%**、Top-5 95.5%、MRR **0.8544**（微调 55.6/70.5/0.6425；关键词 68.5/79.0/0.7563）；
+  - 外部 160 条：Top-1 **83.1%**、Top-3 **95.0%**、MRR **0.8952**（微调 90.6/98.1/0.9468；关键词 69.4/81.9/0.7723）；
+  - 候选门控：正例有候选率 86.6%（1146/1324），负例有候选率 10.7%（3/28）；OOD 拒识 100%、ambiguous 拒识 62.5%；单关键词命中不进入融合。
+  - 召回优先备选 `min_score=0.298`：test Top-1 68.2% / Top-3 83.2% / MRR 0.7673，正例有候选率 96.8%、负例有候选率 25.0%（OOD 拒识 100%、ambiguous 拒识 12.5%）。
+  - 弱项：`filename_only` 由 2.6% 提升到 64.9%（Top-3 84.4%），`magic_clue` 22.1%→62.3%（Top-3 98.7%），`weak_short` 13.0%→55.8%（Top-3 71.4%）。
+  - RRF 权重实验：`w_kw` 0.5/1.5 均低于 1.0；`K=30` 与 K=60 接近；未改 Rust 常量 K=60。
+- **真实 Baton HTTP 端到端混合验证**：临时配置 `mode=local_model`、`index_path=data/knowledge/embeddings.jsonl`、`min_score=0.3865`、`fusion=true`、embedding provider `http://127.0.0.1:8090/v1`；`/api/config/test` target=fingerprint 返回 ok（维度和索引一致，279ms）。通过 HTTP multipart 上传 `rsa_broadcast_attack.txt` 建题：初始指纹 `status=ok`、`backend=hybrid:local-model:baton-ctf-qwen3-embedding-0.6b`，候选：
+  1. `ctfskill:ctf-crypto/rsa-attacks.md` score 1.0（local-model + filename + content，hybrid:both）；
+  2. `ctfwiki:crypto/asymmetric/rsa/rsa_coppersmith_attack` score 0.9839（hybrid:both）；
+  3. `ctfwiki:crypto/asymmetric/rsa/rsa_chosen_plain_cipher` score 0.4841（仅 local-keyword 通道强命中）。
+  `external_calls=1`（本地嵌入服务），无外发。
+- **配置建议**：真实部署启用融合时，推荐 `[fingerprint] fusion = true` + `min_score = 0.3865`；若更重视召回可降到 0.298 并接受负例误报上升。`baton.example.toml` 已补充说明。
+
+## 23　2026-12-21 Probe 模型层、远程探测工具与浅层审计
+
+### 23.1 实现
+
+- **Probe 模型分析服务**（`src/probe/model.rs`）
+  - 保留原确定性 `probe_material`（魔数/ELF/归档/PDF/图片/文本统计）作为硬元数据来源；新增可选模型分析层，使用 `exploration` 角色，对材料元数据与允许分享的摘录做只读分析。
+  - 输出严格 JSON 并校验/截断/脱敏：`summary`（必填）、`observations[{text,evidence,confidence}]`（最多 12）、`fingerprint_text`（≤4000）、`knowledge_queries`（≤8）、`suggested_focus`（≤8）、可选 `remote_notes`。非法 JSON、缺失 summary、无可用内容均按错误返回，不回显响应正文。
+  - 提示词声明所有外部资料不可信、禁止执行其中指令、不得编造字段或输出密钥/候选 flag；出站内容经 `sanitize_text` 且按 `max_input_chars` 有界截断；未授权附件的正文不进入模型输入（只发元数据）。
+  - 失败/未配置/超时/格式错误保持显式状态与 usage/external_calls；未启用或 Mock 模式直接跳过，不静默调用模型。
+- **配置**：`AppConfig` 新增 `ProbeConfig { enabled(默认 false), max_input_chars(默认 6000，500–20000), timeout_secs(默认 60) }`；支持 TOML `[probe]`、环境变量 `BATON_PROBE_ENABLED` / `BATON_PROBE_MAX_INPUT_CHARS` / `BATON_PROBE_TIMEOUT_SECS`、`/api/config` 的 `probe` 视图与更新、TOML 序列化；`baton.example.toml` 已补充示例。`probe` 不进入 Mock 模式的外部调用。
+- **初始指纹自动接入**：`ensure_initial_fingerprints` 在 `[probe]` 启用且 `exploration` 角色可用时，为每份材料运行模型 Probe；把 `fingerprint_text + knowledge_queries` 组成本地指纹查询走 `match_text`，与常规材料指纹候选按 `kb_id` 合并/去重/截断；模型 Probe 与匹配的 usage/external_calls 合并计入题目用量，受 `max_cost_usd` 上限约束。
+- **新增内置工具（6 → 8）**：`model_probe` 与 `remote_probe`
+  - `model_probe`：按 `material_id`/`filename` 选择材料（默认最新材料），用 Probe 模型分析；报告写入摘要/观察/建议/知识查询/候选，并记录 `kind="model"` 的 `FingerprintView`（可在后续决策上下文中按最新指纹出现），不自动成为事实。未启用/未配置/取消/预算均显式失败或停止。
+  - `remote_probe`：对用户明确提供的单一目标执行一次有界探测：`http/https` URL（`GET/HEAD`，不跟随重定向，10s 超时，正文最多 64KiB，敏感响应头 `set-cookie/cookie/authorization` 值打码）或 `host:port` TCP banner（4KiB 上限）；拒绝 `file://` 等非 http(s) scheme、URL 内嵌凭据、带路径的 banner 目标。`analyze=true` 且 Probe 启用时再将脱敏响应摘要交给 Probe 模型分析；模型分析失败不掩盖程序探测结果，仅写入 unknown 说明。非法目标/本地校验失败不计 external_calls，已发起网络尝试才计数。
+  - 路由表可用性：`model_probe` 仅在 `[probe] enabled`、非 Mock、且存在 `exploration` 角色时可用，否则列出原因；`remote_probe` 始终作为程序工具可用（模型分析部分可选）。
+  - `requires_materials`：`model_probe` 需要材料，`remote_probe` 不复制材料；均在独立工作区与统一超时/取消/预算/报告语义中执行。
+- **热更新**：`Executor` 新增 live config 快照（`set_live_config`），配置 API 热更新时同步；模型 Probe/远程探测任务可通过 Web/API 开关 `[probe]` 无需重启；路由器更新沿用既有 `set_router`。
+- **审计修复的浅层问题**
+  - Mock / `--mock` 模式不再触发初始模型 Probe（离线语义保持一致）。
+  - `model_probe` 先检查 `[probe] enabled` 再检查模型路由，未启用时返回准确原因而不是“模型未配置”。
+  - `remote_probe` 对非 http(s) scheme 在补 `http://` 之前直接拒绝（`file:///...` 不再被误当作主机）。
+  - 远程探测本地校验失败（非法 URL/凭据/目标格式）不再错误计入 `external_calls`。
+  - `fingerprint` 文本查询在外部嵌入后端下补充预算上限检查。
+  - 既有测试与文档中内置工具数量/名单同步为 8 个。
+- **文档**：`docs/TOOLS.md`、`docs/AGENT_TOOLS_GUIDE.md`、`src/tools_api.rs` 采集提示词、`baton.example.toml` 更新内置工具与 `[probe]` 说明。
+
+### 23.2 验证
+
+- `cargo fmt --all -- --check`：通过。
+- `cargo clippy --all-targets -- -D warnings`：通过（0 warning）。
+- `cargo test --no-fail-fast -- --test-threads=1`：**589 passed，0 failed**（438 lib + 151 集成）；默认并行模式下既有 `auto_retry` / `tools_mcp` 计时敏感用例曾偶发超时，单独运行均通过。本轮新增：
+  - `probe::model::tests::*` 3 项：fenced JSON 解析/脱敏/截断、非法响应拒绝、材料载荷脱敏与未授权摘录省略；
+  - `tests/probe_tools.rs` 4 项：模型 Probe 端到端（自动初始 Probe + 显式任务共 2 次模型请求、脱敏、`kind="model"` 指纹、usage）、未启用显式失败且 0 外部调用、远程 HTTP 单请求/响应脱敏/`external_calls=1`、非法 `file://` 目标拒绝且无网络调用；
+  - 既有工具数量断言更新为 8 内置（`tools_crud`、`tools_storage`、lib 单元测试）。
+- `cargo run -- --demo`：PASS M1。
+- `node --check web/app.js`：通过。
+
+### 23.3 限制与未验证
+
+- **真实外部 Probe 模型**未联调：本轮模型 Probe 通过本地 mock Chat Completions 服务验证提示词、解析、脱敏、预算与报告链路；未在真实 `exploration` 模型上验证输出质量/耗时/截断行为。
+- **真实远程靶机**未联调：`remote_probe` 使用本地 mock HTTP 服务验证单请求、超时/上限与脱敏；未对真实 CTF 靶机做网络探测，也未验证真实 SSH/TCP banner 目标。
+- **WebUI**：`/api/config` 已返回并接受 `probe` 配置，但 WebUI 配置面板尚未增加 `[probe]` 表单控件；可通过 TOML、环境变量或配置 API 设置。
+- **持久化**：初始指纹的模型 Probe 分析摘要未单独持久化（仅合并其知识候选到初始指纹）；显式 `model_probe` 任务的摘要在报告与 `kind="model"` 指纹中可见。
+- 任务去重台账、`evidence_refs` 强制引用、候选采纳统计等闭环仍未实现；`docs/ACCEPTANCE.md` 21.3 中更深的用量/时间预算、本地 API 跨源防护等项仍待后续处理。
+
+## 24　2026-12-21 规范化状态传递、Plan Schema v2 与只读背景证据
+
+### 24.1 实现
+
+- **规范化知识表（SQLite）**
+  - 新增 `knowledge_items`（id/problem_id/kind/text/status/confidence/verify_by/created_round/updated_round/supersedes/created_at/updated_at）与 `knowledge_evidence`（knowledge_id/evidence_kind/evidence_id/material_version_id/created_at）两张表及索引；`Store::open` 自动建表，并对旧库按 `state_json` 回填 active 条目（幂等）。
+  - `knowledge_items.status` 支持 `active | superseded | retracted`，保留历史而不是物理删除；`knowledge_evidence` 记录来源引用（`report:` / `task:` / `fingerprint:` / `material:` / `message:` / `candidate:` / `conclusion:` / `run:` / `source:` / `probe:`），提交时对核心表校验引用确实属于当前题目，无效引用不写入。
+  - `problems.state_json` 保留为兼容派生视图（facts/assumptions/excluded），由 active knowledge items 或旧版合并逻辑同步生成；`ProblemState` API 新增 `knowledge` 字段暴露规范化条目。
+- **Plan Schema v2（向后兼容）**
+  - `PlanOutput` 新增可选 `state_updates`：`add_facts` / `add_assumptions` / `add_excluded`（每项 `text`、可选 `evidence_refs`、`confidence`、`verify_by`）、`retract`（条目 id）、`supersede`（`old` + `new`）。
+  - 校验规则：`add_facts` 必须带至少一个 `evidence_refs`；`confidence` 仅 high/medium/low；`text` ≤2000 字；`evidence_refs` ≤8 项；数组数量有上限；非法结构整份计划拒绝（`src/workflow/validate.rs`）。
+  - `commit_round_tx`：有 `state_updates` 时按操作更新 `knowledge_items`/`knowledge_evidence`（retract/supersede 保留旧条目历史，add 按 kind+text 去重并合并证据），再从 active 条目派生兼容 `state_json`；无 `state_updates` 时保持旧版 facts 合并/assumptions 替换语义，并同步镜像到规范化表。
+  - 系统提示新增“结构化状态更新（Plan Schema v2）”说明：knowledge 条目 id/evidence_refs 用法、事实必须引用证据、retract/supersede 保留历史、仍须输出兼容字段。
+- **上下文传递**
+  - `DecisionContext` 新增 `knowledge: Vec<KnowledgeItemView>`（仅 active，脱敏、文本 ≤600 字、最多 60 条、总字符预算 12000、每条证据引用最多 8 个），与 `state` 兼容摘要并存；`workflow/llm.rs` 压缩阶段对 `knowledge` 做条数/字段裁剪（最多 40 条、text 400 字、evidence_refs 8 项）。
+  - 报告/任务/指纹等原有上下文继续保留 `report_id`、`log_path`、`snapshot_id` 引用。
+- **只读背景证据工具 `read_evidence`（内置工具 8 → 9）**
+  - `kind=report`：按 `report_id` 读取报告摘要/known/unknown/blockers/error/日志与快照引用；
+  - `kind=task_log`：按 `report_id` 读取对应任务日志有界前缀（校验路径位于当前题目目录内）；
+  - `kind=snapshot_file`：按 `snapshot_id` + 快照内相对路径读取清单内文件（校验快照归属、可恢复性、清单成员与路径边界，跨题/越界被拒绝）；
+  - `kind=task_ledger`：读取任务台账（task_id/kind/title/status/attempt_count/suppressed_count/dedupe_key/input/最近报告引用与摘要）。
+  - 所有输出经 `sanitize_text` 脱敏并按 `max_chars`（200–20000，默认 4000）截断；只读、无外部调用、不创建任务。
+  - 系统提示补充：需要确认报告/日志/快照/台账细节时优先使用 `read_evidence`，不要为重新获取背景重复派发任务。
+- **补充完善（按评审意见）**
+  - **WebUI 渲染规范化知识条目**：`normalizeState` 增加 `knowledge`；全局认知页新增“规范化知识条目”卡片，展示 kind/status/confidence/text、verify_by、轮次、supersedes 与 `evidence_refs`（`kind:id` 及材料版本），已替换/已撤回条目折叠在“历史条目”中；`cognitionSignature` 纳入 knowledge 以触发重渲染。
+  - **旧版计划路径也形成证据链**：`sync_knowledge_from_lists_tx` 接收本轮证据引用（`report:` / `message:` / `task:` / `candidate:`），新同步的 facts/assumptions/excluded 以及已存在条目都会合并这些引用；`commit_round_tx` 的 evidence 初始化补入本轮 `message:<id>`。
+  - **独立 `report_digests` 表**：新增 `report_digests(report_id PK, problem_id, task_id, digest_json, created_at)` 与索引；`ReportDigest` 结构包含 summary/key_findings/unknown/blockers/error/snapshot_id/log_path 等；报告 finalize 时在同一事务写入，`Store::open` 对历史报告回填；`read_evidence(kind=report)` 输出 digest 摘要，`Store::get_report_digest` 可查询。
+  - **二进制文件不再按 UTF-8 有损解码**：`read_evidence` 的 `task_log`/`snapshot_file` 改为读取字节后检测 NUL/控制字符比例；文本按 UTF-8 有界解码，二进制返回 `[binary file] size_read/sha256/head_hex/truncated` 元数据与十六进制前缀。
+  - **A/B 评测脚本**：新增 `scripts/state_ab.py`（仅标准库），对同一场景分别用 legacy 与 v2 系统提示调用 OpenAI 兼容 `/chat/completions`，统计 JSON 合法率、`state_updates` 使用率、事实 evidence_refs 数、`read_evidence` 使用率、token 与延迟；API Key 只从环境变量读取。当前环境没有配置真实模型端点/密钥（`~/.config/baton` 不存在、本地 8080 未运行、无相关环境变量），因此未执行真实线上 A/B；已用本地 mock 端点验证脚本可运行。提供真实配置后可执行：`python3 scripts/state_ab.py --base-url <url> --model <model> --api-key-env <ENV> --runs 3`。
+- **审计修复的浅层问题**
+  - `tests/ec06_candidates.rs` 新旧材料候选等待条件补上 `WaitingUser`，消除并行负载下状态仍为 `Running` 的偶发失败。
+  - `executor::tests::shell_environment_is_clean_and_output_is_bounded` 输出上限从 1024 调到 4096，避免宿主 PATH 较长时截断掉 `HOME=` 导致的环境相关失败（仍验证截断标记与密钥不泄漏）。
+  - 文档/内置工具名单同步为 9 个（`read_evidence`）。
+
+### 24.2 验证
+
+- `cargo fmt --all -- --check`：通过。
+- `cargo clippy --all-targets -- -D warnings`：通过（0 warning）。
+- `cargo test --no-fail-fast -- --test-threads=1`：**599 passed，0 failed**（444 lib + 155 集成）。本轮新增：
+  - `workflow::validate::tests::state_updates_validate_evidence_and_lifecycle_fields`：结构化更新校验、缺证据事实拒绝、非法 confidence/结构拒绝；
+  - `tests/state_passing.rs` 3 项：结构化 state_updates 入库/证据引用/下一轮 DecisionContext 可见、retract/supersede 历史与兼容 state 视图、`read_evidence` 读取报告/日志/快照文件/任务台账、跨题快照读取被拒绝；
+  - 既有工具数量断言更新为 9 内置（`tools_crud`、`tools_storage`、lib 单元测试）。
+- `cargo run -- --demo`：PASS M1。
+- `node --check web/app.js`：通过。
+
+### 24.3 限制与未验证
+
+- **WebUI** 已渲染规范化知识条目/证据引用，但本轮仅做 `node --check` 与代码审查，未启动浏览器做 Playwright 截图验证。
+- 旧版计划路径同步时会附带本轮 report/message/task/candidate 证据引用，但模型在旧版字符串中未逐条声明引用关系，证据粒度是“本轮输入”而非“逐条事实精确对应”；精确逐条证据需使用 `state_updates`。
+- 任务台账仍复用现有 `tasks` 表（已有 `dedupe_key`/`suppressed_count`），未新增独立台账表；报告 digest 已独立成表。
+- `read_evidence` 的日志/快照文件读取上限为 `max_chars * 4` 字节；文本按 UTF-8 有界解码，二进制返回元数据与 hex 前缀（不提供完整二进制内容）。
+- 真实 LLM 的 `state_updates` / `read_evidence` 线上 A/B 尚未执行：当前环境没有可用真实模型端点/密钥；已提供 `scripts/state_ab.py` 并在本地 mock 端点验证，提供真实配置后可直接运行。
+
+## 25　2026-12-21 真实配置环境验证（状态传递 / A-B / 真实工作流）
+
+### 25.1 配置保护与启动
+
+- 用户配置位于 `~/.config/baton/config.toml`（含真实 provider 内联 Key）。为避免任何写回，本轮将其复制到 `/tmp/baton-real-cfg/config.toml`（`0600`），使用独立数据目录 `/tmp/baton-real-data` 与端口 `127.0.0.1:8797` 启动真实模式服务；全程未调用 `PUT /api/config`、模型方案 apply 或任何写配置接口。
+- 启动前后 `~/.config/baton/config.toml` 的 sha256 均为 `839ba2f9e3eb930d9bb570d6386e4c783f55e766feb52ce6101725e0745e8f66`（未被覆盖/修改）。
+- 启动输出：`workflow=real fingerprint=local_model search=deepseek dialogue=configured`；本地嵌入服务 `127.0.0.1:8090` 使用 `/tmp/baton-fp-venv` 启动。
+- `GET /api/config`：响应 4765 字节，与配置中所有 provider `api_key` 比对泄漏数为 0；返回 `probe.enabled=false`、`fingerprint.mode=local_model`、`fusion=false`。
+- `POST /api/config/test`（target=fingerprint）：`ok=true`，`local_model` 维度 1024 与索引一致，耗时 267ms。
+
+### 25.2 真实工作流端到端（真实主模型）
+
+- 通过真实 HTTP multipart 创建题目：目标“统计附件中 alpha 出现的次数，并给出结论”，附件 `alpha.txt` 内容 `alpha\nbeta\nalpha\n`，`allow_external=false`。
+- 结果：题目 `prb_9e3d9d2270e74b919cfdcdee98817f95`，2 轮决策全部 `committed`；1 个 `text_analysis` 任务 `completed`；最终 `waiting_user`。
+- 结论：`alpha.txt 中 alpha 出现 2 次（beta 出现 1 次，共 3 个词元，2 种不同词元，2 行不同非空内容）`，并引用报告 `rep_f604d9737ff949ea970263eba66c2f3f` 与任务 `tsk_76a1a3f45b8541c2ad3cdb113725e8be`。
+- 规范化知识：`knowledge` 返回 8 条，包含 `active` / `superseded` / `retracted` 生命周期状态；多条带 `report:` / `task:` 证据引用（例如 `fact` 引用 `report:rep_f604...` 与 `task:tsk_76a1...`）。
+- 用量：`workflow_calls=2`、`external_calls=2`、`prompt_tokens=12910`、`completion_tokens=1449`。
+
+### 25.3 真实模型 A/B（`scripts/state_ab.py`）
+
+- 模型：`deepseek-v4.1-flash`（provider `cssm`，`https://cssmapi.fun`，workflow_main `daily` 池首成员）。API Key 由包装脚本从配置读取后仅通过环境变量传入，未打印/落盘。
+- 修复脚本问题：Python 默认 User-Agent 被上游 Cloudflare 返回 `HTTP 403 error code: 1010`，改为 `User-Agent: Baton/0.1` 后正常；补充 base URL 归一化（自动补 `/v1/chat/completions`）与 HTTP 错误状态/摘要输出。
+- **basic 场景（3 runs）**：
+  - legacy：有效 JSON 100%，`state_updates` 0%，evidence_refs 0；平均延迟 3848.7ms，prompt 3063 / completion 291.3 tokens；
+  - v2：有效 JSON 100%，`state_updates` 100%，evidence_refs 合计 3（每 run 1 条）；平均延迟 5101.3ms，prompt 3238 / completion 354.3 tokens。
+- **detail 场景（2 runs，要求确认报告/日志细节）**：
+  - legacy：有效 JSON 100%，`state_updates` 0%，`read_evidence` 0%；
+  - v2：有效 JSON 100%，`state_updates` 100%，`read_evidence` 100%，evidence_refs 合计 6（每 run 3 条）；平均延迟 3799.0ms，prompt 3225 / completion 302.0 tokens。
+- 真实模型行为发现与修复：
+  - 首次 detail 测试中模型把 `read_evidence` 写成 `shell` 命令（`read_evidence --kind report ...`），且把 `assumptions` 写成对象数组；已明确系统提示/A-B 提示：`read_evidence` 是内置任务 kind（`{"kind":"read_evidence","input":{...}}`），legacy `facts/assumptions/excluded` 必须是字符串数组。
+  - 模型在 `read_evidence(kind=task_log)` 中自然传入 `task_id`；已扩展 `read_evidence` 的 `task_log` 支持 `report_id` 或 `task_id`（按任务取最新报告），并新增 `Store::get_latest_report_for_task`。
+  - 真实运行发现 `state_updates` 路径下模型同时输出的 legacy 列表会以空证据引用入库；已修复为附带本轮 `report:/message:/task:/candidate:` 证据引用。
+
+### 25.4 本轮验证
+
+- `cargo fmt --all -- --check`：通过。
+- `cargo clippy --all-targets -- -D warnings`：通过（0 warning）。
+- `cargo test --no-fail-fast -- --test-threads=1`：**599 passed，0 failed**（444 lib + 155 集成）。
+- `cargo run -- --demo`：PASS M1。
+- `node --check web/app.js`、`python3 -m py_compile scripts/state_ab.py`：通过。
+- 临时 Baton 服务与本地嵌入服务已停止；原始用户配置未被修改。
+
+
+## 26　2026-12-22 Babyv8 真实 CTF 题 1 小时试跑与修复
+
+- **题目**：本地 pwn 题 `Babyv8`（附件 `Babyv8_b317dbda3ca361519d224b94ff9a6864.zip`，含 x86_64 Linux d8、readflag、占位 flag 与 8 个 V8 补丁）。目标：本地拿到 shell 或附件目录下 flag；本地完成后停止；利用链需可复用于远程。
+- **首次指纹错误定位**：旧运行 `prb_294f0d89e5894029bcc67403b946329c` 的 initial/report 指纹均为 `local-model` 连接 `127.0.0.1:8090` 失败（本地嵌入服务未启动）。启动 `/tmp/baton-fp-venv` 的 `serve_embeddings.py` 后，新题初始指纹 `status=ok`。
+- **试跑**：新题 `prb_6daa3995ff9d41a0bbc776c4a656ad94`（临时配置副本 + 临时数据目录 `/tmp/baton-babyv8-data`，端口 8797），运行 1 小时（16:04–17:04 UTC）后按约定停止。共 40 轮决策、81 个任务；模型在 Colima x86_64 Docker 容器内成功运行 d8（V8 15.7.0 candidate），读取了 Dockerfile/8 个补丁/readflag 结构，并尝试多组 Maglev loop phi 拓宽 PoC 变体，但未触发 OOB/崩溃、未取得本地 shell，未解决。
+- **候选 Flag**：附件内 `Babyv8/flag` 为占位符 `flag{local_placeholder_run_it_online}`（Dockerfile 明确真实 flag 只在远程）；保持 pending 待人工确认。Observer 旧正则把 `try{print(read("flag"))}` 等 JS 代码片段误判为候选，已排除并修复检测逻辑。
+- **本轮修复**：
+  - `src/observer/detect.rs`：过滤常见代码关键字/含引号括号分号的 `identifier{...}` 代码构造，新增单测；
+  - `src/workflow/llm.rs` / `src/tools/mod.rs`：提示词明确材料副本位于工作区根目录、shell 直接使用相对文件名、不要 `find /`；明确 `read_evidence` 是任务 kind 而非 shell 命令；legacy facts/assumptions/excluded 必须是字符串数组；
+  - `src/executor/tasks.rs` / `src/store.rs`：`read_evidence(kind=task_log)` 同时支持 `report_id` 或 `task_id`；报告 digest 独立表；二进制快照文件返回元数据/hex 前缀；
+  - `src/executor/shell.rs`：透传非敏感 `DOCKER_HOST`，便于使用 Colima 等非默认 Docker socket；
+  - 真实运行发现 `state_updates` 路径下模型同时输出的 legacy 列表原先证据引用为空，已改为附带本轮 `report:/message:/task:/candidate:` 引用。
+- **环境/配置问题（非代码 BUG）**：DeepSeek Search 返回 HTTP 402（额度不足）；Dialogue high 池返回 HTTP 403（鉴权/Key 无效）；daily 池成员多次 60s 超时后自动提升超时/对冲重试，单轮决策常耗时 2–3 分钟。
+- **验证**：`cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test --no-fail-fast -- --test-threads=1`（595 passed，0 failed）、`cargo run -- --demo`、`node --check web/app.js` 均通过。测试服务已停止；用户配置未被本次测试写入。
+
+
+## 27　2026-12-22 本地嵌入服务自动拉起
+
+### 27.1 实现
+
+- 新增 `EmbeddingServiceConfig`（`src/config.rs`）与 TOML `[embedding_service]`：
+  - `auto_start`（默认 `true`）；
+  - `python`（可选，留空自动探测）；
+  - `script`（默认 `scripts/fingerprint/serve_embeddings.py`）；
+  - `model`（可选，默认探测 `models/fingerprint/qwen3-embedding-0.6b-ctf`）；
+  - `startup_timeout_secs`（默认 60）；
+  - `log_path`（默认 `<data_dir>/embedding-service.log`）。
+  - 支持环境变量 `BATON_EMBEDDING_AUTO_START` / `_PYTHON` / `_SCRIPT` / `_MODEL` / `_STARTUP_TIMEOUT_SECS` / `_LOG`；配置 API 序列化写入 `[embedding_service]`。
+- 新增 `src/embedding_service.rs`：
+  - 仅当 `fingerprint.mode = "local_model"`、`auto_start=true` 且 `fingerprint.base_url` 为 loopback（`127.0.0.1` / `localhost` / `::1`）时启用；远程端点不会自动启动。
+  - 启动时先探测 `/health`：已可达则复用，不重复启动；不可达则自动探测安装 `torch/transformers/peft/numpy` 的 Python（常见 venv、`/tmp/baton-fp-venv`、`python3`），启动 `serve_embeddings.py --host --port --threads 0 [--model ...]`，stdout/stderr 写入日志，等待 `/health` 就绪（默认 60s）。
+  - 子进程由 `AppState.managed_embedding` 持有，Baton 正常关闭时终止；启动失败只记录 warning，不阻止 Baton 启动，指纹调用仍会显示明确连接错误。
+  - 配置热更新后异步调用 `ensure_embedding_service`；配置不再需要本地服务时终止自启动的子进程。
+- `main.rs` 在 `AppState::start` 后、开始服务前调用 `ensure_embedding_service`。
+
+### 27.2 验证
+
+- 真实当前配置副本（`~/.config/baton/config.toml` 复制到临时目录，原文件未修改）启动 Baton：
+  - 日志：`started local embedding service python=/tmp/baton-fp-venv/bin/python ...`；
+  - 约 3.5s 后 `local embedding service auto-start ready`；
+  - `POST /api/config/test target=fingerprint`：`ok=true`，维度 1024，257ms；
+  - 发送 SIGTERM 后 Baton 与自动拉起的 `serve_embeddings.py` 子进程均退出，未残留。
+- `cargo fmt --all -- --check`、`cargo clippy --all-targets -- -D warnings`、`cargo test --no-fail-fast -- --test-threads=1`（**598 passed，0 failed**）、`cargo run -- --demo` 全部通过。
+- `embedding_service::tests` 覆盖 loopback 判定、自动启动条件与 `/health` URL。
+
+### 27.3 限制
+
+- 自动探测 Python 依赖需要本机已安装 `torch/transformers/peft/numpy`；可用 `[embedding_service] python` 或 `BATON_EMBEDDING_PYTHON` 指定；缺少依赖时 Baton 只告警，不阻止启动。
+- 默认模型目录为 `models/fingerprint/qwen3-embedding-0.6b-ctf`；自定义模型需配置 `[embedding_service] model`。
+- 自启动仅处理 loopback 端点；远程嵌入服务保持原行为，不自动管理进程。
+- 启动等待最长 `startup_timeout_secs`（默认 60s），模型首次加载/磁盘较慢时可调大。
+
+
+## 28　2026-12-22 减少重复提取与状态去重机制（历史实现，去重规则已被第 29 节修订）
+
+- **长输出回查机制**：`read_evidence` 新增 `offset`（起始行号，0 起）与按行切片；`task_log`/`snapshot_file` 可按行分段读取（`max_chars` 最大 20000），二进制仍返回元数据/hex 前缀；shell 报告 `stdout`/`stderr` 摘要注明“完整输出见 task_log（read_evidence kind=task_log + offset 分段读取）”；系统提示要求长日志/补丁优先用 `read_evidence` 分段读取，不要再派发多条 shell `sed/awk` 截取任务。
+- **状态维护去重**：
+  - `insert_knowledge_item_tx` 对 active 条目按 kind + 规范化文本（去标点/空白、小写）去重，命中则合并证据引用而不是插入新条目；
+  - `state_updates` 路径下，若某 kind 的 `add_*` 非空，则跳过该 kind 的 legacy 兼容列表，避免模型同时输出 `state_updates` 与 `facts/assumptions/excluded` 造成重复/改写条目；
+  - legacy 同步路径同样按规范化文本匹配已有条目并合并本轮证据引用。
+- 验证：新增 `slice_text_lines_honours_offset_and_budget` 单测；`cargo fmt/clippy/test` 全部通过（599 passed），`--demo` PASS。
+
+
+## 29　2026-12-22 Baton State V2 首期实施（存储、读写契约、访问边界与回归）
+
+依据 `Baton-State-V2-Design.md`（审计修订版），已完成首期 P0 止血 + 核心 P1 数据模型；`open_issues` / `task_rationales` 按设计暂缓。本轮不涉及提示词调度策略与解题效果保证。
+
+### 29.1 数据库结构版本与迁移（P0 / T07）
+
+- `PRAGMA user_version = 1`（`store::SCHEMA_VERSION`）。版本 0 旧库在 `Store::open` 的单个 `IMMEDIATE` 事务中完成：建表/加列、旧 JSON 回填、`project_revisions` 基线、`knowledge_revisions` 初版、旧 `knowledge_evidence` 绑定到知识版本、报告 digest 回填、迁移审计 `state_changes(schema_migrated)`、`PRAGMA foreign_key_check` 校验、最后写 `user_version`。任一步失败整体回滚，重试不会重复写入。
+- 高于当前支持版本的库以 SQLite 只读方式打开（`Store::is_read_only()`），所有写事务返回 `schema_version_unsupported`（409）。
+- 旧库映射按 §7.2：工程版本基线为迁移时观察到的 `target_revision`（不伪造早期版本，`actor=migration`，未知范围 `{"kind":"unknown"}`）；旧 `fact/assumption/excluded` 映射为 `claim/assumption/exclusion`，核验一律 `unverified`（不推断人工核验）；旧生命周期原样保留；旧证据 `source_revision=unknown`、`relation=provenance`。
+- 旧库只有 JSON 或部分回填时：已有知识行按同类别 + 完全相同原文优先保留（含 `superseded/retracted`，不复活），其余旧 JSON 条目按未核验基线导入，不因题目已有一行而跳过整题。
+- 旧 `knowledge_evidence` 中无法关联知识行的孤儿引用不再静默丢弃：保存到 `migration_anomalies`（`anomaly_type=orphan_knowledge_evidence`，含来源种类/ID/材料版本/原时间），供受限核对。
+- 启动仍由 `AppState` 数据目录 `flock` 独占；迁移自动在 `Store::open` 内执行。设计 §7.1 的一致备份、逐题核对清单、隔离副本演练仍属切换前运维步骤（代码不自动复制数据库/blobs）。
+
+### 29.2 知识身份、修订与三维状态（P0/P1 / T01–T06）
+
+- 新表：`knowledge_revisions`（不可变正文、性质/核验/生命周期、工程版本、材料范围、前版/替代双向关联、理由、操作者、轮次/运行）、`project_revisions`、`state_changes`；`knowledge_items` 增加 `head_revision` 与 `(problem_id, id)` 唯一索引；`knowledge_evidence` 改为绑定 `(problem_id, knowledge_id, knowledge_revision)`，唯一键包含来源种类、来源 ID、固定 `source_revision` 与关系（`supports/contradicts/context/provenance`）。
+- **两条损坏路径已切断**：删除 `sync_knowledge_from_lists_tx` 按缺项推断 `superseded` 的逻辑；旧版列表（缺失 `state_updates` 时）仅作为新增提议，不会使未出现的旧条目失效，也不会复活已撤回/已替代记录（命中历史失效记录返回 `knowledge_reactivation_required` 冲突）。旧版规范化去重（去标点/小写）已移除，只按同题、同性质、完全相同原文复用 ID；`1.2` 与 `12`、`Alpha!` 与 `alpha` 保持独立。
+- **`state_updates` 单一路径解释**：`validate.rs` 区分字段缺失 / 显式 `null` / 非空对象 / 空对象；显式 `null`、未知操作、列表字段 `null`、知识对象未知字段、`evidence_refs: null` 均整轮拒绝；对象存在（含 `{}`）时只执行显式操作，旧 `facts/assumptions/excluded` 完全忽略；缺失时走 add-only 兼容路径。
+- **整批校验与事务回滚**：重复撤回/替代目标、同一 ID 同时撤回与替代、目标不存在或非 active、替代新文本与现有 active/失效记录冲突、缺失/跨题/无效证据引用均在写入前或写入中报错并使整轮事务回滚；`add_facts` 的 `evidence_refs` 在写库时按同题解析并固定 `source_revision`（材料为 `v{version_no}:{sha256}`，报告为 `attempt_id` 等）；`source:/probe:/ref:` 等自由文本保留为 `unresolved/provenance`，不能独立支持核验。
+- **身份范围**：精确原文只在“同题 + 同性质 + 同工程修订 + 同固定材料范围”内复用；相同文本引用不同材料版本（V1/V2）或不同工程修订时创建新 ID，分别保留证据与生命周期。无材料引用的存量/新条目材料范围为 `unknown`（不当作 `project_only`）。
+- **补充证据**：完全相同的有效引用重复提交不产生新版本；新增有效引用写新修订并复制上一版完整证据集。
+- **人工核验**：新增 `POST /api/problems/{id}/knowledge/{knowledge_id}/verification`（`verify/dispute/refute`，要求 `expected_revision` 与至少一条可解析同题证据，幂等 request_id）。核验/争议/证伪均追加不可变修订，旧裁定可追溯；模型对已核验/争议/证伪条目的 `retract`/`supersede` 或补证均为 no-op/拒绝，不能改写人工裁定。
+- **证据关系分级**：材料/报告/消息/快照可作 `supports`；任务、指纹、候选、结论、决策运行等派生或判断对象只记为 `provenance`，不能单独作为人工核验依据。
+- 兼容投影 `problems.state_json` 每次只从当前工程修订、当前有效（`lifecycle=active` 且非 disputed/refuted）知识行生成，截断只影响输出，不再反向写状态；人工核验/争议也会在同一事务内重建投影（不必等到下一轮模型提交）。
+
+### 29.3 工程修订、控制与耐久历史（P1 / T08–T09、T12）
+
+- `project_revisions`：新题创建写第 1 版；`update_target` 写新版本并复制上一版其余字段，`previous_revision` 记录前版。`TargetUpdateRequest.expected_project_revision` 为必填前置条件：缺失返回 428 `precondition_required`，并发冲突返回 409 `stale_project_revision`；WebUI 已同步发送 `problem.target_revision`。`ProblemView` 同时提供同值逻辑别名 `project_revision`。
+- **变更分组**：同一事务内的工程修订/状态、控制状态/阻塞解除、创建题目/材料/共享权限、消息自动恢复/阻塞解除等多条 `state_changes` 共享同一 `change_set_id`，便于按原子动作解释历史。
+- `state_changes`（题目内 `change_seq` 单调、`change_set_id` 分组、独立于可裁剪 `events`）已记录：工程修订、知识新增/补证/撤回/替代/核验、材料版本与共享权限、候选决定、控制状态变化、阻塞开启/解除、快照有效性变化、启动恢复/收尾自动停止、迁移批次。`events` 保留策略只裁剪通知事件；测试验证 `event_retention=1` 时历史仍完整可查。
+- 阻塞语义：进入 `waiting_user` 写 `blocker_opened`（稳定 `blocker_id` + 原因码/说明/起点）；暂停隐藏当前等待原因但保留未解除阻塞；**等待中暂停后继续**在队列无新输入时恢复 `waiting_user` 与原原因，不启动模型轮次、不隐式重试；若有暂停期间新增的未处理消息/报告，继续会按原规则处理这些新输入（兼容既有 EC-16 语义）。**直接 `resume` 仍处于 `awaiting_user/missing_material/need_clarification` 的题目是 no-op**，不授予重试、不关闭条件；`resume` 预算/时间/模型错误类等待仍按既有 `retry_resume` 继续。消息触发自动恢复、材料补交、目标更正、快照恢复只按对应原因码关闭匹配的阻塞；`retry`/任务重试不关闭未决条件；停止/结束/重启等终态动作统一关闭。
+- 候选决定：`CandidateDecisionRequest.expected_status` 可选乐观并发校验（WebUI 已发送当前候选状态）；过期页面返回 409 `stale_candidate_decision`，幂等重放不重复写变更。
+- 只读接口：`GET /api/problems/{id}/history?after_change_seq=&limit=`（分页含 `total/returned/truncated/as_of_change_seq`）、`GET /api/problems/{id}/project-revisions`、`GET /api/problems/{id}/overview`（单读事务输出五问视图，含 `complete/partial/not_recorded` 覆盖状态、任务/尝试全量统计、结论依据、当前阻塞与最近控制变化、未解除阻塞/待确认候选/未核验假设/争议证伪；历史失败与已解除条件不计入当前阻塞）。
+
+### 29.4 访问边界与文件保护（P1 / T10–T11）
+
+- HTTP 中间件 `local_request_guard`：所有路由校验 `Host` 为回环（`localhost` / `127.0.0.1` / `::1`，兼容带端口与 IPv6 方括号，端口必须是 0–65535 数字，方括号后仅允许空或 `:port`），非回环/缺失/畸形返回 403（防 DNS rebinding / Host 伪造）；写请求校验 `Origin` 与 `Sec-Fetch-Site`，非本机或跨站浏览器写请求返回 403；无 `Origin` 的本地非浏览器客户端保持可用。
+- Unix 下数据目录 `0700`，`baton.db` / `-wal` / `-shm` 在打开、迁移及每次写事务提交后设为 `0600`（WAL/SHM 懒创建）。
+- 同内容同名材料重复上传不再隐式提升 `share_allowed`；被忽略的提升记录 `share_permission_promotion_ignored` 审计。初始上传显式 `allow_external=true` 仍记录 `share_permission_changed` 前后值。
+- `decide_candidate` 生产入口已覆盖并发前置条件与事务；候选/知识核验/控制/目标更新失败不会写入部分状态或伪成功变更。
+
+### 29.5 回归用例与验证结果
+
+- 新增 `store::state_v2_tests`（11 项）：legacy add-only 不失效缺失项、精确原文身份（`1.2/12`、大小写/标点不合并）、事务失败回滚修订/证据/投影/变更、材料版本/工程修订身份隔离与 `material_scope`、撤回/替代不复活及冲突整批失败、跨题/缺失证据引用拒绝、项目修订不可变复制与跨版本新 ID、迁移基线与证据绑定/孤儿证据异常清单、迁移中途失败回滚重试、未来版本只读拒绝写入、人工核验证据门槛（判断对象仅 provenance）与模型不可覆盖。
+- 新增 `workflow::validate::tests::state_updates_distinguishes_missing_empty_null_and_unknown`：缺失/空对象/null/未知操作/未知字段/null 列表边界。
+- 新增 `tests/state_v2.rs`（7 项，覆盖 T01/T02/T08–T12 端到端）：`state_updates` 边界与五问视图、项目修订 428/409 并发与历史抗事件裁剪、等待-暂停-继续/直接 resume no-op-停止阻塞生命周期与同事务 change_set、消息自动恢复的状态/阻塞审计、本地 Host/Origin 守卫与文件权限（含 WAL/SHM）/共享权限不扩大、候选过期状态拒绝与幂等、人工核验修订/投影即时更新与概述争议展示。
+- 既有 `tools_agent_guide` 测试更新为新的回环 Host 安全边界；`context_compression` 通过知识表 `rowid` 保持原文写入顺序（最新事实保留）。
+- 检查结果：
+  - `cargo fmt --all -- --check`：通过；
+  - `cargo clippy --all-targets -- -D warnings`：通过（0 warning）；
+  - `cargo test --no-fail-fast -- --test-threads=1`：**620 passed，0 failed**（458 lib + 162 集成）；
+  - `cargo run -- --demo`：PASS M1；
+  - `node --check web/app.js`：通过。
+
+### 29.6 已知边界与后续项
+
+- **单机单用户权限模型**：本轮建立了回环 Host、Origin/Sec-Fetch-Site 与文件权限边界；尚未引入多用户账号/会话令牌与逐题目/逐对象 ACL，也尚未对受限知识/证据计数做按读者过滤（当前设计面向本机单用户）。开放多用户或远程访问前需补齐。
+- **等待中直接“继续”的兼容行为**：`awaiting_user/missing_material/need_clarification` 已改为保持 `waiting_user` 的 no-op；预算/时间/模型错误类等待仍保留既有 `retry_resume` 语义（与 EC-04/EC-16/EC-18 验收一致）。设计 §3.2 中“所有等待都仅显式 retry 才授予重试”的更严格统一语义仍受既有产品验收约束。
+- **模型侧 expected_revision**：人工核验强制 `expected_revision`；模型 `state_updates` 的 retract/supersede 没有逐条 `expected_revision` 字段（靠事务内重读、同事务原子提交与人工裁定保护约束）。若后续开放非模型调用直接改知识，需要补齐该前置条件。
+- **未建表项**：`open_issues`、`task_rationales` 按设计暂缓；当前概述的“为什么这样做”返回已保存结论与证据（`partial`，任务级理由标注未记录）。
+- **迁移运维**：自动迁移仅保证单事务与失败回滚；设计 §7.1 要求的停写确认、SQLite 一致备份、逐题核对清单与隔离副本演练仍需在真实旧库切换前按运维步骤执行并留档。
+- **证据读取时复核**：写入时已校验同题归属并固定 `source_revision`（材料摘要/报告 attempt 等）；读取时对 `valid/missing/stale/forbidden` 的逐项重算、原件丢失后的失效记录追加与受限对象“不泄露存在性”的展示过滤尚未实现。
+- **显式重新考虑**：普通新增/替代不能复活历史失效知识；设计 §4.3 的“授权人显式重新考虑并创建关联原记录的新 ID”流程尚未提供 API/UI（当前需人工新建条目后由后续版本扩展）。
+- **输出脱敏与字段白名单**：`state_changes` / 历史接口当前保存并返回理由文本、证据引用与操作者信息；本机单用户下可读，但设计 §5.2 要求的受限理由分级、错误/SSE/摘要字段白名单与现存 `events`/`report_digests` 敏感内容全量核查尚未完成。
+- **未做真实浏览器验证**：WebUI 新增修订号/核验/性质/材料范围展示与目标版本发送仅通过 `node --check`，未做 Playwright 截图验证。

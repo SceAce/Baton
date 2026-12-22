@@ -20,7 +20,7 @@ use crate::llm::{
     RouterError, RouterErrorKind,
 };
 use crate::privacy::sanitize_text;
-use crate::tools::ToolManager;
+use crate::tools::{ToolAvailability, ToolManager, ToolRouteContext};
 use crate::types::{DecisionContext, ModelUsage, PlanResult, PlannerMode, SharePolicy};
 use async_trait::async_trait;
 use serde_json::{json, Map, Value};
@@ -83,6 +83,8 @@ facts、assumptions、excluded 的每一项都必须是非空字符串。不得�
 - 根路径、帮助文档或页面已列出的端点不要再猜测并派发变体探测；先基于已有报告推理。
 - 已拿到足以推导的块表、轨迹或编码结果时，直接在本轮推理并派发一次验证/提交任务，不要继续无目的探测。
 - 每轮只派发推进解题所必需的最少任务；没有新依据不重复派发同一目标；已有任务运行中或已有结果时优先等待与复用。
+- 需要确认报告、任务日志、快照文件或任务台账细节时，优先使用内置工具 read_evidence 作为任务 kind（不是 shell 命令）：tasks 中输出 {"kind":"read_evidence","title":"...","input":{"kind":"report|task_log|snapshot_file|task_ledger","id":"报告ID或任务ID","path":"快照内相对路径","offset":0,"max_chars":4000}}；task_log 的 id 可为 report_id 或 task_id。长日志/补丁不要用多条 shell 命令反复 sed/awk 截取，直接用 read_evidence(kind=task_log, offset=起始行, max_chars 最大 20000) 一次读取所需范围。
+- 题目材料的副本已放在本次 shell/inspect 任务的工作区根目录，文件名就是 materials[].filename；shell 任务直接使用相对文件名（例如 `unzip Babyv8*.zip -d work`），不要用 `find /` 全盘搜索或访问宿主路径。
 - 需要外部知识或深度推理时，按工具清单使用 search / fingerprint / dialogue，并先检查上下文中的 fingerprints（包括自动生成的 report 指纹）与 sources 是否已有线索，避免无依据重复检索。
 
 七、决策提示
@@ -91,6 +93,15 @@ facts、assumptions、excluded 的每一项都必须是非空字符串。不得�
 - 若报告失败，说明失败任务与原因；除非用户明确重试或存在新依据，否则不要自动重试。
 - 若用户明确要求重做或重新分析，可重新派发必要的分析任务，并说明将创建新的运行。
 - 若需要用户补充材料或澄清目标，tasks 置空并给出 waiting。
+
+八、结构化状态更新（Plan Schema v2，可选但推荐）
+- 上下文中的 knowledge 是规范化知识条目（id/kind/nature/verification/lifecycle/revision/text/confidence/evidence_refs/verify_by/supersedes/superseded_by/material_scope），仅 lifecycle=active 的条目有效；state 是兼容摘要。verification 为 verified/disputed/refuted 的条目是人工裁定，模型不得撤回或替代。
+- 可在输出中增加 state_updates 对象，字段均可选：add_facts、add_assumptions、add_excluded（每项 {"text","evidence_refs":["report:<id>","task:<id>","fingerprint:<id>","material:<id>","message:<id>"],"confidence":"high|medium|low","verify_by":"可选"}）、retract（条目 id 数组）、supersede（[{"old":"条目id","new":{...}}]）。
+- state_updates 存在时只执行其中显式操作，facts/assumptions/excluded 旧数组会被忽略；若本轮不修改知识，请省略 state_updates 或使用 {}（不要输出 null、未知字段或 null 列表）。省略 state_updates 时旧数组仅作为新增提议，不会使未出现的旧知识失效。
+- add_facts 的每一项必须提供至少一个 evidence_refs，且引用必须存在于本题（report/task/fingerprint/material/message/candidate/conclusion/run 的 id，同题归属），跨题或不存在会让整轮失败。原文相同且仍生效的条目会复用 id；不要用标点/大小写变形规避去重。
+- 不确定的内容写 assumption 并给出 verify_by；已排除内容写 excluded。已撤回或已替代的原文不能用普通新增重新加回，也不能在同一批次同时撤回与替代；旧条目用 retract/supersede 保留历史，不要试图物理删除证据。
+- 输出仍必须包含 facts、assumptions、excluded 字段，且它们必须是字符串数组（不要放对象）；使用 state_updates 时可将它们留空数组或写与 state_updates 一致的简短摘要。
+- 任务应尽量引用已有 knowledge 条目 id 或报告/任务 id 作为依据；不要重复派发已有结果的任务。
 "#;
 
 /// Render the system prompt with the built-in ToolsManager catalog injected.
@@ -105,12 +116,76 @@ pub fn system_prompt_with_tools(tools: &ToolManager) -> String {
     SYSTEM_PROMPT.replace("{tool_catalog}", tools.prompt_catalog().trim_end())
 }
 
+/// Render the system prompt with a per-round availability-aware routing table.
+pub fn system_prompt_with_route_table(
+    tools: &ToolManager,
+    availability: &ToolAvailability,
+    context: &ToolRouteContext,
+) -> String {
+    let route = tools.route_table(availability, context);
+    SYSTEM_PROMPT.replace("{tool_catalog}", route.render_prompt().trim_end())
+}
+
+/// Build a bounded routing query from the current decision context. Only tool
+/// names and availability reach the prompt; this text is used locally to rank
+/// custom tools and never sent as a separate request.
+fn route_context_from_decision(ctx: &DecisionContext) -> ToolRouteContext {
+    fn push(out: &mut String, label: &str, text: &str, max_chars: usize) {
+        let text = text.trim();
+        if text.is_empty() {
+            return;
+        }
+        if !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(label);
+        out.push_str(&crate::util::truncate_chars(text, max_chars));
+    }
+
+    let mut query = String::new();
+    push(&mut query, "target: ", &ctx.title, 500);
+    push(&mut query, "goal: ", &ctx.target, 2_500);
+    for material in &ctx.materials {
+        push(
+            &mut query,
+            "material: ",
+            &format!("{} ({})", material.filename, material.kind.as_str()),
+            300,
+        );
+    }
+    for report in ctx.new_reports.iter().take(6) {
+        push(&mut query, "report: ", &report.summary, 800);
+        for entry in report.known.iter().take(8) {
+            push(&mut query, "known: ", entry, 400);
+        }
+        for entry in report.unknown.iter().take(6) {
+            push(&mut query, "unknown: ", entry, 300);
+        }
+    }
+    for report in ctx.recent_reports.iter().take(4) {
+        push(&mut query, "recent: ", &report.summary, 500);
+    }
+    for message in ctx.new_messages.iter().take(5) {
+        push(&mut query, "message: ", &message.content, 1_000);
+    }
+    for assumption in ctx.state.assumptions.iter().take(10) {
+        push(&mut query, "assumption: ", assumption, 250);
+    }
+    ToolRouteContext {
+        query: crate::util::truncate_chars(&query, 12_000),
+        has_materials: !ctx.materials.is_empty(),
+    }
+}
+
 /// OpenAI-compatible planner configured from [`WorkflowConfig`].
 pub struct LlmPlanner {
     config: WorkflowConfig,
     router: Arc<ModelRouter>,
     share_policy: SharePolicy,
     tools: ToolManager,
+    /// Configured when built from an `AppConfig`; enables availability-aware
+    /// routing and rejection of plans that use unavailable external tools.
+    tool_availability: Option<ToolAvailability>,
 }
 
 impl LlmPlanner {
@@ -128,12 +203,19 @@ impl LlmPlanner {
             router,
             share_policy: SharePolicy::default(),
             tools: ToolManager::builtin(),
+            tool_availability: None,
         }
     }
 
     /// Attach a ToolsManager catalog (dynamic custom/disabled tools).
     pub fn with_tools(mut self, tools: ToolManager) -> Self {
         self.tools = tools;
+        self
+    }
+
+    /// Attach runtime tool availability derived from the effective config.
+    pub fn with_tool_availability(mut self, availability: ToolAvailability) -> Self {
+        self.tool_availability = Some(availability);
         self
     }
 
@@ -226,7 +308,13 @@ impl Planner for LlmPlanner {
     async fn decide(&self, ctx: &DecisionContext) -> Result<PlanResult, PlannerError> {
         let (_base_url, _model) = self.require_real_config()?;
         let user_content = self.build_user_content(ctx);
-        let system_prompt = system_prompt_with_tools(&self.tools);
+        let system_prompt = match &self.tool_availability {
+            Some(availability) => {
+                let route_context = route_context_from_decision(ctx);
+                system_prompt_with_route_table(&self.tools, availability, &route_context)
+            }
+            None => system_prompt_with_tools(&self.tools),
+        };
         let options = ChatOptions {
             system: &system_prompt,
             user: &user_content,
@@ -409,6 +497,7 @@ const USER_CONTENT_CHARS_PER_TOKEN: u64 = 1;
 const COMPRESS_RECENT_REPORTS_MAX: usize = 1;
 const COMPRESS_RECENT_CONCLUSIONS_MAX: usize = 1;
 const COMPRESS_CANDIDATES_MAX: usize = 50;
+const COMPRESS_KNOWLEDGE_MAX: usize = 40;
 const COMPRESS_FINGERPRINTS_MAX: usize = 8;
 const COMPRESS_CONFLICTS_MAX: usize = 3;
 const COMPRESS_SOURCES_MAX: usize = 8;
@@ -599,6 +688,17 @@ fn compress_user_payload(payload: &mut Value) {
                     false,
                 );
             }
+        }
+    }
+    if let Some(Value::Array(items)) = context.get_mut("knowledge") {
+        keep_last_items(items, COMPRESS_KNOWLEDGE_MAX);
+        for item in items {
+            let Some(object) = item.as_object_mut() else {
+                continue;
+            };
+            clip_object_string(object, "text", 400);
+            clip_object_string(object, "verify_by", 200);
+            clip_array_items(object, "evidence_refs", 8, 160);
         }
     }
     if let Some(Value::Array(conclusions)) = context.get_mut("recent_conclusions") {

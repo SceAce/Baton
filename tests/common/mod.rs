@@ -270,6 +270,7 @@ impl Planner for ScriptedPlanner {
 
 pub fn empty_plan() -> PlanOutput {
     PlanOutput {
+        state_updates: None,
         facts: Vec::new(),
         assumptions: Vec::new(),
         excluded: Vec::new(),
@@ -302,6 +303,7 @@ pub fn plan_result_with_cost(output: PlanOutput, cost_usd: f64) -> PlanResult {
 
 pub fn plan_with_tasks(tasks: Vec<TaskSpec>) -> PlanOutput {
     PlanOutput {
+        state_updates: None,
         tasks,
         ..empty_plan()
     }
@@ -309,6 +311,7 @@ pub fn plan_with_tasks(tasks: Vec<TaskSpec>) -> PlanOutput {
 
 pub fn plan_tasks_conclusion(tasks: Vec<TaskSpec>, conclusion: &str, facts: &[&str]) -> PlanOutput {
     PlanOutput {
+        state_updates: None,
         facts: facts.iter().map(|s| s.to_string()).collect(),
         assumptions: Vec::new(),
         excluded: Vec::new(),
@@ -324,6 +327,7 @@ pub fn plan_conclusion(conclusion: &str, facts: &[&str]) -> PlanOutput {
 
 pub fn plan_waiting(code: &str, message: &str) -> PlanOutput {
     PlanOutput {
+        state_updates: None,
         waiting: Some(WaitingHint {
             code: code.to_string(),
             message: message.to_string(),
@@ -1432,10 +1436,12 @@ impl TestApp {
     }
 
     pub async fn set_target(&self, problem_id: &str, target: &str) -> ProblemState {
+        let current = self.get_state(problem_id).await;
         let req = TargetUpdateRequest {
             request_id: None,
             target: target.to_string(),
             force_redo: false,
+            expected_project_revision: Some(current.problem.target_revision),
         };
         let (status, value) = self
             .post_json_raw(&format!("/api/problems/{problem_id}/target"), &req)
@@ -1460,6 +1466,7 @@ impl TestApp {
             request_id: None,
             action: action.to_string(),
             note: note.map(|s| s.to_string()),
+            expected_status: None,
         };
         self.post_json_raw(
             &format!("/api/problems/{problem_id}/candidates/{candidate_id}/decision"),

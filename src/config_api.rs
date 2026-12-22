@@ -78,8 +78,16 @@ pub struct ConfigView {
     pub roles: RolesView,
     pub search: SearchView,
     pub fingerprint: FingerprintView,
+    pub probe: ProbeView,
     pub limits: LimitsView,
     pub server: ServerView,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct ProbeView {
+    pub enabled: bool,
+    pub max_input_chars: usize,
+    pub timeout_secs: u64,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -141,6 +149,7 @@ pub struct FingerprintView {
     pub min_score: f64,
     pub max_candidates: usize,
     pub timeout_secs: u64,
+    pub fusion: bool,
     pub base_url: Option<String>,
     pub model: Option<String>,
     pub api_key_env: Option<String>,
@@ -235,6 +244,11 @@ pub(crate) fn build_view(cfg: &AppConfig, restart_required: bool) -> ConfigView 
         need_content: cfg.search.need_content,
     };
     let fingerprint = fingerprint_view(cfg, &router);
+    let probe = ProbeView {
+        enabled: cfg.probe.enabled,
+        max_input_chars: cfg.probe.max_input_chars,
+        timeout_secs: cfg.probe.timeout_secs,
+    };
     let limits = LimitsView {
         max_workers: cfg.max_workers,
         max_upload_bytes: cfg.max_upload_bytes,
@@ -263,6 +277,7 @@ pub(crate) fn build_view(cfg: &AppConfig, restart_required: bool) -> ConfigView 
         roles,
         search,
         fingerprint,
+        probe,
         limits,
         server,
     }
@@ -311,6 +326,7 @@ fn fingerprint_view(cfg: &AppConfig, router: &ModelRouter) -> FingerprintView {
         min_score: cfg.fingerprint.min_score,
         max_candidates: cfg.fingerprint.max_candidates,
         timeout_secs: cfg.fingerprint.timeout_secs,
+        fusion: cfg.fingerprint.fusion,
         base_url,
         model,
         api_key_env,
@@ -341,6 +357,15 @@ pub struct ConfigUpdate {
     pub roles: Option<BTreeMap<String, Option<String>>>,
     pub search: Option<SearchInput>,
     pub fingerprint: Option<FingerprintInput>,
+    pub probe: Option<ProbeInput>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(default)]
+pub struct ProbeInput {
+    enabled: Option<bool>,
+    max_input_chars: Option<usize>,
+    timeout_secs: Option<u64>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -428,6 +453,7 @@ pub struct FingerprintInput {
     min_score: Option<f64>,
     max_candidates: Option<usize>,
     timeout_secs: Option<u64>,
+    fusion: Option<bool>,
     #[serde(default, deserialize_with = "double_option")]
     base_url: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
@@ -855,6 +881,9 @@ pub(crate) fn build_updated_config(
             }
             next.fingerprint.timeout_secs = timeout;
         }
+        if let Some(fusion) = fp.fusion {
+            next.fingerprint.fusion = fusion;
+        }
         if let Some(value) = fp.base_url {
             next.fingerprint.base_url = value.and_then(trim_to_option);
         }
@@ -870,6 +899,18 @@ pub(crate) fn build_updated_config(
         );
         next.fingerprint.api_key = api_key;
         next.fingerprint.api_key_env = api_key_env;
+    }
+
+    if let Some(probe) = update.probe {
+        if let Some(enabled) = probe.enabled {
+            next.probe.enabled = enabled;
+        }
+        if let Some(max_input_chars) = probe.max_input_chars {
+            next.probe.max_input_chars = max_input_chars;
+        }
+        if let Some(timeout_secs) = probe.timeout_secs {
+            next.probe.timeout_secs = timeout_secs;
+        }
     }
 
     validate_updated_config(&next)?;
@@ -980,6 +1021,7 @@ pub(crate) fn validate_updated_config(cfg: &AppConfig) -> Result<(), String> {
     if cfg.fingerprint.timeout_secs == 0 {
         return Err("fingerprint.timeout_secs 必须大于 0".to_string());
     }
+    crate::config::validate_probe_config(&cfg.probe)?;
     Ok(())
 }
 
@@ -1286,6 +1328,10 @@ fn serialize_config_toml(existing: Option<&str>, cfg: &AppConfig) -> Result<Stri
             "timeout_secs".to_string(),
             toml_int(cfg.fingerprint.timeout_secs),
         );
+        section.insert(
+            "fusion".to_string(),
+            toml::Value::Boolean(cfg.fingerprint.fusion),
+        );
         insert_opt_string(
             &mut section,
             "base_url",
@@ -1299,6 +1345,67 @@ fn serialize_config_toml(existing: Option<&str>, cfg: &AppConfig) -> Result<Stri
             cfg.fingerprint.api_key_env.as_deref(),
         );
         root.insert("fingerprint".to_string(), toml::Value::Table(section));
+    }
+
+    // [embedding_service]
+    {
+        let mut section = take_section(&mut root, "embedding_service");
+        section.insert(
+            "auto_start".to_string(),
+            toml::Value::Boolean(cfg.embedding_service.auto_start),
+        );
+        insert_opt_string(
+            &mut section,
+            "python",
+            cfg.embedding_service
+                .python
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .as_deref(),
+        );
+        insert_string(
+            &mut section,
+            "script",
+            &cfg.embedding_service.script.display().to_string(),
+        );
+        insert_opt_string(
+            &mut section,
+            "model",
+            cfg.embedding_service
+                .model
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .as_deref(),
+        );
+        section.insert(
+            "startup_timeout_secs".to_string(),
+            toml_int(cfg.embedding_service.startup_timeout_secs),
+        );
+        insert_opt_string(
+            &mut section,
+            "log_path",
+            cfg.embedding_service
+                .log_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .as_deref(),
+        );
+        root.insert("embedding_service".to_string(), toml::Value::Table(section));
+    }
+
+    // [probe]
+    {
+        let mut section = take_section(&mut root, "probe");
+        section.insert(
+            "enabled".to_string(),
+            toml::Value::Boolean(cfg.probe.enabled),
+        );
+        section.insert(
+            "max_input_chars".to_string(),
+            toml_int(cfg.probe.max_input_chars as u64),
+        );
+        section.insert("timeout_secs".to_string(), toml_int(cfg.probe.timeout_secs));
+        root.insert("probe".to_string(), toml::Value::Table(section));
     }
 
     // [dialogue]
@@ -1380,6 +1487,11 @@ fn apply_hot_reload(state: &Arc<AppState>, cfg: &AppConfig) {
             (*state.tools).clone(),
         ));
     }
+    state.executor.set_live_config(cfg);
+    let state_for_embedding = state.clone();
+    tokio::spawn(async move {
+        state_for_embedding.ensure_embedding_service().await;
+    });
     state.executor.search.reconfigure(cfg.search.clone());
     state
         .fingerprint

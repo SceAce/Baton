@@ -116,6 +116,7 @@ async fn main() {
     let dialogue_mode = config.dialogue.mode_label();
     match AppState::start(config.clone(), None).await {
         Ok(state) => {
+            state.ensure_embedding_service().await;
             let app = http::router(state.clone());
             let listener = match tokio::net::TcpListener::bind(&config.bind).await {
                 Ok(l) => l,
@@ -126,7 +127,8 @@ async fn main() {
             };
             let addr = listener
                 .local_addr()
-                .unwrap_or_else(|_| config.bind.parse().unwrap());
+                .map(|addr| addr.to_string())
+                .unwrap_or_else(|_| config.bind.clone());
             println!("Baton V1 已启动：http://{addr}");
             println!("数据目录：{}", config.data_dir.display());
             println!("配置文件：{}", config.config_file_path().display());

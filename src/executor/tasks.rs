@@ -17,6 +17,7 @@ use crate::dialogue::DialogueService;
 use crate::fingerprint::FingerprintService;
 use crate::llm::{ChatOptions, EndpointStyle, ModelRouter, Role, RouterErrorKind};
 use crate::privacy;
+use crate::probe::{self, MaterialProbeRequest, RemoteProbeRequest};
 use crate::search::SearchService;
 use crate::store::{AttemptExecutionContext, Store};
 use crate::tools::mcp::{self, McpError};
@@ -32,7 +33,8 @@ use crate::util::{new_id, now_rfc3339, sha256_hex, truncate_chars};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs;
-use std::path::Path;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
@@ -177,6 +179,9 @@ pub(crate) async fn execute_task(tc: &mut TaskExec<'_>) -> TaskOutcome {
         TaskKind::Search => search_task(tc).await,
         TaskKind::Fingerprint => fingerprint_task(tc).await,
         TaskKind::Dialogue => dialogue_task(tc).await,
+        TaskKind::ModelProbe => model_probe_task(tc).await,
+        TaskKind::RemoteProbe => remote_probe_task(tc).await,
+        TaskKind::ReadEvidence => read_evidence_task(tc).await,
         TaskKind::Custom => custom_tool_task(tc, &tool).await,
     };
     if tc.cancel.is_cancelled() && outcome.status != ReportStatus::Cancelled {
@@ -534,6 +539,7 @@ fn output_known_entry(label: &str, captured: &shell::Captured) -> Option<String>
     if summary_truncated {
         entry.push_str("，摘要仅前 2000 字符");
     }
+    entry.push_str("，完整输出见 task_log（read_evidence kind=task_log + offset 分段读取）");
     entry.push('）');
     Some(entry)
 }
@@ -1756,6 +1762,159 @@ pub(crate) fn map_fingerprint_results_with_policy(
     out
 }
 
+fn fingerprint_text_candidate_entries(
+    result: &FingerprintResult,
+    policy: &SharePolicy,
+) -> Vec<String> {
+    result
+        .candidates
+        .iter()
+        .enumerate()
+        .map(|(idx, candidate)| {
+            format!(
+                "文本指纹候选 {}：kb_id={}；title={}；score={:.4}；source={}；matched_fields={}",
+                idx + 1,
+                clean_sanitized(policy, &candidate.kb_id, 120),
+                clean_sanitized(policy, &candidate.title, 200),
+                candidate.score,
+                clean_sanitized(policy, &candidate.source, 300),
+                clean_sanitized(policy, &candidate.matched_fields.join(","), 120)
+            )
+        })
+        .collect()
+}
+
+fn map_fingerprint_text_result(
+    result: &FingerprintResult,
+    record_error: Option<&str>,
+    policy: &SharePolicy,
+) -> TaskOutcome {
+    let mut out = TaskOutcome {
+        external_calls: result.external_calls,
+        usage: result.usage.clone(),
+        ..TaskOutcome::empty()
+    };
+    let known = fingerprint_text_candidate_entries(result, policy);
+    let mut failures: Vec<String> = Vec::new();
+    if result.status.is_failure() {
+        let safe_error = result
+            .error
+            .as_deref()
+            .map(|error| clean_sanitized(policy, error, 500))
+            .unwrap_or_else(|| result.status.as_str().to_string());
+        failures.push(format!("文本指纹匹配失败（{}）", safe_error));
+    }
+    if let Some(error) = record_error {
+        failures.push(format!(
+            "记录指纹结果失败：{}",
+            clean_sanitized(policy, error, 500)
+        ));
+    }
+    if !failures.is_empty() {
+        out.status = ReportStatus::Failed;
+        out.summary = format!(
+            "文本指纹匹配未完成：{}；保留 {} 条候选。",
+            failures.join("；"),
+            known.len()
+        );
+        out.known = known;
+        out.error = Some(failures.join("；"));
+        return out;
+    }
+    out.status = ReportStatus::Completed;
+    match result.status {
+        ModuleStatus::Ok => {
+            out.known = known;
+            out.summary = format!(
+                "文本指纹匹配完成：返回 {} 条候选。",
+                result.candidates.len()
+            );
+        }
+        ModuleStatus::NoMatch => {
+            out.known = vec!["无匹配结果".to_string()];
+            out.summary = "文本指纹匹配完成：未命中本地知识库。".to_string();
+        }
+        _ => {}
+    }
+    out
+}
+
+async fn fingerprint_text_task(tc: &mut TaskExec<'_>, query: String) -> TaskOutcome {
+    let policy = tc.ctx.policy.clone();
+    tc.log.line(&format!(
+        "[fingerprint] 文本查询：{}",
+        clean_sanitized(&policy, &query, 400)
+    ));
+    if tc.fingerprint.uses_external_backend() && budget_cost_reached(tc, 0.0).await {
+        let err = "预算已达上限，未发起新的指纹嵌入调用";
+        tc.log.line(&format!("[fingerprint] 失败：{err}"));
+        return failed("文本指纹匹配失败：预算已达上限。", err);
+    }
+    let result = tokio::select! {
+        biased;
+        _ = tc.cancel.cancelled() => {
+            let mut out = cancelled(
+                "任务已取消，文本指纹匹配未完成。".to_string(),
+                "任务已取消",
+            );
+            out.external_calls = 1;
+            tc.log.line("[fingerprint] 运行已取消，文本指纹匹配请求未完成。");
+            return out;
+        }
+        result = tc.fingerprint.match_text(&query, &policy) => result,
+    };
+    tc.log.line(&format!(
+        "[fingerprint] 文本查询：状态={}，后端={}，候选数={}，耗时={} ms",
+        result.status.as_str(),
+        clean_one_line(&result.backend, 80),
+        result.candidates.len(),
+        result.duration_ms
+    ));
+    for (idx, candidate) in result.candidates.iter().enumerate() {
+        let title = clean_one_line(&privacy::sanitize_text(&policy, &candidate.title), 200);
+        tc.log.line(&format!(
+            "[fingerprint] 文本候选 {}：kb_id={}；title={}；score={:.4}",
+            idx + 1,
+            clean_one_line(&candidate.kb_id, 120),
+            title,
+            candidate.score
+        ));
+    }
+    if let Some(error) = &result.error {
+        tc.log.line(&format!(
+            "[fingerprint] 文本查询模块信息（脱敏）：{}",
+            clean_sanitized(&policy, error, 300)
+        ));
+    }
+
+    let view = FingerprintView {
+        id: new_id("fpr"),
+        problem_id: tc.ctx.problem.id.clone(),
+        material_id: None,
+        kind: "task".to_string(),
+        task_id: Some(tc.ctx.task.id.clone()),
+        attempt_id: Some(tc.ctx.attempt.id.clone()),
+        status: result.status,
+        backend: result.backend.clone(),
+        candidates: result.candidates.clone(),
+        error: result.error.clone(),
+        created_at: now_rfc3339(),
+    };
+    let record_error = tc
+        .store
+        .add_fingerprint(&view)
+        .await
+        .err()
+        .map(|err| err.message);
+
+    let out = map_fingerprint_text_result(&result, record_error.as_deref(), &policy);
+    tc.log.line(&format!(
+        "[fingerprint] 完成摘要：{}",
+        truncate_chars(&out.summary, 400)
+    ));
+    out
+}
+
 fn select_fingerprint_targets(tc: &TaskExec<'_>) -> Result<Vec<MaterialView>, String> {
     let input = &tc.ctx.task.input;
     let mut targets: Vec<MaterialView> = Vec::new();
@@ -1843,6 +2002,18 @@ fn select_fingerprint_targets(tc: &TaskExec<'_>) -> Result<Vec<MaterialView>, St
 }
 
 async fn fingerprint_task(tc: &mut TaskExec<'_>) -> TaskOutcome {
+    if let Some(query) = tc
+        .ctx
+        .task
+        .input
+        .get("query")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|query| !query.is_empty())
+        .map(str::to_string)
+    {
+        return fingerprint_text_task(tc, query).await;
+    }
     let targets = match select_fingerprint_targets(tc) {
         Ok(targets) => targets,
         Err(err) => {
@@ -2038,6 +2209,1175 @@ async fn fingerprint_task(tc: &mut TaskExec<'_>) -> TaskOutcome {
             truncate_chars(&privacy::sanitize_text(&policy, error), 500)
         ));
     }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// model_probe
+// ---------------------------------------------------------------------------
+
+fn probe_router<'a>(tc: &TaskExec<'a>) -> Result<&'a ModelRouter, String> {
+    if matches!(tc.config.workflow.mode, PlannerMode::Mock) || tc.config.mock_override {
+        return Err("Mock 模式不调用 Probe 模型".to_string());
+    }
+    let Some(router) = tc.exploration_router else {
+        return Err("Probe 模型未配置：缺少可用的模型路由".to_string());
+    };
+    router
+        .resolve_role(Role::Exploration)
+        .map_err(|_| "Probe 模型未配置：缺少 exploration 角色或模型".to_string())?;
+    Ok(router)
+}
+
+fn push_analysis_entries(
+    known: &mut Vec<String>,
+    policy: &SharePolicy,
+    label: &str,
+    analysis: &probe::ProbeAnalysis,
+) {
+    known.push(format!(
+        "{label}摘要：{}",
+        clean_sanitized(policy, &analysis.summary, 800)
+    ));
+    for (idx, observation) in analysis.observations.iter().enumerate() {
+        known.push(format!(
+            "{label}观察 {}（evidence={}；confidence={}）：{}",
+            idx + 1,
+            clean_sanitized(policy, &observation.evidence, 60),
+            clean_sanitized(policy, &observation.confidence, 20),
+            clean_sanitized(policy, &observation.text, 400)
+        ));
+    }
+    for (idx, focus) in analysis.suggested_focus.iter().enumerate() {
+        known.push(format!(
+            "{label}建议关注 {}：{}",
+            idx + 1,
+            clean_sanitized(policy, focus, 300)
+        ));
+    }
+    for (idx, query) in analysis.knowledge_queries.iter().enumerate() {
+        known.push(format!(
+            "{label}知识查询 {}：{}",
+            idx + 1,
+            clean_sanitized(policy, query, 300)
+        ));
+    }
+    if let Some(notes) = &analysis.remote_notes {
+        known.push(format!(
+            "{label}远程说明：{}",
+            clean_sanitized(policy, notes, 1000)
+        ));
+    }
+    if !analysis.fingerprint_text.trim().is_empty() {
+        known.push(format!(
+            "{label}指纹文本：{}",
+            clean_sanitized(policy, &analysis.fingerprint_text, 1200)
+        ));
+    }
+}
+
+fn analysis_query_text(analysis: &probe::ProbeAnalysis) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !analysis.fingerprint_text.trim().is_empty() {
+        parts.push(analysis.fingerprint_text.trim().to_string());
+    }
+    for query in &analysis.knowledge_queries {
+        if !query.trim().is_empty() {
+            parts.push(query.trim().to_string());
+        }
+    }
+    truncate_chars(&parts.join("\n"), 8000)
+}
+
+async fn model_probe_task(tc: &mut TaskExec<'_>) -> TaskOutcome {
+    let policy = tc.ctx.policy.clone();
+    if !tc.config.probe.enabled {
+        let err = "模型 Probe 未启用（配置 [probe] enabled = true 后生效）";
+        tc.log.line(&format!("[model_probe] 失败：{err}"));
+        return failed("模型 Probe 失败：未启用。", err);
+    }
+    let router = match probe_router(tc) {
+        Ok(router) => router,
+        Err(err) => {
+            tc.log.line(&format!("[model_probe] 失败：{err}"));
+            return failed("模型 Probe 失败：模型未配置。", err);
+        }
+    };
+    let focus = tc
+        .ctx
+        .task
+        .input
+        .get("focus")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let targets = match select_fingerprint_targets(tc) {
+        Ok(targets) => targets,
+        Err(err) => {
+            tc.log.line(&format!("[model_probe] 失败：{err}"));
+            return failed("模型 Probe 失败：没有可分析的材料。", err);
+        }
+    };
+
+    let mut known: Vec<String> = Vec::new();
+    let mut unknown_notes: Vec<String> = Vec::new();
+    let mut failures: Vec<String> = Vec::new();
+    let mut merged_usage: Option<ModelUsage> = None;
+    let mut external_calls = 0u64;
+    let mut analyzed = 0usize;
+    let mut observation_count = 0usize;
+    let mut candidate_count = 0usize;
+    let mut accumulated_cost = 0.0f64;
+    let mut budget_blocked: Option<String> = None;
+
+    for material in &targets {
+        if budget_cost_reached(tc, accumulated_cost).await {
+            let message = "预算已达上限，未发起新的 Probe 模型调用".to_string();
+            tc.log.line(&format!("[model_probe] {message}"));
+            budget_blocked = Some(message);
+            break;
+        }
+        if tc.cancel.is_cancelled() {
+            let mut out = cancelled("模型 Probe 已取消。", "任务已取消");
+            out.known = known;
+            out.unknown = unknown_notes;
+            out.external_calls = external_calls;
+            out.usage = merged_usage;
+            return out;
+        }
+        let (local_text, text_note) = match prepare::read_material_text(
+            tc.store,
+            &tc.paths.workspace_abs,
+            material,
+            prepare::FINGERPRINT_LOCAL_TEXT_BYTES,
+        ) {
+            Ok(Some(text)) => (Some(text), None),
+            Ok(None) => (
+                None,
+                Some(format!(
+                    "材料 {} 不是有效的 UTF-8 文本，仅使用元数据做模型 Probe",
+                    material.filename
+                )),
+            ),
+            Err(err) => (
+                None,
+                Some(format!(
+                    "无法读取材料 {} 的本地文本，仅使用元数据做模型 Probe：{err}",
+                    material.filename
+                )),
+            ),
+        };
+        if let Some(note) = &text_note {
+            tc.log.line(&format!("[model_probe] 提示：{note}"));
+        }
+        let excerpt = if material.share_allowed {
+            local_text.as_deref()
+        } else {
+            if local_text.is_some() {
+                unknown_notes.push(format!(
+                    "材料 {} 未允许外发，模型 Probe 仅使用元数据与 Probe 字段",
+                    material.filename
+                ));
+            }
+            None
+        };
+        let request = MaterialProbeRequest {
+            goal: &tc.ctx.problem.target,
+            filename: &material.filename,
+            kind: material.kind,
+            mime: &material.mime,
+            size: material.size,
+            probe: &material.probe,
+            excerpt,
+            focus: focus.as_deref(),
+            policy: &policy,
+        };
+        let result = tokio::select! {
+            biased;
+            _ = tc.cancel.cancelled() => {
+                let mut out = cancelled("模型 Probe 已取消。", "任务已取消");
+                out.known = known;
+                out.unknown = unknown_notes;
+                out.external_calls = external_calls;
+                out.usage = merged_usage;
+                return out;
+            }
+            result = probe::analyze_material(&tc.config.probe, router, &request) => result,
+        };
+        tc.log.line(&format!(
+            "[model_probe] 材料 {}：状态={}，外部调用={}，耗时={} ms",
+            material.filename,
+            result.status.as_str(),
+            result.external_calls,
+            result.duration_ms
+        ));
+        external_calls = external_calls.saturating_add(result.external_calls);
+        accumulated_cost += usage_cost(&result.usage);
+        merge_optional_usage(&mut merged_usage, result.usage.clone());
+        let Some(analysis) = result.analysis.as_ref() else {
+            let message = result
+                .error
+                .as_deref()
+                .map(|error| clean_sanitized(&policy, error, 500))
+                .unwrap_or_else(|| result.status.as_str().to_string());
+            tc.log.line(&format!(
+                "[model_probe] 材料 {} 分析失败（脱敏）：{}",
+                material.filename, message
+            ));
+            failures.push(format!("{}：{message}", material.filename));
+            continue;
+        };
+        analyzed += 1;
+        observation_count += analysis.observations.len();
+        push_analysis_entries(
+            &mut known,
+            &policy,
+            &format!("模型 Probe（{}）", material.filename),
+            analysis,
+        );
+
+        let query_text = analysis_query_text(analysis);
+        if !query_text.trim().is_empty() {
+            tc.log.line(&format!(
+                "[model_probe] 材料 {}：使用模型指纹文本做知识库匹配（{} 字）",
+                material.filename,
+                query_text.chars().count()
+            ));
+            let match_result = tokio::select! {
+                biased;
+                _ = tc.cancel.cancelled() => {
+                    let mut out = cancelled("模型 Probe 已取消。", "任务已取消");
+                    out.known = known;
+                    out.unknown = unknown_notes;
+                    out.external_calls = external_calls.saturating_add(1);
+                    out.usage = merged_usage;
+                    return out;
+                }
+                result = tc.fingerprint.match_text(&query_text, &policy) => result,
+            };
+            external_calls = external_calls.saturating_add(match_result.external_calls);
+            accumulated_cost += usage_cost(&match_result.usage);
+            merge_optional_usage(&mut merged_usage, match_result.usage.clone());
+            candidate_count += match_result.candidates.len();
+            tc.log.line(&format!(
+                "[model_probe] 材料 {}：知识库匹配状态={}，候选数={}，后端={}",
+                material.filename,
+                match_result.status.as_str(),
+                match_result.candidates.len(),
+                clean_one_line(&match_result.backend, 80)
+            ));
+            for (idx, candidate) in match_result.candidates.iter().enumerate() {
+                known.push(format!(
+                    "模型指纹候选（{}）{}：kb_id={}；title={}；score={:.4}；source={}",
+                    material.filename,
+                    idx + 1,
+                    clean_sanitized(&policy, &candidate.kb_id, 120),
+                    clean_sanitized(&policy, &candidate.title, 200),
+                    candidate.score,
+                    clean_sanitized(&policy, &candidate.source, 300)
+                ));
+            }
+            if let Some(error) = &match_result.error {
+                unknown_notes.push(format!(
+                    "材料 {} 模型指纹知识匹配未完成：{}",
+                    material.filename,
+                    clean_sanitized(&policy, error, 300)
+                ));
+            }
+            let view = FingerprintView {
+                id: new_id("fpr"),
+                problem_id: tc.ctx.problem.id.clone(),
+                material_id: Some(material.id.clone()),
+                kind: "model".to_string(),
+                task_id: Some(tc.ctx.task.id.clone()),
+                attempt_id: Some(tc.ctx.attempt.id.clone()),
+                status: match_result.status,
+                backend: match_result.backend.clone(),
+                candidates: match_result.candidates.clone(),
+                error: match_result.error.clone(),
+                created_at: now_rfc3339(),
+            };
+            if let Err(err) = tc.store.add_fingerprint(&view).await {
+                unknown_notes.push(format!(
+                    "记录模型指纹失败（{}）：{}",
+                    material.filename,
+                    clean_sanitized(&policy, &err.message, 200)
+                ));
+            }
+        }
+    }
+
+    let mut out = TaskOutcome::empty();
+    out.external_calls = external_calls;
+    out.usage = merged_usage;
+    out.known = known;
+    out.unknown = unknown_notes;
+    if let Some(message) = budget_blocked {
+        out.status = ReportStatus::Failed;
+        out.summary = format!(
+            "模型 Probe 未完成：{message}（已分析 {analyzed} / {} 份材料）",
+            targets.len()
+        );
+        out.error = Some(message);
+        return out;
+    }
+    if !failures.is_empty() {
+        out.status = ReportStatus::Failed;
+        out.summary = format!(
+            "模型 Probe 部分完成：分析 {} / {} 份材料，{} 项失败，保留 {} 条观察与 {} 条候选。",
+            analyzed,
+            targets.len(),
+            failures.len(),
+            observation_count,
+            candidate_count
+        );
+        out.error = Some(format!("模型 Probe 未完成：{}", failures.join("；")));
+        return out;
+    }
+    out.status = ReportStatus::Completed;
+    out.summary = format!(
+        "模型 Probe 完成：分析 {analyzed} 份材料，返回 {observation_count} 条观察与 {candidate_count} 条知识候选。"
+    );
+    tc.log.line(&format!(
+        "[model_probe] 完成摘要：{}",
+        truncate_chars(&out.summary, 400)
+    ));
+    out
+}
+
+// ---------------------------------------------------------------------------
+// remote_probe
+// ---------------------------------------------------------------------------
+
+const REMOTE_PROBE_TIMEOUT_SECS: u64 = 10;
+const REMOTE_PROBE_MAX_BODY_BYTES: usize = 64 * 1024;
+const REMOTE_BANNER_MAX_BYTES: usize = 4 * 1024;
+
+struct RemoteCapture {
+    target_label: String,
+    known: Vec<String>,
+    model_summary: String,
+    external_calls: u64,
+}
+
+/// `(message, attempted)` — attempted is false for local validation failures so
+/// no external call is counted against usage/budget.
+type RemoteProbeError = (String, bool);
+
+fn remote_header_value(
+    policy: &SharePolicy,
+    name: &str,
+    value: &reqwest::header::HeaderValue,
+) -> String {
+    let lower = name.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "set-cookie" | "cookie" | "authorization" | "proxy-authorization"
+    ) {
+        return "[REDACTED_HEADER]".to_string();
+    }
+    match value.to_str() {
+        Ok(text) => clean_sanitized(policy, text, 300),
+        Err(_) => "[非文本响应头]".to_string(),
+    }
+}
+
+async fn remote_probe_http(
+    target: &str,
+    method_raw: &str,
+    path: Option<&str>,
+    policy: &SharePolicy,
+) -> Result<RemoteCapture, RemoteProbeError> {
+    let trimmed = target.trim();
+    if let Some((scheme, _)) = trimmed.split_once("://") {
+        if !matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https") {
+            return Err(("目标仅支持 http:// 或 https://".to_string(), false));
+        }
+    }
+    let raw = if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        trimmed.to_string()
+    } else {
+        format!("http://{trimmed}")
+    };
+    let mut url = url::Url::parse(&raw).map_err(|_| ("目标不是有效的 URL".to_string(), false))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(("目标仅支持 http:// 或 https://".to_string(), false));
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(("目标 URL 不能包含用户名或密码".to_string(), false));
+    }
+    if let Some(path) = path {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            let normalized = if trimmed.starts_with('/') {
+                trimmed.to_string()
+            } else {
+                format!("/{trimmed}")
+            };
+            url.set_path(&normalized);
+        }
+    }
+    let method = match method_raw {
+        "HEAD" => reqwest::Method::HEAD,
+        _ => reqwest::Method::GET,
+    };
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(REMOTE_PROBE_TIMEOUT_SECS))
+        .build()
+        .map_err(|_| ("无法初始化远程探测 HTTP 客户端".to_string(), false))?;
+    let response = client
+        .request(method, url.clone())
+        .send()
+        .await
+        .map_err(|error| {
+            let message = if error.is_timeout() {
+                "远程探测请求超时"
+            } else if error.is_connect() {
+                "无法连接远程目标"
+            } else {
+                "远程探测请求失败"
+            };
+            (message.to_string(), true)
+        })?;
+    let status = response.status();
+    let mut header_lines: Vec<String> = Vec::new();
+    let mut headers_for_model: Vec<String> = Vec::new();
+    for (name, value) in response.headers().iter().take(40) {
+        let clean_name = clean_one_line(name.as_str(), 80);
+        let clean_value = remote_header_value(policy, name.as_str(), value);
+        header_lines.push(format!("远程响应头：{clean_name}: {clean_value}"));
+        headers_for_model.push(format!("{clean_name}: {clean_value}"));
+    }
+    let mut body: Vec<u8> = Vec::new();
+    let mut truncated = false;
+    let mut response = response;
+    loop {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                if body.len() + chunk.len() > REMOTE_PROBE_MAX_BODY_BYTES {
+                    let room = REMOTE_PROBE_MAX_BODY_BYTES.saturating_sub(body.len());
+                    body.extend_from_slice(&chunk[..room]);
+                    truncated = true;
+                    break;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(None) => break,
+            Err(error) => {
+                let reason = if error.is_timeout() {
+                    "读取远程响应正文超时"
+                } else {
+                    "读取远程响应正文失败"
+                };
+                return Err((reason.to_string(), true));
+            }
+        }
+    }
+    let body_text = String::from_utf8_lossy(&body);
+    let body_safe = truncate_chars(&sanitize_text_for_report(policy, &body_text), 2000);
+    let target_label = clean_sanitized(policy, url.as_str(), 500);
+    let mut known = vec![format!(
+        "远程探测：mode=http；target={target_label}；status={}；body_bytes={}；truncated={truncated}",
+        status.as_u16(),
+        body.len()
+    )];
+    known.extend(header_lines.iter().take(12).cloned());
+    if !body_safe.trim().is_empty() {
+        known.push(format!("远程响应正文（脱敏）：{body_safe}"));
+    }
+    let model_summary = format!(
+        "status: {}\nheaders:\n{}\nbody_prefix:\n{}",
+        status.as_u16(),
+        headers_for_model.join("\n"),
+        body_safe
+    );
+    Ok(RemoteCapture {
+        target_label,
+        known,
+        model_summary,
+        external_calls: 1,
+    })
+}
+
+fn sanitize_text_for_report(policy: &SharePolicy, raw: &str) -> String {
+    privacy::sanitize_text(policy, raw)
+}
+
+async fn remote_probe_banner(
+    target: &str,
+    policy: &SharePolicy,
+) -> Result<RemoteCapture, RemoteProbeError> {
+    let trimmed = target.trim();
+    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
+        return Err((
+            "banner 模式目标应为 host:port，不支持 URL".to_string(),
+            false,
+        ));
+    }
+    if !trimmed.contains(':') || trimmed.contains('/') {
+        return Err(("banner 模式目标必须为 host:port".to_string(), false));
+    }
+    let connect = tokio::time::timeout(
+        Duration::from_secs(REMOTE_PROBE_TIMEOUT_SECS),
+        tokio::net::TcpStream::connect(trimmed),
+    )
+    .await;
+    let mut stream = match connect {
+        Err(_) => return Err(("远程探测连接超时".to_string(), true)),
+        Ok(Err(_)) => return Err(("无法连接远程目标".to_string(), true)),
+        Ok(Ok(stream)) => stream,
+    };
+    use tokio::io::AsyncReadExt;
+    let mut buffer = vec![0u8; REMOTE_BANNER_MAX_BYTES];
+    let read = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut buffer)).await;
+    let size = match read {
+        Err(_) => return Err(("读取远程 banner 超时".to_string(), true)),
+        Ok(Err(_)) => return Err(("读取远程 banner 失败".to_string(), true)),
+        Ok(Ok(size)) => size,
+    };
+    let raw = String::from_utf8_lossy(&buffer[..size]).into_owned();
+    let banner = truncate_chars(&privacy::sanitize_text(policy, &raw), 1500);
+    let target_label = clean_sanitized(policy, trimmed, 500);
+    let known = vec![format!(
+        "远程探测：mode=banner；target={target_label}；bytes={size}；banner={banner}"
+    )];
+    let model_summary = format!("tcp_banner bytes={size}:\n{banner}");
+    Ok(RemoteCapture {
+        target_label,
+        known,
+        model_summary,
+        external_calls: 1,
+    })
+}
+
+async fn remote_probe_task(tc: &mut TaskExec<'_>) -> TaskOutcome {
+    let policy = tc.ctx.policy.clone();
+    let input = &tc.ctx.task.input;
+    let target = match input.get("target").and_then(Value::as_str).map(str::trim) {
+        Some(target) if !target.is_empty() => target.to_string(),
+        _ => {
+            let err = "缺少目标：input.target 必须是非空字符串";
+            tc.log.line(&format!("[remote_probe] 失败：{err}"));
+            return failed("远程探测失败：目标不合法。", err);
+        }
+    };
+    let mode = input
+        .get("mode")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("http")
+        .to_string();
+    if !matches!(mode.as_str(), "http" | "banner") {
+        let err = "input.mode 必须是 http 或 banner";
+        tc.log.line(&format!("[remote_probe] 失败：{err}"));
+        return failed("远程探测失败：模式不合法。", err);
+    }
+    let method = input
+        .get("method")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("GET")
+        .to_string();
+    if !matches!(method.as_str(), "GET" | "HEAD") {
+        let err = "input.method 必须是 GET 或 HEAD";
+        tc.log.line(&format!("[remote_probe] 失败：{err}"));
+        return failed("远程探测失败：方法不合法。", err);
+    }
+    let path = input.get("path").and_then(Value::as_str).map(str::trim);
+    let focus = input
+        .get("focus")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
+    let analyze = input
+        .get("analyze")
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if tc.cancel.is_cancelled() {
+        return cancelled("远程探测已取消。", "任务已取消");
+    }
+    let target_log = clean_sanitized(&policy, &target, 300);
+    tc.log.line(&format!(
+        "[remote_probe] 开始：mode={mode}；target={target_log}"
+    ));
+
+    let capture = tokio::select! {
+        biased;
+        _ = tc.cancel.cancelled() => {
+            tc.log.line("[remote_probe] 运行已取消，未完成远程探测。");
+            return cancelled("远程探测已取消。", "任务已取消");
+        }
+        result = async {
+            if mode == "banner" {
+                remote_probe_banner(&target, &policy).await
+            } else {
+                remote_probe_http(&target, &method, path, &policy).await
+            }
+        } => result,
+    };
+    let capture = match capture {
+        Ok(capture) => capture,
+        Err((err, attempted)) => {
+            tc.log.line(&format!(
+                "[remote_probe] 失败（脱敏）：{}",
+                clean_sanitized(&policy, &err, 400)
+            ));
+            let mut out = failed("远程探测失败。", err);
+            out.external_calls = u64::from(attempted);
+            return out;
+        }
+    };
+
+    let mut known = capture.known;
+    let mut unknown_notes: Vec<String> = Vec::new();
+    let mut external_calls = capture.external_calls;
+    let mut merged_usage: Option<ModelUsage> = None;
+    tc.log.line(&format!(
+        "[remote_probe] 程序探测完成：target={}；外部调用={external_calls}",
+        capture.target_label
+    ));
+
+    if analyze {
+        if !tc.config.probe.enabled {
+            unknown_notes.push("模型 Probe 未启用，仅返回程序探测结果".to_string());
+        } else if budget_cost_reached(tc, 0.0).await {
+            unknown_notes.push("预算已达上限，未调用 Probe 模型分析远程响应".to_string());
+        } else {
+            match probe_router(tc) {
+                Err(err) => unknown_notes.push(format!("模型 Probe 未调用：{err}")),
+                Ok(router) => {
+                    let request = RemoteProbeRequest {
+                        target: &capture.target_label,
+                        mode: &mode,
+                        response_summary: &capture.model_summary,
+                        focus: focus.as_deref(),
+                        policy: &policy,
+                    };
+                    let result = tokio::select! {
+                        biased;
+                        _ = tc.cancel.cancelled() => {
+                            let mut out = cancelled("远程探测已取消。", "任务已取消");
+                            out.known = known;
+                            out.unknown = unknown_notes;
+                            out.external_calls = external_calls;
+                            out.usage = merged_usage;
+                            return out;
+                        }
+                        result = probe::analyze_remote(&tc.config.probe, router, &request) => result,
+                    };
+                    external_calls = external_calls.saturating_add(result.external_calls);
+                    merge_optional_usage(&mut merged_usage, result.usage.clone());
+                    tc.log.line(&format!(
+                        "[remote_probe] 模型 Probe：状态={}，外部调用={}，耗时={} ms",
+                        result.status.as_str(),
+                        result.external_calls,
+                        result.duration_ms
+                    ));
+                    if let Some(analysis) = result.analysis.as_ref() {
+                        push_analysis_entries(&mut known, &policy, "模型 Probe（远程）", analysis);
+                    } else if let Some(error) = &result.error {
+                        unknown_notes.push(format!(
+                            "模型 Probe 分析未完成：{}",
+                            clean_sanitized(&policy, error, 400)
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let mut out = TaskOutcome::empty();
+    out.status = ReportStatus::Completed;
+    out.external_calls = external_calls;
+    out.usage = merged_usage;
+    out.known = known;
+    out.unknown = unknown_notes;
+    out.summary = format!(
+        "远程探测完成：mode={mode}；target={}；{} 条结果记录。",
+        capture.target_label,
+        out.known.len()
+    );
+    tc.log.line(&format!(
+        "[remote_probe] 完成摘要：{}",
+        truncate_chars(&out.summary, 400)
+    ));
+    out
+}
+
+// ---------------------------------------------------------------------------
+// read_evidence
+// ---------------------------------------------------------------------------
+
+fn read_bounded_file_bytes(path: &Path, max_bytes: usize) -> Result<(Vec<u8>, bool), String> {
+    let mut file = fs::File::open(path).map_err(|_| "无法打开文件".to_string())?;
+    let mut buffer = Vec::new();
+    let mut limited = file.by_ref().take((max_bytes as u64).saturating_add(1));
+    limited
+        .read_to_end(&mut buffer)
+        .map_err(|_| "读取文件失败".to_string())?;
+    let truncated = buffer.len() > max_bytes;
+    if truncated {
+        buffer.truncate(max_bytes);
+    }
+    Ok((buffer, truncated))
+}
+
+fn looks_binary(bytes: &[u8]) -> bool {
+    if bytes.is_empty() {
+        return false;
+    }
+    if bytes.contains(&0) {
+        return true;
+    }
+    let control = bytes
+        .iter()
+        .filter(|byte| **byte < 0x09 || (**byte > 0x0d && **byte < 0x20))
+        .count();
+    control * 10 > bytes.len()
+}
+
+fn format_file_content(bytes: &[u8], truncated: bool) -> String {
+    if looks_binary(bytes) {
+        let head_len = bytes.len().min(64);
+        let head_hex: String = bytes[..head_len]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        return format!(
+            "[binary file] size_read={} bytes；sha256={}；head_hex={}；truncated={truncated}",
+            bytes.len(),
+            sha256_hex(bytes),
+            head_hex
+        );
+    }
+    let text = String::from_utf8_lossy(bytes).into_owned();
+    if truncated {
+        format!("{text}\n[文件读取已截断]")
+    } else {
+        text
+    }
+}
+
+fn slice_text_lines(text: &str, offset_lines: usize, max_chars: usize) -> (String, bool) {
+    let mut out = String::new();
+    let mut used = 0usize;
+    let mut truncated = false;
+    for line in text.lines().skip(offset_lines) {
+        let mut piece = line.to_string();
+        if !out.is_empty() {
+            piece.insert(0, '\n');
+        }
+        let remaining = max_chars.saturating_sub(used);
+        if remaining == 0 {
+            truncated = true;
+            break;
+        }
+        let clipped = if piece.chars().count() > remaining {
+            let mut cut: String = piece.chars().take(remaining.saturating_sub(1)).collect();
+            cut.push('…');
+            cut
+        } else {
+            piece.clone()
+        };
+        used = used.saturating_add(clipped.chars().count());
+        if clipped.chars().count() < piece.chars().count() {
+            truncated = true;
+        }
+        out.push_str(&clipped);
+        if truncated {
+            break;
+        }
+    }
+    (out, truncated)
+}
+
+fn push_evidence_line(
+    policy: &SharePolicy,
+    known: &mut Vec<String>,
+    used: &mut usize,
+    max_chars: usize,
+    raw: String,
+    truncated: &mut bool,
+) {
+    if *used >= max_chars {
+        *truncated = true;
+        return;
+    }
+    let safe = privacy::sanitize_text(policy, &raw);
+    let remaining = max_chars.saturating_sub(*used);
+    let clipped = truncate_chars(&safe, remaining);
+    *used = used.saturating_add(clipped.chars().count());
+    if clipped.chars().count() < safe.chars().count() {
+        *truncated = true;
+    }
+    if !clipped.trim().is_empty() {
+        known.push(clipped);
+    }
+}
+
+fn safe_relative_path(raw: &str) -> Result<PathBuf, String> {
+    let path = Path::new(raw.trim());
+    if raw.trim().is_empty() || path.is_absolute() {
+        return Err("路径必须是非空相对路径".to_string());
+    }
+    for component in path.components() {
+        match component {
+            std::path::Component::Normal(_) => {}
+            _ => return Err("路径包含不允许的组件".to_string()),
+        }
+    }
+    Ok(path.to_path_buf())
+}
+
+fn path_within(base: &Path, candidate: &Path) -> bool {
+    let Ok(base) = fs::canonicalize(base) else {
+        return false;
+    };
+    let Ok(candidate) = fs::canonicalize(candidate) else {
+        return false;
+    };
+    candidate.starts_with(base)
+}
+
+async fn read_evidence_task(tc: &mut TaskExec<'_>) -> TaskOutcome {
+    let policy = tc.ctx.policy.clone();
+    let input = &tc.ctx.task.input;
+    let kind = input
+        .get("kind")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .unwrap_or("");
+    let id = input
+        .get("id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let max_chars = input
+        .get("max_chars")
+        .and_then(Value::as_u64)
+        .unwrap_or(4000)
+        .clamp(200, 20_000) as usize;
+    let offset_lines = input.get("offset").and_then(Value::as_u64).unwrap_or(0) as usize;
+    if tc.cancel.is_cancelled() {
+        return cancelled("读取背景证据已取消。", "任务已取消");
+    }
+    let mut known: Vec<String> = Vec::new();
+    let mut unknown: Vec<String> = Vec::new();
+    let mut used = 0usize;
+    let mut truncated = false;
+    let problem_id = tc.ctx.problem.id.clone();
+
+    match kind {
+        "report" | "task_log" => {
+            let Some(report_id) = id else {
+                return failed("读取背景证据失败：缺少 id。", "缺少 id");
+            };
+            let report = match tc.store.get_report(&problem_id, report_id).await {
+                Ok(Some(report)) => report,
+                Ok(None) if kind == "task_log" => {
+                    match tc
+                        .store
+                        .get_latest_report_for_task(&problem_id, report_id)
+                        .await
+                    {
+                        Ok(Some(report)) => report,
+                        Ok(None) => {
+                            let err = format!("未找到报告或任务：{report_id}");
+                            tc.log.line(&format!("[read_evidence] {err}"));
+                            return failed("读取背景证据失败：报告或任务不存在。", err);
+                        }
+                        Err(err) => {
+                            tc.log.line(&format!(
+                                "[read_evidence] 读取任务最新报告失败：{}",
+                                clean_sanitized(&policy, &err.message, 300)
+                            ));
+                            return failed("读取背景证据失败。", err.message);
+                        }
+                    }
+                }
+                Ok(None) => {
+                    let err = format!("未找到报告：{report_id}");
+                    tc.log.line(&format!("[read_evidence] {err}"));
+                    return failed("读取背景证据失败：报告不存在。", err);
+                }
+                Err(err) => {
+                    tc.log.line(&format!(
+                        "[read_evidence] 读取报告失败：{}",
+                        clean_sanitized(&policy, &err.message, 300)
+                    ));
+                    return failed("读取背景证据失败。", err.message);
+                }
+            };
+            if kind == "report" {
+                push_evidence_line(
+                    &policy,
+                    &mut known,
+                    &mut used,
+                    max_chars,
+                    format!(
+                        "报告 {}：task_id={}；attempt_id={}；status={}；created_at={}；snapshot_id={}；log_path={}",
+                        report.id,
+                        report.task_id,
+                        report.attempt_id,
+                        report.status.as_str(),
+                        report.created_at,
+                        report.snapshot_id.as_deref().unwrap_or("-"),
+                        report.log_path.as_deref().unwrap_or("-")
+                    ),
+                    &mut truncated,
+                );
+                push_evidence_line(
+                    &policy,
+                    &mut known,
+                    &mut used,
+                    max_chars,
+                    format!("摘要：{}", report.summary),
+                    &mut truncated,
+                );
+                if let Ok(Some(digest)) = tc.store.get_report_digest(&problem_id, &report.id).await
+                {
+                    push_evidence_line(
+                        &policy,
+                        &mut known,
+                        &mut used,
+                        max_chars,
+                        format!(
+                            "报告 digest：key_findings={}；unknown={}；blockers={}；snapshot_id={}；log_path={}",
+                            digest.key_findings.len(),
+                            digest.unknown.len(),
+                            digest.blockers.len(),
+                            digest.snapshot_id.as_deref().unwrap_or("-"),
+                            digest.log_path.as_deref().unwrap_or("-")
+                        ),
+                        &mut truncated,
+                    );
+                }
+                for (idx, entry) in report.known.iter().enumerate() {
+                    push_evidence_line(
+                        &policy,
+                        &mut known,
+                        &mut used,
+                        max_chars,
+                        format!("known[{}]：{}", idx + 1, entry),
+                        &mut truncated,
+                    );
+                }
+                for (idx, entry) in report.unknown.iter().enumerate() {
+                    push_evidence_line(
+                        &policy,
+                        &mut known,
+                        &mut used,
+                        max_chars,
+                        format!("unknown[{}]：{}", idx + 1, entry),
+                        &mut truncated,
+                    );
+                }
+                for blocker in &report.blockers {
+                    push_evidence_line(
+                        &policy,
+                        &mut known,
+                        &mut used,
+                        max_chars,
+                        format!("blocker：{}: {}", blocker.code, blocker.message),
+                        &mut truncated,
+                    );
+                }
+                if let Some(error) = &report.error {
+                    push_evidence_line(
+                        &policy,
+                        &mut known,
+                        &mut used,
+                        max_chars,
+                        format!("error：{error}"),
+                        &mut truncated,
+                    );
+                }
+            } else {
+                let Some(log_path) = report.log_path.as_deref() else {
+                    return failed("读取任务日志失败：报告没有日志路径。", "报告没有日志路径");
+                };
+                let relative = match safe_relative_path(log_path) {
+                    Ok(path) => path,
+                    Err(err) => return failed("读取任务日志失败：日志路径不合法。", err),
+                };
+                let full = tc.store.data_dir().join(&relative);
+                let allowed_base = tc.store.data_dir().join("problems").join(&problem_id);
+                if !path_within(&allowed_base, &full) {
+                    return failed(
+                        "读取任务日志失败：日志路径越出题目目录。",
+                        "日志路径越出题目目录",
+                    );
+                }
+                let (bytes, file_truncated) = match read_bounded_file_bytes(&full, 8 * 1024 * 1024)
+                {
+                    Ok(result) => result,
+                    Err(err) => return failed("读取任务日志失败。", err),
+                };
+                let raw_text = format_file_content(&bytes, file_truncated);
+                let (text, slice_truncated) = if raw_text.starts_with("[binary file]") {
+                    (raw_text, false)
+                } else {
+                    slice_text_lines(&raw_text, offset_lines, max_chars)
+                };
+                if file_truncated || slice_truncated {
+                    truncated = true;
+                }
+                push_evidence_line(
+                    &policy,
+                    &mut known,
+                    &mut used,
+                    max_chars,
+                    format!(
+                        "任务日志（report_id={}；log_path={}）：\n{}",
+                        report.id, log_path, text
+                    ),
+                    &mut truncated,
+                );
+            }
+        }
+        "snapshot_file" => {
+            let Some(snapshot_id) = id else {
+                return failed("读取快照文件失败：缺少 id。", "缺少 id");
+            };
+            let Some(raw_path) = input.get("path").and_then(Value::as_str) else {
+                return failed("读取快照文件失败：缺少 path。", "缺少 path");
+            };
+            let relative = match safe_relative_path(raw_path) {
+                Ok(path) => path,
+                Err(err) => return failed("读取快照文件失败：路径不合法。", err),
+            };
+            let snapshot = match tc.store.get_snapshot(&problem_id, snapshot_id).await {
+                Ok(Some(snapshot)) => snapshot,
+                Ok(None) => {
+                    return failed("读取快照文件失败：快照不存在或不属于本题目。", "快照不存在")
+                }
+                Err(err) => return failed("读取快照文件失败。", err.message),
+            };
+            if !snapshot.recoverable {
+                return failed("读取快照文件失败：快照不可恢复。", "快照不可恢复");
+            }
+            let manifest = match crate::snapshots::validate_snapshot(tc.store.data_dir(), &snapshot)
+            {
+                Ok(manifest) => manifest,
+                Err(err) => return failed("读取快照文件失败：快照校验失败。", err.message),
+            };
+            let rel_string = relative.to_string_lossy().replace('\\', "/");
+            if !manifest.files.iter().any(|file| file.path == rel_string) {
+                return failed(
+                    "读取快照文件失败：文件不在快照清单中。",
+                    "文件不在快照清单中",
+                );
+            }
+            let snapshot_dir = tc
+                .store
+                .data_dir()
+                .join("problems")
+                .join(&problem_id)
+                .join("snapshots")
+                .join(snapshot_id);
+            let full = snapshot_dir.join(&relative);
+            if !path_within(&snapshot_dir, &full) {
+                return failed("读取快照文件失败：路径越出快照目录。", "路径越出快照目录");
+            }
+            let (bytes, file_truncated) = match read_bounded_file_bytes(&full, 8 * 1024 * 1024) {
+                Ok(result) => result,
+                Err(err) => return failed("读取快照文件失败。", err),
+            };
+            let raw_text = format_file_content(&bytes, file_truncated);
+            let (text, slice_truncated) = if raw_text.starts_with("[binary file]") {
+                (raw_text, false)
+            } else {
+                slice_text_lines(&raw_text, offset_lines, max_chars)
+            };
+            if file_truncated || slice_truncated {
+                truncated = true;
+            }
+            push_evidence_line(
+                &policy,
+                &mut known,
+                &mut used,
+                max_chars,
+                format!(
+                    "快照文件（snapshot_id={}；path={}；task_id={}）：\n{}",
+                    snapshot.id, rel_string, snapshot.task_id, text
+                ),
+                &mut truncated,
+            );
+        }
+        "task_ledger" => {
+            let rows = match tc.store.list_task_ledger(&problem_id).await {
+                Ok(rows) => rows,
+                Err(err) => return failed("读取任务台账失败。", err.message),
+            };
+            if rows.is_empty() {
+                push_evidence_line(
+                    &policy,
+                    &mut known,
+                    &mut used,
+                    max_chars,
+                    "任务台账为空（尚无任务）".to_string(),
+                    &mut truncated,
+                );
+            }
+            for row in &rows {
+                let input_text = serde_json::to_string(&row["input"]).unwrap_or_default();
+                let line = format!(
+                    "任务 {}：kind={}；status={}；attempts={}；suppressed={}；title={}；input={}；latest_report={}（{}）{}",
+                    row["task_id"].as_str().unwrap_or("-"),
+                    row["kind"].as_str().unwrap_or("-"),
+                    row["status"].as_str().unwrap_or("-"),
+                    row["attempt_count"].as_i64().unwrap_or(0),
+                    row["suppressed_count"].as_i64().unwrap_or(0),
+                    row["title"].as_str().unwrap_or("-"),
+                    truncate_chars(&input_text, 300),
+                    row["latest_report_id"].as_str().unwrap_or("-"),
+                    row["latest_report_status"].as_str().unwrap_or("-"),
+                    row["latest_report_summary"]
+                        .as_str()
+                        .map(|summary| format!("；摘要={}", truncate_chars(summary, 300)))
+                        .unwrap_or_default()
+                );
+                push_evidence_line(
+                    &policy,
+                    &mut known,
+                    &mut used,
+                    max_chars,
+                    line,
+                    &mut truncated,
+                );
+            }
+        }
+        _ => {
+            return failed(
+                "读取背景证据失败：kind 不合法。",
+                "input.kind 必须是 report、task_log、snapshot_file 或 task_ledger",
+            )
+        }
+    }
+
+    if truncated {
+        unknown.push(format!(
+            "输出超过 max_chars={max_chars} 或文件读取上限，已截断；可提高 max_chars 或缩小范围"
+        ));
+    }
+    let mut out = TaskOutcome::empty();
+    out.status = ReportStatus::Completed;
+    out.known = known;
+    out.unknown = unknown;
+    out.summary = format!(
+        "读取背景证据完成：kind={kind}；返回 {} 条记录。",
+        out.known.len()
+    );
+    tc.log.line(&format!(
+        "[read_evidence] 完成：kind={kind}；记录数={}；截断={truncated}",
+        out.known.len()
+    ));
     out
 }
 
@@ -3150,5 +4490,23 @@ mod tests {
         assert!(entry.contains("[REDACTED_CANDIDATE]"), "{entry}");
         assert!(!entry.contains("PRIVATE_MARKER"), "{entry}");
         assert!(!entry.contains("secret_value"), "{entry}");
+    }
+
+    #[test]
+    fn slice_text_lines_honours_offset_and_budget() {
+        let text = "line0\nline1\nline2\nline3\n";
+        let (out, truncated) = slice_text_lines(text, 2, 100);
+        assert!(out.starts_with("line2\nline3"), "{out}");
+        assert!(!truncated);
+        let (out, truncated) = slice_text_lines(text, 0, 8);
+        assert!(truncated);
+        assert!(
+            out.chars().count() <= 8,
+            "out={out:?} len={}",
+            out.chars().count()
+        );
+        let (out, truncated) = slice_text_lines(text, 10, 100);
+        assert!(out.is_empty());
+        assert!(!truncated);
     }
 }

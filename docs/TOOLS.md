@@ -1,6 +1,6 @@
 # Baton 工具层（ToolsManager）使用与配置指南
 
-工具层把**内置 6 个工具**、**用户自定义的本地/远程 CLI 安全工具**以及 **MCP 工具**统一注册到同一个目录中。Workflow 只从该目录选择工具；Prompt 生成、计划校验、Executor 执行前校验、HTTP API 与 WebUI 工具管理都读取同一份实时目录，配置修改后无需重启即可生效。
+工具层把**内置 9 个工具**、**用户自定义的本地/远程 CLI 安全工具**以及 **MCP 工具**统一注册到同一个目录中。Workflow 只从该目录选择工具；Prompt 生成、计划校验、Executor 执行前校验、HTTP API 与 WebUI 工具管理都读取同一份实时目录，配置修改后无需重启即可生效。
 
 > 配置文件与凭据分离：主配置在 `~/.config/baton/config.toml`，工具层在 `~/.config/baton/tools.toml`，SSH 主机与 sudo 凭据在 `~/.config/baton/ssh_hosts.toml`。后两者均以 `0600` 权限原子写入，通常包含只写敏感字段。仓库不包含真实密钥；示例见仓库根目录 `tools.example.toml` 与 `ssh_hosts.example.toml`。
 
@@ -11,13 +11,20 @@ Workflow 模型（选择工具名 + input）
         │
         ▼
 ToolManager（Arc<RwLock<目录>>，热更新）
-  ├─ prompt_catalog() ──────────────► Workflow 系统提示中的工具清单
+  ├─ route_table() ─────────────────► Workflow 系统提示中的分轮路由表（可用性 + 相关性排序）
   ├─ resolve_tool() / validate_input() ► 严格计划校验（未知/禁用/非法输入整份拒绝）
   ├─ render_command() / MCP binding ─► Executor 任务派发
   └─ status_views() ────────────────► GET /api/tools 与 WebUI 工具层
 ```
 
-- **内置工具**：`text_analysis`、`inspect`、`shell`、`search`、`fingerprint`、`dialogue`。可启用/禁用，但不能改写定义或删除。
+- **路由表（v1）**：规划器每轮根据 `AppConfig` 计算 `search` / `dialogue` / `fingerprint` 的可用性，结合当前目标/报告摘要对 CLI/MCP 工具做关键词相关性排序；内置工具（可用时）固定列出，自定义工具最多列出 12 个（受总字符预算约束），未列出的数量与不可用工具及原因会在提示中说明。工具条目附带必填字段、材料需求、网络属性、远程标记与超时提示；不可用工具不会被静默当作可用，也不阻断模型按诊断需要派发一次后由执行器报告明确故障原因。
+- **`requires_materials`**：自定义 CLI/MCP 工具声明 `requires_materials = false` 时，Executor 不把题目材料复制到其工作区（快照保持轻量）；计划校验拒绝为不需要材料的工具声明 `requirements`。
+- **`fingerprint` 文本查询**：内置 `fingerprint` 工具的 `input` 支持可选 `query`（自由文本描述/假设），直接走 `FingerprintService::match_text` 检索知识库；不提供 `query` 时继续按 `material_id` / `filename` / 默认材料行为匹配。
+- **Probe 模型与远程探测工具**：`model_probe` 用 `exploration` 角色只读分析材料元数据/允许分享的摘录，返回 summary/observations/fingerprint_text/knowledge_queries/suggested_focus，结果写入报告与 `kind="model"` 指纹，不自动成为事实；`remote_probe` 对用户明确提供的单一 `http/https` URL 或 `host:port` 做一次有界探测（不跟随重定向、限时、正文上限 64KiB、敏感响应头脱敏），`analyze=true` 且 `[probe]` 启用时再用 Probe 模型分析响应。`model_probe` 在 `[probe] enabled=false` 或 Mock 模式下明确失败/不可用，不会静默调用模型。
+- **只读背景证据工具 `read_evidence`**：`kind` 支持 `report`（按 report_id 读取完整报告摘要/known/unknown/blockers/error/日志与快照引用）、`task_log`（按 report_id 读取对应任务日志有界前缀）、`snapshot_file`（按 snapshot_id + 快照内相对路径读取清单内文件）与 `task_ledger`（任务台账：状态、尝试次数、重复抑制次数、最近报告引用与摘要）。所有读取按题目归属校验路径，跨题快照/路径越界被拒绝，输出经脱敏并按 `max_chars`（200–20000，默认 4000）截断。
+- **相关测试**：`tools::tests::route_table_*`、`workflow::validate::tests::rejects_requirements_for_tools_that_do_not_use_materials`、`tests/tools_crud.rs::custom_tool_without_materials_skips_workspace_copy`、`tests/probe_tools.rs`（模型 Probe 成功/未启用显式失败、远程探测单请求/脱敏/非法目标拒绝）、`probe::model::tests`（严格 JSON/截断/脱敏）。
+
+- **内置工具**：`text_analysis`、`inspect`、`shell`、`search`、`fingerprint`、`dialogue`、`model_probe`、`remote_probe`、`read_evidence`。可启用/禁用，但不能改写定义或删除。
 - **CLI 工具**：`source = "cli"`，在 `tools.toml [cli_tools.<name>]` 中定义。`scope = "local"` 表示本机执行，`scope = "remote"` 表示经 SSH 在远程主机执行。支持增删改查、启用/禁用和热更新。
 - **MCP 工具**：由 `[mcp_servers.<id>]` 连接并发现，工具名固定为 `mcp__<server_id>__<tool_name>`（`source = "mcp"`）。单个 MCP 工具只能启用/禁用；删除对应 MCP server 会同时移除其工具与禁用记录。
 - **内部机制（面向使用者可忽略）**：CLI 与 MCP 工具在任务层使用 `TaskKind::Custom`，真实工具名放在 `input._tool`。Workflow 直接输出工具名（如 `checksec` 或 `mcp__filesystem__read_file`），校验器会强制写入并覆盖 `_tool`，Executor 按同一名称解析后执行。MCP 工具参数按发现到的 JSON Schema 做类型/必填/枚举/长度等基础校验；CLI 工具参数按 `args_template` 占位符校验，未知字段会被拒绝。

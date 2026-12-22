@@ -82,6 +82,8 @@ async fn agent_guide_uses_valid_host_header_and_forwarded_proto() {
     );
     assert!(!body.contains(&format!("{}/api/tools", app.base)));
 
+    // Non-loopback Hosts are rejected by the local-only boundary, even with
+    // a forwarded proto header (prevents DNS rebinding and host spoofing).
     let response = app
         .client
         .get(format!("{}/api/tools/agent-guide", app.base))
@@ -90,15 +92,26 @@ async fn agent_guide_uses_valid_host_header_and_forwarded_proto() {
         .send()
         .await
         .expect("GET agent-guide forwarded proto");
+    assert_eq!(response.status().as_u16(), 403);
+
+    // Loopback Host with forwarded proto still renders the guide consistently.
+    let response = app
+        .client
+        .get(format!("{}/api/tools/agent-guide", app.base))
+        .header("Host", "127.0.0.1:8787")
+        .header("X-Forwarded-Proto", "https")
+        .send()
+        .await
+        .expect("GET agent-guide loopback forwarded proto");
     assert_eq!(response.status().as_u16(), 200);
     let body = response.text().await.unwrap_or_default();
-    assert!(body.contains("https://baton.local:8787/api/tools"));
+    assert!(body.contains("https://127.0.0.1:8787/api/tools"));
     assert!(!body.contains("{{BATON_BASE_URL}}"));
     app.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn agent_guide_falls_back_for_invalid_host_header() {
+async fn agent_guide_rejects_non_loopback_host_header() {
     let app = TestApp::new().await;
     let response = app
         .client
@@ -107,13 +120,9 @@ async fn agent_guide_falls_back_for_invalid_host_header() {
         .send()
         .await
         .expect("GET agent-guide invalid host");
-    assert_eq!(response.status().as_u16(), 200);
-    let body = response.text().await.unwrap_or_default();
-    assert!(
-        body.contains("http://127.0.0.1:8787/api/tools"),
-        "invalid Host must fall back to loopback default"
-    );
-    assert!(!body.contains("evil.example.com"));
-    assert!(!body.contains("{{BATON_BASE_URL}}"));
+    assert_eq!(response.status().as_u16(), 403);
+    let body: serde_json::Value = response.json().await.unwrap_or_default();
+    assert_eq!(err_code(&body), "forbidden_host");
+    assert!(!body.to_string().contains("{{BATON_BASE_URL}}"));
     app.shutdown().await;
 }

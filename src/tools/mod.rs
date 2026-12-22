@@ -8,7 +8,7 @@
 //! - availability reporting for the HTTP API and WebUI (`status_views`).
 //!
 //! Three kinds of tools are registered:
-//! - six built-in tools (can be disabled);
+//! - nine built-in tools (can be disabled);
 //! - user-defined CLI security tools (`tools.toml [cli_tools.<name>]`), local
 //!   or remote over SSH;
 //! - MCP tools discovered from configured MCP servers
@@ -23,13 +23,14 @@ pub mod ssh;
 pub mod store;
 
 use crate::config::AppConfig;
+use crate::llm::Role;
 use crate::tools::mcp::McpToolInfo;
 use crate::tools::store::{
     escape_shell_arg, is_valid_tool_id, load_ssh_hosts_at, load_tool_layer_at, save_ssh_hosts_at,
     save_tool_layer_at, ssh_hosts_config_path, tools_config_path, validate_cli_config,
     CliToolConfig, McpServerConfig, McpTransport, SshHostsConfig, ToolLayerConfig, ToolScope,
 };
-use crate::types::{TaskKind, TaskSpec, ToolView};
+use crate::types::{PlannerMode, TaskKind, TaskSpec, ToolView};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
@@ -49,13 +50,16 @@ pub const CUSTOM_TOOL_COMMAND_MAX_CHARS: usize = CLI_ARGS_MAX_CHARS;
 pub const CUSTOM_TOOL_PROMPT_USAGE_MAX_CHARS: usize = CLI_PROMPT_USAGE_MAX_CHARS;
 
 /// Built-in tool names in registration order.
-pub const BUILTIN_TOOL_NAMES: [&str; 6] = [
+pub const BUILTIN_TOOL_NAMES: [&str; 9] = [
     "text_analysis",
     "inspect",
     "shell",
     "search",
     "fingerprint",
     "dialogue",
+    "model_probe",
+    "remote_probe",
+    "read_evidence",
 ];
 
 /// Whether a tool runs only locally or may call a configured external service.
@@ -152,6 +156,81 @@ pub struct McpRefreshResult {
     pub tool_count: usize,
     pub error: Option<String>,
 }
+
+/// Availability of the configurable built-in tools for one routing pass.
+/// CLI/MCP availability is derived from the live tool registry itself.
+#[derive(Clone, Copy, Debug)]
+pub struct ToolAvailability {
+    pub search: bool,
+    pub dialogue: bool,
+    pub fingerprint: bool,
+    pub probe: bool,
+}
+
+impl Default for ToolAvailability {
+    fn default() -> Self {
+        Self {
+            search: true,
+            dialogue: true,
+            fingerprint: true,
+            probe: true,
+        }
+    }
+}
+
+fn probe_available(config: &AppConfig) -> bool {
+    config.probe.enabled
+        && !matches!(config.workflow.mode, PlannerMode::Mock)
+        && !config.mock_override
+        && config.roles.get(Role::Exploration).is_some()
+}
+
+impl ToolAvailability {
+    /// Derive availability from the effective application configuration.
+    pub fn from_config(config: &AppConfig) -> Self {
+        Self {
+            search: config.search.is_configured(),
+            dialogue: config.dialogue.is_configured(),
+            fingerprint: config.fingerprint.is_configured(),
+            probe: probe_available(config),
+        }
+    }
+}
+
+/// Per-round context used to rank custom tools in the Workflow routing table.
+#[derive(Clone, Debug, Default)]
+pub struct ToolRouteContext {
+    /// Bounded text describing the problem target, reports and messages.
+    pub query: String,
+    pub has_materials: bool,
+}
+
+/// One rendered tool entry in the routing table.
+#[derive(Clone, Debug)]
+pub struct ToolRouteEntry {
+    pub spec: ToolSpec,
+    pub available: bool,
+    pub reason: Option<String>,
+    pub relevance: f64,
+}
+
+/// The Workflow prompt tool section: available tools only, with built-ins
+/// pinned and custom tools ranked/truncated by relevance.
+#[derive(Clone, Debug)]
+pub struct ToolRouteTable {
+    pub entries: Vec<ToolRouteEntry>,
+    pub unavailable: Vec<(String, String)>,
+    pub omitted_custom: usize,
+    pub omitted_unavailable: usize,
+}
+
+/// Maximum number of ranked CLI/MCP tools included in the prompt. Built-in
+/// tools are always listed (when enabled and available) regardless of this cap.
+pub const ROUTE_TABLE_MAX_CUSTOM_TOOLS: usize = 12;
+/// Per-tool prompt_usage bound inside the routing table.
+const ROUTE_TABLE_PROMPT_USAGE_MAX_CHARS: usize = 280;
+/// Total custom-tool section character budget.
+const ROUTE_TABLE_CUSTOM_SECTION_MAX_CHARS: usize = 3_600;
 
 #[derive(Clone, Debug)]
 struct ToolCatalog {
@@ -499,6 +578,118 @@ impl ToolManager {
         out
     }
 
+    /// Build the per-round routing table used by the Workflow prompt:
+    /// availability-aware, built-ins pinned, custom CLI/MCP tools ranked by
+    /// relevance to `context.query` and capped by count/character budget.
+    pub fn route_table(
+        &self,
+        availability: &ToolAvailability,
+        context: &ToolRouteContext,
+    ) -> ToolRouteTable {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let mut entries: Vec<ToolRouteEntry> = Vec::new();
+        let mut custom: Vec<ToolRouteEntry> = Vec::new();
+        let mut unavailable: Vec<(String, String)> = Vec::new();
+        let mut omitted_unavailable = 0usize;
+
+        for spec in &guard.specs {
+            if !spec.enabled {
+                continue;
+            }
+            let (available, reason) = route_spec_availability(
+                spec,
+                availability,
+                &guard.layer,
+                &guard.hosts,
+                &guard.mcp_states,
+            );
+            if !available {
+                if unavailable.len() < 8 {
+                    unavailable.push((
+                        spec.name.clone(),
+                        reason.unwrap_or_else(|| "当前不可用".to_string()),
+                    ));
+                } else {
+                    omitted_unavailable += 1;
+                }
+                continue;
+            }
+            let relevance = if spec.source == ToolSource::Builtin {
+                0.0
+            } else {
+                route_relevance(spec, &context.query, context.has_materials)
+            };
+            let entry = ToolRouteEntry {
+                spec: spec.clone(),
+                available,
+                reason,
+                relevance,
+            };
+            if spec.source == ToolSource::Builtin {
+                entries.push(entry);
+            } else {
+                custom.push(entry);
+            }
+        }
+
+        custom.sort_by(|left, right| {
+            right
+                .relevance
+                .partial_cmp(&left.relevance)
+                .unwrap_or(std::cmp::Ordering::Equal)
+                .then_with(|| left.spec.name.cmp(&right.spec.name))
+        });
+
+        let mut omitted_custom = 0usize;
+        let mut custom_chars = 0usize;
+        let mut included_custom = 0usize;
+        for entry in custom {
+            if included_custom >= ROUTE_TABLE_MAX_CUSTOM_TOOLS {
+                omitted_custom += 1;
+                continue;
+            }
+            let line_chars = render_tool_route_line(&entry.spec).chars().count();
+            if custom_chars + line_chars > ROUTE_TABLE_CUSTOM_SECTION_MAX_CHARS
+                && included_custom > 0
+            {
+                omitted_custom += 1;
+                continue;
+            }
+            custom_chars += line_chars;
+            included_custom += 1;
+            entries.push(entry);
+        }
+
+        ToolRouteTable {
+            entries,
+            unavailable,
+            omitted_custom,
+            omitted_unavailable,
+        }
+    }
+
+    /// Check a resolved tool spec against runtime availability. Returns the
+    /// same human-readable reasons used by the routing table.
+    pub fn check_tool_available(
+        &self,
+        spec: &ToolSpec,
+        availability: &ToolAvailability,
+    ) -> Result<(), String> {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        let (available, reason) = route_spec_availability(
+            spec,
+            availability,
+            &guard.layer,
+            &guard.hosts,
+            &guard.mcp_states,
+        );
+        if available {
+            Ok(())
+        } else {
+            Err(reason.unwrap_or_else(|| "当前不可用".to_string()))
+        }
+    }
+
     /// Validate a tool's `input` object before planning/execution.
     pub fn validate_input(&self, kind: TaskKind, input: &Value) -> Result<(), String> {
         if kind == TaskKind::Custom {
@@ -608,12 +799,111 @@ impl ToolManager {
             TaskKind::Fingerprint => {
                 validate_optional_nonempty_string(obj, "material_id")?;
                 validate_optional_nonempty_string(obj, "filename")?;
+                validate_optional_nonempty_string(obj, "query")?;
             }
             TaskKind::Dialogue => {
                 if let Some(value) = obj.get("question") {
                     match value {
                         Value::Null | Value::String(_) => {}
                         _ => return Err("input.question 必须是字符串".to_string()),
+                    }
+                }
+            }
+            TaskKind::ModelProbe => {
+                validate_optional_nonempty_string(obj, "material_id")?;
+                validate_optional_nonempty_string(obj, "filename")?;
+                validate_optional_nonempty_string(obj, "focus")?;
+            }
+            TaskKind::RemoteProbe => {
+                let target = match obj.get("target") {
+                    Some(Value::String(raw)) if !raw.trim().is_empty() => raw.trim(),
+                    Some(Value::String(_)) => {
+                        return Err("缺少目标：input.target 不能为空字符串".to_string())
+                    }
+                    Some(Value::Null) | None => {
+                        return Err("缺少目标：input.target 必须是非空字符串".to_string())
+                    }
+                    Some(_) => return Err("input.target 必须是非空字符串".to_string()),
+                };
+                if target.chars().count() > 2048 {
+                    return Err("input.target 不能超过 2048 个字符".to_string());
+                }
+                if let Some(value) = obj.get("mode") {
+                    match value {
+                        Value::Null => {}
+                        Value::String(raw) if matches!(raw.trim(), "http" | "banner") => {}
+                        _ => return Err("input.mode 必须是 http 或 banner".to_string()),
+                    }
+                }
+                if let Some(value) = obj.get("method") {
+                    match value {
+                        Value::Null => {}
+                        Value::String(raw) if matches!(raw.trim(), "GET" | "HEAD") => {}
+                        _ => return Err("input.method 必须是 GET 或 HEAD".to_string()),
+                    }
+                }
+                validate_optional_nonempty_string(obj, "path")?;
+                validate_optional_nonempty_string(obj, "focus")?;
+                if let Some(value) = obj.get("analyze") {
+                    match value {
+                        Value::Null | Value::Bool(_) => {}
+                        _ => return Err("input.analyze 必须是布尔值".to_string()),
+                    }
+                }
+            }
+            TaskKind::ReadEvidence => {
+                let kind = match obj.get("kind") {
+                    Some(Value::String(raw)) => raw.trim(),
+                    _ => return Err(
+                        "缺少 kind：input.kind 必须是 report/task_log/snapshot_file/task_ledger"
+                            .to_string(),
+                    ),
+                };
+                if !matches!(
+                    kind,
+                    "report" | "task_log" | "snapshot_file" | "task_ledger"
+                ) {
+                    return Err(
+                        "input.kind 必须是 report、task_log、snapshot_file 或 task_ledger"
+                            .to_string(),
+                    );
+                }
+                if kind != "task_ledger" {
+                    validate_optional_nonempty_string(obj, "id")?;
+                    let has_id = obj
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .is_some_and(|value| !value.is_empty());
+                    if !has_id {
+                        return Err("缺少 id：该 kind 需要提供 input.id".to_string());
+                    }
+                }
+                if kind == "snapshot_file" {
+                    let path = obj
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|value| !value.is_empty())
+                        .ok_or_else(|| "snapshot_file 需要提供 input.path".to_string())?;
+                    if path.starts_with('/') || path.contains("..") {
+                        return Err("input.path 必须是快照内相对路径且不能包含 ..".to_string());
+                    }
+                }
+                if let Some(value) = obj.get("max_chars") {
+                    match value {
+                        Value::Null => {}
+                        Value::Number(number) => {
+                            let Some(max) = number.as_u64() else {
+                                return Err(
+                                    "input.max_chars 必须是 200 到 20000 的整数".to_string()
+                                );
+                            };
+                            if !(200..=20000).contains(&max) {
+                                return Err("input.max_chars 必须在 200 到 20000 之间".to_string());
+                            }
+                        }
+                        _ => return Err("input.max_chars 必须是 200 到 20000 的整数".to_string()),
                     }
                 }
             }
@@ -705,6 +995,315 @@ impl Default for ToolManager {
     }
 }
 
+impl ToolRouteTable {
+    /// Render the routing table into the Workflow system prompt section.
+    pub fn render_prompt(&self) -> String {
+        let mut out = String::new();
+        for entry in &self.entries {
+            out.push_str(&render_tool_route_line(&entry.spec));
+            out.push('\n');
+        }
+        if !self.unavailable.is_empty() {
+            let listed: Vec<String> = self
+                .unavailable
+                .iter()
+                .map(|(name, reason)| format!("{name}（{reason}）"))
+                .collect();
+            let more = if self.omitted_unavailable > 0 {
+                format!("，另有 {} 个", self.omitted_unavailable)
+            } else {
+                String::new()
+            };
+            out.push_str(&format!(
+                "- 当前不可用工具（未配置；如确需诊断可派发一次，执行报告会说明故障原因，不要重复派发）：{}{more}\n",
+                listed.join("、")
+            ));
+        }
+        if self.omitted_custom > 0 {
+            out.push_str(&format!(
+                "- 另有 {} 个工具未在本轮路由表列出（可通过 /api/tools 查看完整目录）\n",
+                self.omitted_custom
+            ));
+        }
+        out
+    }
+}
+
+fn route_clip(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let mut clipped: String = text.chars().take(max_chars.saturating_sub(1)).collect();
+    clipped.push('…');
+    clipped
+}
+
+fn route_required_fields(schema: &Value) -> Vec<String> {
+    schema
+        .get("required")
+        .and_then(Value::as_array)
+        .map(|items| {
+            items
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|field| !field.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn render_tool_route_line(spec: &ToolSpec) -> String {
+    let usage = route_clip(spec.prompt_usage.trim(), ROUTE_TABLE_PROMPT_USAGE_MAX_CHARS);
+    let mut hints: Vec<String> = Vec::new();
+    let required = route_required_fields(&spec.input_schema);
+    if !required.is_empty() {
+        hints.push(format!("必填:{}", required.join(",")));
+    }
+    if spec.requires_materials {
+        hints.push("需材料".to_string());
+    } else {
+        hints.push("无需材料".to_string());
+    }
+    if spec.network == ToolNetwork::External {
+        hints.push("外部网络".to_string());
+    }
+    if spec.scope == ToolScope::Remote {
+        hints.push("远程主机".to_string());
+    }
+    if let Some(timeout) = spec.timeout_secs.filter(|value| *value > 0) {
+        hints.push(format!("超时{timeout}s"));
+    }
+    if hints.is_empty() {
+        format!("- {}: {usage}", spec.name)
+    } else {
+        format!("- {}: {usage} [{}]", spec.name, hints.join(" | "))
+    }
+}
+
+fn route_spec_availability(
+    spec: &ToolSpec,
+    availability: &ToolAvailability,
+    layer: &ToolLayerConfig,
+    hosts: &SshHostsConfig,
+    states: &BTreeMap<String, McpDiscoveryState>,
+) -> (bool, Option<String>) {
+    if !spec.enabled {
+        return (false, Some("工具已禁用".to_string()));
+    }
+    match spec.source {
+        ToolSource::Builtin => match spec.kind {
+            TaskKind::Search => (
+                availability.search,
+                (!availability.search)
+                    .then(|| "搜索服务未配置（检查 search.provider/base_url/api_key）".to_string()),
+            ),
+            TaskKind::Dialogue => (
+                availability.dialogue,
+                (!availability.dialogue)
+                    .then(|| "对话服务未配置（检查 dialogue 角色或 BATON_DIALOGUE_*）".to_string()),
+            ),
+            TaskKind::Fingerprint => (
+                availability.fingerprint,
+                (!availability.fingerprint)
+                    .then(|| "指纹服务未配置（检查 fingerprint.mode 与模型/索引配置）".to_string()),
+            ),
+            TaskKind::ModelProbe => (
+                availability.probe,
+                (!availability.probe).then(|| {
+                    "模型 Probe 未启用（检查 [probe] enabled 与 exploration 角色配置）".to_string()
+                }),
+            ),
+            TaskKind::RemoteProbe => (true, None),
+            _ => (true, None),
+        },
+        ToolSource::Cli => match spec
+            .cli
+            .as_ref()
+            .map(|cfg| cfg.scope)
+            .unwrap_or(ToolScope::Local)
+        {
+            ToolScope::Local => (true, None),
+            ToolScope::Remote => {
+                let host_id = spec
+                    .cli
+                    .as_ref()
+                    .and_then(|cfg| cfg.ssh_host.as_deref())
+                    .unwrap_or("");
+                match hosts.hosts.get(host_id) {
+                    Some(host) if host.enabled => (true, None),
+                    Some(_) => (false, Some(format!("SSH 主机已禁用：{host_id}"))),
+                    None => (false, Some(format!("SSH 主机不存在：{host_id}"))),
+                }
+            }
+        },
+        ToolSource::Mcp => {
+            let server_id = spec
+                .mcp
+                .as_ref()
+                .map(|binding| binding.server_id.as_str())
+                .unwrap_or("");
+            let server_enabled = layer
+                .mcp_servers
+                .get(server_id)
+                .is_some_and(|server| server.enabled);
+            if !server_enabled {
+                (false, Some(format!("MCP server 已禁用：{server_id}")))
+            } else {
+                match states.get(server_id) {
+                    Some(state) if state.status == "ok" => (true, None),
+                    Some(state) if state.status == "error" => (
+                        false,
+                        Some(
+                            state
+                                .error
+                                .clone()
+                                .unwrap_or_else(|| "MCP server 发现失败".to_string()),
+                        ),
+                    ),
+                    _ => (false, Some("MCP server 尚未发现".to_string())),
+                }
+            }
+        }
+    }
+}
+
+const ROUTE_SYNONYM_GROUPS: &[&[&str]] = &[
+    &[
+        "reverse",
+        "逆向",
+        "ida",
+        "ghidra",
+        "gdb",
+        "objdump",
+        "disassemble",
+        "反编译",
+    ],
+    &[
+        "crypto", "密码", "rsa", "aes", "cipher", "加密", "解密", "hash",
+    ],
+    &["web", "网络", "http", "https", "sql", "xss", "url", "接口"],
+    &[
+        "misc",
+        "隐写",
+        "stego",
+        "forensics",
+        "取证",
+        "图片",
+        "压缩包",
+    ],
+    &["pwn", "溢出", "rop", "heap", "栈", "二进制", "elf"],
+    &["search", "搜索", "writeup", "公开", "资料"],
+    &["fingerprint", "指纹", "匹配", "知识库", "候选"],
+    &["shell", "命令", "执行", "terminal", "bash"],
+    &["dialogue", "对话", "建议", "推理", "咨询"],
+];
+
+fn is_cjk(ch: char) -> bool {
+    ('\u{4e00}'..='\u{9fff}').contains(&ch)
+}
+
+fn tokenize_route_text(text: &str) -> BTreeSet<String> {
+    const STOP_WORDS: &[&str] = &[
+        "the", "and", "for", "with", "from", "this", "that", "to", "of", "in", "on", "is", "are",
+        "be", "or", "as", "by", "it", "at", "an", "we", "you", "task", "input",
+    ];
+    let mut tokens = BTreeSet::new();
+    let mut ascii = String::new();
+    let mut cjk_run: Vec<char> = Vec::new();
+
+    let flush_ascii = |ascii: &mut String, tokens: &mut BTreeSet<String>| {
+        if ascii.len() >= 2 && !STOP_WORDS.contains(&ascii.as_str()) {
+            tokens.insert(ascii.clone());
+        }
+        ascii.clear();
+    };
+    let flush_cjk = |run: &mut Vec<char>, tokens: &mut BTreeSet<String>| {
+        if run.len() == 2 || run.len() == 3 || run.len() == 4 {
+            tokens.insert(run.iter().collect::<String>());
+        }
+        for pair in run.windows(2) {
+            tokens.insert(pair.iter().collect::<String>());
+        }
+        run.clear();
+    };
+
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() {
+            flush_cjk(&mut cjk_run, &mut tokens);
+            ascii.push(ch.to_ascii_lowercase());
+        } else if is_cjk(ch) {
+            flush_ascii(&mut ascii, &mut tokens);
+            cjk_run.push(ch);
+        } else {
+            flush_ascii(&mut ascii, &mut tokens);
+            flush_cjk(&mut cjk_run, &mut tokens);
+        }
+    }
+    flush_ascii(&mut ascii, &mut tokens);
+    flush_cjk(&mut cjk_run, &mut tokens);
+    tokens
+}
+
+fn expand_route_tokens(tokens: BTreeSet<String>) -> BTreeSet<String> {
+    let mut expanded = tokens.clone();
+    for token in &tokens {
+        for group in ROUTE_SYNONYM_GROUPS {
+            if group.iter().any(|word| *word == token) {
+                for word in *group {
+                    expanded.insert((*word).to_string());
+                }
+            }
+        }
+    }
+    expanded
+}
+
+fn route_doc_tokens(spec: &ToolSpec) -> Vec<(String, f64)> {
+    let tags = spec
+        .cli
+        .as_ref()
+        .map(|cfg| cfg.tags.join(" "))
+        .unwrap_or_default();
+    let mut weights: BTreeMap<String, f64> = BTreeMap::new();
+    let mut add_field = |text: &str, weight: f64| {
+        for token in tokenize_route_text(text) {
+            weights
+                .entry(token)
+                .and_modify(|current| *current = current.max(weight))
+                .or_insert(weight);
+        }
+    };
+    add_field(&spec.name, 2.0);
+    add_field(&tags, 1.5);
+    add_field(&spec.title, 1.2);
+    add_field(&spec.description, 1.0);
+    add_field(&spec.prompt_usage, 0.8);
+    add_field(&spec.fields.join(" "), 0.5);
+    weights.into_iter().collect()
+}
+
+fn route_relevance(spec: &ToolSpec, query: &str, has_materials: bool) -> f64 {
+    if query.trim().is_empty() {
+        return 0.0;
+    }
+    let query_tokens = expand_route_tokens(tokenize_route_text(query));
+    if query_tokens.is_empty() {
+        return 0.0;
+    }
+    let mut score = 0.0f64;
+    for (token, weight) in route_doc_tokens(spec) {
+        if query_tokens.contains(&token) {
+            score += weight;
+        }
+    }
+    if spec.requires_materials && !has_materials {
+        score *= 0.85;
+    }
+    (score * 1000.0).round() / 1000.0
+}
+
 fn initial_mcp_states(layer: &ToolLayerConfig) -> BTreeMap<String, McpDiscoveryState> {
     layer
         .mcp_servers
@@ -761,6 +1360,14 @@ fn build_tool_view(
                         "指纹服务未配置（检查 fingerprint.mode 与模型/索引配置）".to_string()
                     }),
                 ),
+                TaskKind::ModelProbe => (
+                    probe_available(config),
+                    (!probe_available(config)).then(|| {
+                        "模型 Probe 未启用（检查 [probe] enabled 与 exploration 角色配置）"
+                            .to_string()
+                    }),
+                ),
+                TaskKind::RemoteProbe => (true, None),
                 _ => (true, None),
             },
             ToolSource::Cli => {
@@ -1505,7 +2112,7 @@ fn builtin_specs() -> Vec<ToolSpec> {
                     "shell",
                     "命令执行",
                     "在独立尝试工作区中运行 shell 命令（本地进程，非 OS 沙箱）。",
-                    r#"{"command":"...","timeout_secs":可选整数}；在隔离副本中执行命令。仅用于明确必要的分析命令，不要尝试访问宿主原始文件、其他题目目录或外部凭据。"#,
+                    r#"{"command":"...","timeout_secs":可选整数}；在隔离副本中执行命令；工作区根目录已包含题目材料副本，直接使用相对文件名，不要用 find / 全盘搜索宿主。仅用于明确必要的分析命令，不要尝试访问宿主原始文件、其他题目目录或外部凭据。"#,
                     json!({
                         "type": "object",
                         "required": ["command"],
@@ -1550,12 +2157,13 @@ fn builtin_specs() -> Vec<ToolSpec> {
                     "fingerprint",
                     "指纹匹配",
                     "使用本地知识库/嵌入模型匹配材料指纹，返回相似知识条目与来源。",
-                    r#"{"material_id":"可选材料ID","filename":"可选文件名"}；本地知识库指纹匹配。"#,
+                    r#"{"material_id":"可选材料ID","filename":"可选文件名","query":"可选文本描述"}；本地知识库指纹匹配（query 直接检索文本描述，如技术假设或线索）。"#,
                     json!({
                         "type": "object",
                         "properties": {
                             "material_id": {"type": "string", "description": "可选材料 ID"},
-                            "filename": {"type": "string", "description": "可选文件名"}
+                            "filename": {"type": "string", "description": "可选文件名"},
+                            "query": {"type": "string", "minLength": 1, "description": "可选自由文本描述/假设，用于直接检索知识库"}
                         }
                     }),
                     true,
@@ -1585,6 +2193,75 @@ fn builtin_specs() -> Vec<ToolSpec> {
                     vec![
                         "向已配置的对话模型发送脱敏后的目标、事实、材料元数据与已授权摘录".to_string(),
                     ],
+                    None,
+                ),
+                builtin_tool(
+                    TaskKind::ModelProbe,
+                    "model_probe",
+                    "模型 Probe 分析",
+                    "用 Probe 模型只读分析材料元数据/允许分享的摘录，返回摘要、观察与知识检索查询。",
+                    r#"{"material_id":"可选材料ID","filename":"可选文件名","focus":"可选关注点"}；让 Probe 模型分析材料，输出只作参考。"#,
+                    json!({
+                        "type": "object",
+                        "properties": {
+                            "material_id": {"type": "string", "description": "可选材料 ID"},
+                            "filename": {"type": "string", "description": "可选文件名"},
+                            "focus": {"type": "string", "description": "可选关注点"}
+                        }
+                    }),
+                    true,
+                    ToolNetwork::External,
+                    vec![
+                        "向已配置的 Probe 模型发送脱敏后的目标、材料元数据与允许分享的摘录".to_string(),
+                    ],
+                    None,
+                ),
+                builtin_tool(
+                    TaskKind::RemoteProbe,
+                    "remote_probe",
+                    "远程探测",
+                    "对题目提供的远程 HTTP/TCP 目标做有界探测（单目标、单请求），可选用 Probe 模型分析响应。",
+                    r#"{"target":"URL 或 host:port","mode":"http|banner","method":"GET|HEAD","path":"/","focus":"可选关注点","analyze":true}；只探测用户明确提供的单一目标，不扫描网段。"#,
+                    json!({
+                        "type": "object",
+                        "required": ["target"],
+                        "properties": {
+                            "target": {"type": "string", "description": "URL（http/https）或 host:port"},
+                            "mode": {"type": "string", "enum": ["http", "banner"], "description": "探测模式，默认 http"},
+                            "method": {"type": "string", "enum": ["GET", "HEAD"], "description": "HTTP 方法，默认 GET"},
+                            "path": {"type": "string", "description": "HTTP 路径，默认 /"},
+                            "focus": {"type": "string", "description": "可选 Probe 模型分析关注点"},
+                            "analyze": {"type": "boolean", "description": "是否用 Probe 模型分析响应，默认 true（Probe 启用时）"}
+                        }
+                    }),
+                    false,
+                    ToolNetwork::External,
+                    vec![
+                        "向指定目标发起一次有界 HTTP/TCP 探测（不跟随重定向、不扫描网段）".to_string(),
+                        "可能调用 Probe 模型分析脱敏后的响应摘要，产生外部调用费用".to_string(),
+                    ],
+                    None,
+                ),
+                builtin_tool(
+                    TaskKind::ReadEvidence,
+                    "read_evidence",
+                    "读取背景证据",
+                    "按稳定 ID 只读读取报告、任务日志、快照文件或任务台账，避免重新执行任务获取背景。",
+                    r#"{"kind":"report|task_log|snapshot_file|task_ledger","id":"报告/任务/快照ID","path":"快照内文件路径","offset":"可选起始行号（0 起）","max_chars":4000}；只读读取已有背景证据；长日志用 offset 分段读取，不要反复派发 shell 截取。"#,
+                    json!({
+                        "type": "object",
+                        "required": ["kind"],
+                        "properties": {
+                            "kind": {"type": "string", "enum": ["report", "task_log", "snapshot_file", "task_ledger"]},
+                            "id": {"type": "string", "description": "report/task_log 使用 report_id；snapshot_file 使用 snapshot_id"},
+                            "path": {"type": "string", "description": "snapshot_file 的快照内相对路径"},
+                            "offset": {"type": "number", "minimum": 0, "description": "可选起始行号（0 起），用于分段读取任务日志/快照文本"},
+                            "max_chars": {"type": "number", "minimum": 200, "maximum": 20000, "description": "返回文本上限，默认 4000"}
+                        }
+                    }),
+                    false,
+                    ToolNetwork::Local,
+                    vec!["只读读取本题目已保存的报告、日志、快照文件与任务台账".to_string()],
                     None,
                 ),
             ]
@@ -1631,11 +2308,11 @@ mod tests {
     fn builtin_registry_lists_all_six_tools_uniquely() {
         let tools = ToolManager::builtin();
         let specs = tools.specs();
-        assert_eq!(specs.len(), 6);
+        assert_eq!(specs.len(), 9);
         let mut names: Vec<&str> = specs.iter().map(|s| s.name.as_str()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 6);
+        assert_eq!(names.len(), 9);
         for kind in [
             TaskKind::TextAnalysis,
             TaskKind::Inspect,
@@ -1643,6 +2320,9 @@ mod tests {
             TaskKind::Search,
             TaskKind::Fingerprint,
             TaskKind::Dialogue,
+            TaskKind::ModelProbe,
+            TaskKind::RemoteProbe,
+            TaskKind::ReadEvidence,
         ] {
             let spec = tools.spec_for(kind);
             assert_eq!(tools.kind_from_name(&spec.name), Some(kind));
@@ -1814,7 +2494,7 @@ mod tests {
     fn from_layer_loads_cli_tools_and_disabled_builtins() {
         let tools = ToolManager::from_layer(layer_with_cli(), SshHostsConfig::default());
         let specs = tools.specs();
-        assert_eq!(specs.len(), 7);
+        assert_eq!(specs.len(), 10);
         let checksec = tools.find_by_name("checksec").expect("cli tool");
         assert_eq!(checksec.kind, TaskKind::Custom);
         assert_eq!(checksec.source, ToolSource::Cli);
@@ -2112,5 +2792,77 @@ mod tests {
         let spec = tools.find_by_name("mcp__fake__echo").unwrap();
         assert!(!spec.enabled);
         assert!(tools.resolve_tool("mcp__fake__echo").is_err());
+    }
+
+    #[test]
+    fn route_table_hides_unavailable_builtins_and_lists_reasons() {
+        let tools = ToolManager::builtin();
+        let availability = ToolAvailability {
+            search: false,
+            dialogue: false,
+            fingerprint: false,
+            probe: true,
+        };
+        let context = ToolRouteContext {
+            query: "请联网搜索 writeup，并向对话模型咨询建议".to_string(),
+            has_materials: false,
+        };
+        let table = tools.route_table(&availability, &context);
+        let names: Vec<&str> = table
+            .entries
+            .iter()
+            .map(|entry| entry.spec.name.as_str())
+            .collect();
+        assert!(names.contains(&"text_analysis"));
+        assert!(names.contains(&"inspect"));
+        assert!(names.contains(&"shell"));
+        assert!(!names.contains(&"search"));
+        assert!(!names.contains(&"dialogue"));
+        assert!(!names.contains(&"fingerprint"));
+        assert_eq!(table.unavailable.len(), 3);
+        let rendered = table.render_prompt();
+        assert!(rendered.contains("当前不可用工具"));
+        assert!(rendered.contains("搜索服务未配置"));
+        assert!(rendered.contains("对话服务未配置"));
+        assert!(rendered.contains("指纹服务未配置"));
+        // Built-in entries carry required-field and material hints.
+        assert!(rendered.contains("必填:mode"));
+        assert!(rendered.contains("需材料"));
+    }
+
+    #[test]
+    fn route_table_ranks_custom_tools_by_relevance_and_caps_count() {
+        let mut layer = ToolLayerConfig::default();
+        for index in 0..15 {
+            let mut cfg = cli_config();
+            cfg.title = format!("通用工具 {index}");
+            cfg.description = "通用辅助工具，不针对特定题型".to_string();
+            cfg.tags = vec!["utility".to_string()];
+            layer.cli_tools.insert(format!("tool_{index:02}"), cfg);
+        }
+        let mut checksec = cli_config();
+        checksec.title = "Checksec 逆向分析".to_string();
+        checksec.description = "检查 ELF 二进制保护机制".to_string();
+        checksec.tags = vec!["binary".to_string(), "pwn".to_string(), "逆向".to_string()];
+        layer.cli_tools.insert("checksec".to_string(), checksec);
+        let tools = ToolManager::from_layer(layer, SshHostsConfig::default());
+
+        let context = ToolRouteContext {
+            query: "逆向分析一个 ELF 二进制，检查保护和漏洞".to_string(),
+            has_materials: true,
+        };
+        let table = tools.route_table(&ToolAvailability::default(), &context);
+        let custom_names: Vec<&str> = table
+            .entries
+            .iter()
+            .filter(|entry| entry.spec.source == ToolSource::Cli)
+            .map(|entry| entry.spec.name.as_str())
+            .collect();
+        assert_eq!(custom_names.len(), ROUTE_TABLE_MAX_CUSTOM_TOOLS);
+        assert_eq!(custom_names.first().copied(), Some("checksec"));
+        assert_eq!(table.omitted_custom, 16 - ROUTE_TABLE_MAX_CUSTOM_TOOLS);
+        let rendered = table.render_prompt();
+        assert!(rendered.contains("必填:filename,format"));
+        assert!(rendered.contains("另有 4 个工具未在本轮路由表列出"));
     }
 }

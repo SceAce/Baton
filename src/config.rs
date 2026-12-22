@@ -146,6 +146,10 @@ pub struct FingerprintConfig {
     pub index_path: Option<PathBuf>,
     pub min_score: f64,
     pub max_candidates: usize,
+    /// Fuse keyword and semantic candidates (hybrid retrieval) for
+    /// `embedding` and `local_model` modes. Off by default so the existing
+    /// single-backend semantics are preserved.
+    pub fusion: bool,
 }
 
 impl fmt::Debug for FingerprintConfig {
@@ -161,6 +165,7 @@ impl fmt::Debug for FingerprintConfig {
             .field("index_path", &self.index_path)
             .field("min_score", &self.min_score)
             .field("max_candidates", &self.max_candidates)
+            .field("fusion", &self.fusion)
             .finish()
     }
 }
@@ -178,6 +183,7 @@ impl Default for FingerprintConfig {
             index_path: None,
             min_score: 0.28,
             max_candidates: 3,
+            fusion: false,
         }
     }
 }
@@ -356,6 +362,76 @@ impl Default for DialogueConfig {
     }
 }
 
+/// Model-assisted Probe configuration.
+///
+/// Disabled by default so existing mock/offline behavior and tests stay
+/// unchanged. When enabled, the Probe module asks the `exploration` role for a
+/// read-only analysis (summary, observations, fingerprint text and knowledge
+/// queries); remote probes can request the same analysis for captured network
+/// responses.
+#[derive(Clone, Debug)]
+pub struct ProbeConfig {
+    pub enabled: bool,
+    pub max_input_chars: usize,
+    pub timeout_secs: u64,
+}
+
+impl Default for ProbeConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_input_chars: 6000,
+            timeout_secs: 60,
+        }
+    }
+}
+
+pub const PROBE_MAX_INPUT_CHARS_MIN: usize = 500;
+pub const PROBE_MAX_INPUT_CHARS_MAX: usize = 20_000;
+
+pub fn validate_probe_config(probe: &ProbeConfig) -> Result<(), String> {
+    if !(PROBE_MAX_INPUT_CHARS_MIN..=PROBE_MAX_INPUT_CHARS_MAX).contains(&probe.max_input_chars) {
+        return Err(format!(
+            "probe.max_input_chars 必须在 {PROBE_MAX_INPUT_CHARS_MIN} 到 {PROBE_MAX_INPUT_CHARS_MAX} 之间"
+        ));
+    }
+    if probe.timeout_secs == 0 {
+        return Err("probe.timeout_secs 必须大于 0".to_string());
+    }
+    Ok(())
+}
+
+/// Automatic lifecycle for the local embedding service used by
+/// `fingerprint.mode = "local_model"`.
+///
+/// When `auto_start` is true and the configured fingerprint endpoint is a
+/// loopback URL that is not already reachable, Baton starts
+/// `scripts/fingerprint/serve_embeddings.py` as a child process on startup and
+/// waits for `/health` before serving requests. The child is terminated when
+/// Baton shuts down. Remote endpoints are never auto-started.
+#[derive(Clone, Debug)]
+pub struct EmbeddingServiceConfig {
+    pub auto_start: bool,
+    pub python: Option<PathBuf>,
+    pub script: PathBuf,
+    pub model: Option<PathBuf>,
+    pub startup_timeout_secs: u64,
+    pub log_path: Option<PathBuf>,
+}
+
+impl Default for EmbeddingServiceConfig {
+    fn default() -> Self {
+        Self {
+            auto_start: true,
+            python: None,
+            script: PathBuf::from("scripts/fingerprint/serve_embeddings.py"),
+            model: None,
+            startup_timeout_secs: 60,
+            log_path: None,
+        }
+    }
+}
+
 impl DialogueConfig {
     pub fn is_configured(&self) -> bool {
         non_empty(self.base_url.as_deref()).is_some()
@@ -421,6 +497,8 @@ pub struct AppConfig {
     pub fingerprint: FingerprintConfig,
     pub search: SearchConfig,
     pub dialogue: DialogueConfig,
+    pub probe: ProbeConfig,
+    pub embedding_service: EmbeddingServiceConfig,
     pub limits: LimitsConfig,
     pub max_workers: usize,
     /// `0` means unlimited upload size.
@@ -467,6 +545,8 @@ impl Default for AppConfig {
             fingerprint: FingerprintConfig::default(),
             search: SearchConfig::default(),
             dialogue: DialogueConfig::default(),
+            probe: ProbeConfig::default(),
+            embedding_service: EmbeddingServiceConfig::default(),
             limits: LimitsConfig::default(),
             max_workers: DEFAULT_MAX_WORKERS,
             max_upload_bytes: DEFAULT_MAX_UPLOAD_BYTES,
@@ -630,6 +710,7 @@ struct EnvValues {
     fingerprint_index: Option<String>,
     fingerprint_min_score: Option<f64>,
     fingerprint_max_candidates: Option<usize>,
+    fingerprint_fusion: Option<bool>,
 
     search_provider: Option<String>,
     search_base_url: Option<String>,
@@ -647,6 +728,17 @@ struct EnvValues {
     dialogue_small_model: Option<String>,
     dialogue_reasoning_model: Option<String>,
     dialogue_timeout_secs: Option<u64>,
+
+    probe_enabled: Option<bool>,
+    probe_max_input_chars: Option<usize>,
+    probe_timeout_secs: Option<u64>,
+
+    embedding_auto_start: Option<bool>,
+    embedding_python: Option<String>,
+    embedding_script: Option<String>,
+    embedding_model: Option<String>,
+    embedding_startup_timeout_secs: Option<u64>,
+    embedding_log: Option<String>,
 }
 
 impl EnvValues {
@@ -689,6 +781,8 @@ impl EnvValues {
             fingerprint_index: env_str("BATON_FINGERPRINT_INDEX"),
             fingerprint_min_score: env_f64("BATON_FINGERPRINT_MIN_SCORE"),
             fingerprint_max_candidates: env_usize("BATON_FINGERPRINT_MAX_CANDIDATES"),
+            fingerprint_fusion: env_str("BATON_FINGERPRINT_FUSION")
+                .map(|value| crate::util::parse_boolish(&value)),
 
             search_provider: env_str("BATON_SEARCH_PROVIDER"),
             search_base_url: env_str("BATON_SEARCH_BASE_URL"),
@@ -706,6 +800,19 @@ impl EnvValues {
             dialogue_small_model: env_str("BATON_DIALOGUE_SMALL_MODEL"),
             dialogue_reasoning_model: env_str("BATON_DIALOGUE_REASONING_MODEL"),
             dialogue_timeout_secs: env_u64("BATON_DIALOGUE_TIMEOUT_SECS"),
+
+            probe_enabled: env_str("BATON_PROBE_ENABLED")
+                .map(|value| crate::util::parse_boolish(&value)),
+            probe_max_input_chars: env_usize("BATON_PROBE_MAX_INPUT_CHARS"),
+            probe_timeout_secs: env_u64("BATON_PROBE_TIMEOUT_SECS"),
+
+            embedding_auto_start: env_str("BATON_EMBEDDING_AUTO_START")
+                .map(|value| crate::util::parse_boolish(&value)),
+            embedding_python: env_str("BATON_EMBEDDING_PYTHON"),
+            embedding_script: env_str("BATON_EMBEDDING_SCRIPT"),
+            embedding_model: env_str("BATON_EMBEDDING_MODEL"),
+            embedding_startup_timeout_secs: env_u64("BATON_EMBEDDING_STARTUP_TIMEOUT_SECS"),
+            embedding_log: env_str("BATON_EMBEDDING_LOG"),
         }
     }
 
@@ -737,6 +844,7 @@ impl EnvValues {
             || self.fingerprint_index.is_some()
             || self.fingerprint_min_score.is_some()
             || self.fingerprint_max_candidates.is_some()
+            || self.fingerprint_fusion.is_some()
     }
 
     fn has_fingerprint_endpoint(&self) -> bool {
@@ -794,6 +902,33 @@ fn apply_common_env(cfg: &mut AppConfig, env: &EnvValues) {
     if let Some(v) = env.max_wall_seconds {
         cfg.limits.max_wall_seconds = Some(v);
     }
+    if let Some(v) = env.probe_enabled {
+        cfg.probe.enabled = v;
+    }
+    if let Some(v) = env.probe_max_input_chars {
+        cfg.probe.max_input_chars = v.clamp(PROBE_MAX_INPUT_CHARS_MIN, PROBE_MAX_INPUT_CHARS_MAX);
+    }
+    if let Some(v) = env.probe_timeout_secs {
+        cfg.probe.timeout_secs = v.max(1);
+    }
+    if let Some(v) = env.embedding_auto_start {
+        cfg.embedding_service.auto_start = v;
+    }
+    if let Some(v) = &env.embedding_python {
+        cfg.embedding_service.python = Some(PathBuf::from(v));
+    }
+    if let Some(v) = &env.embedding_script {
+        cfg.embedding_service.script = PathBuf::from(v);
+    }
+    if let Some(v) = &env.embedding_model {
+        cfg.embedding_service.model = Some(PathBuf::from(v));
+    }
+    if let Some(v) = env.embedding_startup_timeout_secs {
+        cfg.embedding_service.startup_timeout_secs = v.max(1);
+    }
+    if let Some(v) = &env.embedding_log {
+        cfg.embedding_service.log_path = Some(PathBuf::from(v));
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -812,6 +947,8 @@ struct TomlConfig {
     search: TomlSearch,
     fingerprint: TomlFingerprint,
     dialogue: TomlDialogue,
+    probe: TomlProbe,
+    embedding_service: TomlEmbeddingService,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -921,12 +1058,32 @@ struct TomlFingerprint {
     model: Option<String>,
     api_key: Option<String>,
     api_key_env: Option<String>,
+    fusion: Option<bool>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
 #[serde(default)]
 struct TomlDialogue {
     timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct TomlProbe {
+    enabled: Option<bool>,
+    max_input_chars: Option<usize>,
+    timeout_secs: Option<u64>,
+}
+
+#[derive(Debug, Default, serde::Deserialize)]
+#[serde(default)]
+struct TomlEmbeddingService {
+    auto_start: Option<bool>,
+    python: Option<String>,
+    script: Option<String>,
+    model: Option<String>,
+    startup_timeout_secs: Option<u64>,
+    log_path: Option<String>,
 }
 
 fn trim_opt(value: Option<String>) -> Option<String> {
@@ -1154,6 +1311,7 @@ fn validate_catalog(cfg: &AppConfig) -> Result<(), String> {
     if cfg.dialogue.timeout_secs == 0 {
         return Err("dialogue.timeout_secs 必须大于 0".to_string());
     }
+    validate_probe_config(&cfg.probe)?;
     Ok(())
 }
 
@@ -1437,6 +1595,9 @@ fn apply_toml(cfg: &mut AppConfig, parsed: TomlConfig) -> Result<(), String> {
         }
         fc.max_candidates = max_candidates;
     }
+    if let Some(fusion) = fp.fusion {
+        fc.fusion = fusion;
+    }
     if let Some(timeout) = fp.timeout_secs {
         if timeout == 0 {
             return Err("fingerprint.timeout_secs 必须大于 0".to_string());
@@ -1462,6 +1623,39 @@ fn apply_toml(cfg: &mut AppConfig, parsed: TomlConfig) -> Result<(), String> {
             return Err("dialogue.timeout_secs 必须大于 0".to_string());
         }
         cfg.dialogue.timeout_secs = timeout;
+    }
+
+    if let Some(enabled) = parsed.probe.enabled {
+        cfg.probe.enabled = enabled;
+    }
+    if let Some(max_input_chars) = parsed.probe.max_input_chars {
+        cfg.probe.max_input_chars = max_input_chars;
+    }
+    if let Some(timeout) = parsed.probe.timeout_secs {
+        cfg.probe.timeout_secs = timeout;
+    }
+    validate_probe_config(&cfg.probe)?;
+
+    if let Some(enabled) = parsed.embedding_service.auto_start {
+        cfg.embedding_service.auto_start = enabled;
+    }
+    if let Some(python) = trim_opt(parsed.embedding_service.python) {
+        cfg.embedding_service.python = Some(PathBuf::from(python));
+    }
+    if let Some(script) = trim_opt(parsed.embedding_service.script) {
+        cfg.embedding_service.script = PathBuf::from(script);
+    }
+    if let Some(model) = trim_opt(parsed.embedding_service.model) {
+        cfg.embedding_service.model = Some(PathBuf::from(model));
+    }
+    if let Some(timeout) = parsed.embedding_service.startup_timeout_secs {
+        if timeout == 0 {
+            return Err("embedding_service.startup_timeout_secs 必须大于 0".to_string());
+        }
+        cfg.embedding_service.startup_timeout_secs = timeout;
+    }
+    if let Some(log_path) = trim_opt(parsed.embedding_service.log_path) {
+        cfg.embedding_service.log_path = Some(PathBuf::from(log_path));
     }
 
     validate_catalog(cfg)?;
@@ -1766,6 +1960,7 @@ impl AppConfig {
         fp.index_path = env.fingerprint_index.clone().map(PathBuf::from);
         fp.min_score = env.fingerprint_min_score.unwrap_or(0.28);
         fp.max_candidates = env.fingerprint_max_candidates.unwrap_or(3).max(1);
+        fp.fusion = env.fingerprint_fusion.unwrap_or(false);
         if matches!(
             fp.mode,
             FingerprintMode::Embedding | FingerprintMode::LocalModel
@@ -1805,6 +2000,12 @@ impl AppConfig {
             materialize_legacy_dialogue(&mut cfg);
             cfg.legacy_endpoint_style = true;
         }
+        cfg.probe.enabled = env.probe_enabled.unwrap_or(false);
+        cfg.probe.max_input_chars = env
+            .probe_max_input_chars
+            .unwrap_or(6000)
+            .clamp(PROBE_MAX_INPUT_CHARS_MIN, PROBE_MAX_INPUT_CHARS_MAX);
+        cfg.probe.timeout_secs = env.probe_timeout_secs.unwrap_or(60).max(1);
 
         cfg
     }
@@ -2011,6 +2212,9 @@ impl AppConfig {
             }
             if let Some(max_candidates) = env.fingerprint_max_candidates {
                 cfg.fingerprint.max_candidates = max_candidates.max(1);
+            }
+            if let Some(fusion) = env.fingerprint_fusion {
+                cfg.fingerprint.fusion = fusion;
             }
             if env.has_fingerprint_endpoint()
                 && matches!(
@@ -2380,6 +2584,16 @@ mod tests {
         let mut cfg_limit = AppConfig::default();
         apply_toml(&mut cfg_limit, parsed_limit).expect("positive limit");
         assert_eq!(cfg_limit.max_upload_bytes, 8192);
+    }
+
+    #[test]
+    fn fingerprint_fusion_defaults_false_and_parses_toml_true() {
+        assert!(!AppConfig::default().fingerprint.fusion);
+        let parsed: TomlConfig =
+            toml::from_str("[fingerprint]\nfusion = true\n").expect("parse TOML");
+        let mut cfg = AppConfig::default();
+        apply_toml(&mut cfg, parsed).expect("apply TOML");
+        assert!(cfg.fingerprint.fusion);
     }
 
     #[test]

@@ -54,6 +54,7 @@ fn candidate_decision_req(
         request_id: Some(request_id.to_string()),
         action: action.to_string(),
         note: note.map(str::to_string),
+        expected_status: None,
     }
 }
 

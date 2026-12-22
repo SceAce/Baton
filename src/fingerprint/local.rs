@@ -23,6 +23,7 @@ use crate::types::{
     FingerprintCandidate, FingerprintInput, FingerprintResult, MaterialKind, ModuleStatus,
 };
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex};
 
 /// Default KB location relative to the runtime working directory. When this
 /// exact path is missing, the compiled-in copy is used instead.
@@ -73,6 +74,30 @@ struct RawKbEntry {
 ///   `Err` naming the line; no silent skipping.
 pub(super) fn load_kb(config: &FingerprintConfig) -> Result<Vec<KbEntry>, String> {
     load_kb_from_path(&config.kb_path, allows_embedded_fallback(&config.kb_path))
+}
+
+/// In-memory KB cache shared by one `FingerprintService`: parsed entries are
+/// reused across matches until the configured path changes or the service is
+/// reconfigured. Avoids re-reading and re-parsing the JSONL KB on every
+/// material/report fingerprint call.
+pub(super) type KbCache = Mutex<Option<(PathBuf, Arc<Vec<KbEntry>>)>>;
+
+pub(super) fn load_kb_cached(
+    config: &FingerprintConfig,
+    cache: &KbCache,
+) -> Result<Arc<Vec<KbEntry>>, String> {
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((path, entries)) = guard.as_ref() {
+            if path == &config.kb_path {
+                return Ok(entries.clone());
+            }
+        }
+    }
+    let entries = Arc::new(load_kb(config)?);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some((config.kb_path.clone(), entries.clone()));
+    Ok(entries)
 }
 
 pub(super) fn allows_embedded_fallback(path: &Path) -> bool {
@@ -484,19 +509,13 @@ pub(super) fn score_text_candidates(
 }
 
 /// Local backend entry point for free text (executor reports).
-pub(super) fn match_text_local(config: &FingerprintConfig, text: &str) -> FingerprintResult {
+pub(super) fn match_text_local(
+    config: &FingerprintConfig,
+    entries: &[KbEntry],
+    text: &str,
+) -> FingerprintResult {
     let backend = "local-keyword";
-    let entries = match load_kb(config) {
-        Ok(entries) => entries,
-        Err(error) => {
-            return FingerprintResult::failure(
-                ModuleStatus::Error,
-                backend,
-                format!("无法加载本地指纹知识库：{error}"),
-            );
-        }
-    };
-    let candidates = score_text_candidates(&entries, text, config.min_score, config.max_candidates);
+    let candidates = score_text_candidates(entries, text, config.min_score, config.max_candidates);
     let status = if candidates.is_empty() {
         ModuleStatus::NoMatch
     } else {
@@ -517,20 +536,11 @@ pub(super) fn match_text_local(config: &FingerprintConfig, text: &str) -> Finger
 /// never performs network I/O and never falls back to another backend.
 pub(super) fn match_local(
     config: &FingerprintConfig,
+    entries: &[KbEntry],
     input: &FingerprintInput,
 ) -> FingerprintResult {
     let backend = "local-keyword";
-    let entries = match load_kb(config) {
-        Ok(entries) => entries,
-        Err(error) => {
-            return FingerprintResult::failure(
-                ModuleStatus::Error,
-                backend,
-                format!("无法加载本地指纹知识库：{error}"),
-            );
-        }
-    };
-    let candidates = score_candidates(&entries, input, config.min_score, config.max_candidates);
+    let candidates = score_candidates(entries, input, config.min_score, config.max_candidates);
     let status = if candidates.is_empty() {
         ModuleStatus::NoMatch
     } else {

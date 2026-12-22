@@ -6,9 +6,11 @@
 
 use crate::error::{AppError, AppResult};
 use crate::types::*;
-use crate::util::{canonical_json, now_rfc3339, parse_rfc3339, sha256_hex};
+use crate::util::{canonical_json, new_id, now_rfc3339, parse_rfc3339, sha256_hex};
 use chrono::Utc;
-use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Row, Transaction, TransactionBehavior,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -17,8 +19,6 @@ use std::sync::Arc;
 use tokio::sync::{broadcast, Mutex};
 
 const SCHEMA: &str = r#"
-PRAGMA foreign_keys = ON;
-
 CREATE TABLE IF NOT EXISTS problems (
   id TEXT PRIMARY KEY,
   request_id TEXT UNIQUE,
@@ -157,6 +157,15 @@ CREATE INDEX IF NOT EXISTS idx_reports_problem ON reports(problem_id);
 CREATE INDEX IF NOT EXISTS idx_reports_pending ON reports(problem_id, processed_round, late);
 CREATE INDEX IF NOT EXISTS idx_reports_observer ON reports(observer_processed);
 
+CREATE TABLE IF NOT EXISTS report_digests (
+  report_id TEXT PRIMARY KEY REFERENCES reports(id) ON DELETE CASCADE,
+  problem_id TEXT NOT NULL,
+  task_id TEXT NOT NULL,
+  digest_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_report_digests_problem ON report_digests(problem_id);
+
 CREATE TABLE IF NOT EXISTS messages (
   id TEXT PRIMARY KEY,
   problem_id TEXT NOT NULL REFERENCES problems(id) ON DELETE CASCADE,
@@ -187,6 +196,120 @@ CREATE TABLE IF NOT EXISTS conclusions (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_conclusions_problem ON conclusions(problem_id);
+
+CREATE TABLE IF NOT EXISTS knowledge_items (
+  id TEXT PRIMARY KEY,
+  problem_id TEXT NOT NULL REFERENCES problems(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL,
+  text TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  confidence TEXT NOT NULL DEFAULT 'medium',
+  verify_by TEXT,
+  created_round INTEGER,
+  updated_round INTEGER,
+  supersedes TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  head_revision INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_problem ON knowledge_items(problem_id, status, kind);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_knowledge_items_problem_id ON knowledge_items(problem_id, id);
+
+CREATE TABLE IF NOT EXISTS knowledge_revisions (
+  problem_id TEXT NOT NULL,
+  knowledge_id TEXT NOT NULL,
+  revision INTEGER NOT NULL,
+  kind TEXT NOT NULL,
+  nature TEXT NOT NULL DEFAULT 'claim' CHECK(nature IN ('observation','claim','assumption','conclusion','exclusion')),
+  verification TEXT NOT NULL DEFAULT 'unverified' CHECK(verification IN ('unverified','verified','disputed','refuted')),
+  lifecycle TEXT NOT NULL DEFAULT 'active' CHECK(lifecycle IN ('active','superseded','retracted')),
+  text TEXT NOT NULL,
+  confidence TEXT NOT NULL DEFAULT 'medium',
+  verify_by TEXT,
+  project_revision INTEGER NOT NULL DEFAULT 1,
+  material_scope_json TEXT NOT NULL DEFAULT '{"kind":"unknown"}',
+  previous_revision INTEGER,
+  supersedes_knowledge_id TEXT,
+  supersedes_revision INTEGER,
+  superseded_by_knowledge_id TEXT,
+  superseded_by_revision INTEGER,
+  reason TEXT,
+  actor_type TEXT NOT NULL DEFAULT 'model',
+  actor_id TEXT NOT NULL DEFAULT 'workflow',
+  round INTEGER,
+  run_id TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (problem_id, knowledge_id, revision),
+  FOREIGN KEY(problem_id, knowledge_id) REFERENCES knowledge_items(problem_id, id) ON DELETE CASCADE
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_revisions_item ON knowledge_revisions(problem_id, knowledge_id, revision);
+
+CREATE TABLE IF NOT EXISTS knowledge_evidence (
+  problem_id TEXT NOT NULL,
+  knowledge_id TEXT NOT NULL,
+  knowledge_revision INTEGER NOT NULL,
+  evidence_kind TEXT NOT NULL,
+  evidence_id TEXT NOT NULL,
+  source_revision TEXT NOT NULL DEFAULT 'unknown',
+  relation TEXT NOT NULL DEFAULT 'provenance' CHECK(relation IN ('supports','contradicts','context','provenance')),
+  material_version_id TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (problem_id, knowledge_id, knowledge_revision, evidence_kind, evidence_id, source_revision, relation),
+  FOREIGN KEY(problem_id, knowledge_id, knowledge_revision) REFERENCES knowledge_revisions(problem_id, knowledge_id, revision) ON DELETE CASCADE
+);
+CREATE TABLE IF NOT EXISTS project_revisions (
+  problem_id TEXT NOT NULL REFERENCES problems(id) ON DELETE CASCADE,
+  revision INTEGER NOT NULL,
+  title TEXT NOT NULL,
+  objective TEXT NOT NULL,
+  scope_json TEXT NOT NULL DEFAULT '{}',
+  constraints_json TEXT NOT NULL DEFAULT '[]',
+  acceptance_criteria_json TEXT NOT NULL DEFAULT '[]',
+  stop_conditions_json TEXT NOT NULL DEFAULT '[]',
+  flag_format TEXT,
+  previous_revision INTEGER,
+  created_at TEXT NOT NULL,
+  actor_type TEXT NOT NULL DEFAULT 'user',
+  actor_id TEXT NOT NULL DEFAULT 'local',
+  reason TEXT,
+  PRIMARY KEY(problem_id, revision)
+);
+
+CREATE TABLE IF NOT EXISTS state_changes (
+  id TEXT PRIMARY KEY,
+  problem_id TEXT NOT NULL REFERENCES problems(id) ON DELETE CASCADE,
+  change_seq INTEGER NOT NULL,
+  change_set_id TEXT NOT NULL,
+  at TEXT NOT NULL,
+  actor_type TEXT NOT NULL,
+  actor_id TEXT NOT NULL,
+  component TEXT NOT NULL,
+  entity_type TEXT NOT NULL,
+  entity_id TEXT NOT NULL,
+  change_type TEXT NOT NULL,
+  before_ref TEXT,
+  after_ref TEXT,
+  reason_code TEXT,
+  reason TEXT,
+  evidence_refs_json TEXT NOT NULL DEFAULT '[]',
+  request_id TEXT,
+  run_id TEXT,
+  format_version INTEGER NOT NULL DEFAULT 1,
+  event_seq INTEGER,
+  migration_batch TEXT,
+  UNIQUE(problem_id, change_seq)
+);
+CREATE INDEX IF NOT EXISTS idx_state_changes_entity ON state_changes(problem_id, entity_type, entity_id, change_seq);
+CREATE INDEX IF NOT EXISTS idx_state_changes_set ON state_changes(problem_id, change_set_id);
+
+CREATE TABLE IF NOT EXISTS migration_anomalies (
+  id TEXT PRIMARY KEY,
+  migration_batch TEXT NOT NULL,
+  problem_id TEXT,
+  anomaly_type TEXT NOT NULL,
+  detail_json TEXT NOT NULL,
+  created_at TEXT NOT NULL
+);
 
 CREATE TABLE IF NOT EXISTS decision_runs (
   id TEXT PRIMARY KEY,
@@ -356,6 +479,34 @@ pub struct Store {
     event_retention: Option<usize>,
     data_dir: PathBuf,
     db_path: PathBuf,
+    read_only: bool,
+}
+
+#[cfg(unix)]
+fn harden_path_mode(path: &Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    if let Ok(metadata) = std::fs::metadata(path) {
+        let mut permissions = metadata.permissions();
+        if permissions.mode() & 0o777 != mode {
+            permissions.set_mode(mode);
+            let _ = std::fs::set_permissions(path, permissions);
+        }
+    }
+}
+
+#[cfg(not(unix))]
+fn harden_path_mode(_path: &Path, _mode: u32) {}
+
+fn harden_data_dir(data_dir: &Path) {
+    harden_path_mode(data_dir, 0o700);
+}
+
+fn harden_db_files(db_path: &Path) {
+    harden_path_mode(db_path, 0o600);
+    for suffix in ["-wal", "-shm"] {
+        let path = PathBuf::from(format!("{}{}", db_path.display(), suffix));
+        harden_path_mode(&path, 0o600);
+    }
 }
 
 type ClaimedAttemptRow = (
@@ -405,41 +556,2758 @@ fn problem_limit_reached_tx(tx: &Transaction<'_>, problem_id: &str) -> AppResult
     Ok(cost_reached || time_reached)
 }
 
-/// Bring an existing `baton.db` up to the current schema without losing data.
+/// Current on-disk schema version stored in `PRAGMA user_version`.
 ///
-/// `CREATE TABLE IF NOT EXISTS` cannot add columns to an existing table, so
-/// additive columns are checked with `PRAGMA table_info` and added with
-/// `ALTER TABLE`. Each migration is idempotent and safe across restarts.
-fn migrate_problem_columns(conn: &Connection) -> AppResult<()> {
-    let columns: Vec<String> = {
-        let mut stmt = conn.prepare("PRAGMA table_info(problems)")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+/// Version 0 is the pre-versioning schema (including the transient knowledge
+/// tables). Version 1 introduces immutable project/knowledge revisions,
+/// durable `state_changes`, version-bound evidence and transactional
+/// migration. A database with a newer version is opened read-only.
+pub const SCHEMA_VERSION: i64 = 1;
+const MIGRATION_BATCH_V1: &str = "schema-v1";
+
+fn table_has_column(conn: &Connection, table: &str, column: &str) -> AppResult<bool> {
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+    let mut found = false;
+    for row in rows {
+        if row? == column {
+            found = true;
+        }
+    }
+    Ok(found)
+}
+
+/// Bring version-0 databases to version 1 inside the caller's transaction.
+/// All steps are idempotent so a failed migration can be retried from scratch
+/// on the isolated copy; `user_version` is written by the caller only after
+/// this function succeeds.
+fn migrate_to_v1(conn: &Connection) -> AppResult<()> {
+    conn.execute_batch(SCHEMA)?;
+    if !table_has_column(conn, "problems", "model_retry_count")? {
+        conn.execute(
+            "ALTER TABLE problems ADD COLUMN model_retry_count INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !table_has_column(conn, "knowledge_items", "head_revision")? {
+        conn.execute(
+            "ALTER TABLE knowledge_items ADD COLUMN head_revision INTEGER NOT NULL DEFAULT 1",
+            [],
+        )?;
+    }
+    let old_evidence = !table_has_column(conn, "knowledge_evidence", "knowledge_revision")?;
+    type OldEvidenceRow = (
+        Option<String>,
+        String,
+        Option<i64>,
+        String,
+        String,
+        Option<String>,
+        String,
+    );
+    let mut old_evidence_rows: Vec<OldEvidenceRow> = Vec::new();
+    if old_evidence {
+        let mut stmt = conn.prepare(
+            "SELECT k.problem_id, e.knowledge_id, k.head_revision, e.evidence_kind,
+                    e.evidence_id, e.material_version_id, e.created_at
+             FROM knowledge_evidence e
+             LEFT JOIN knowledge_items k ON k.id = e.knowledge_id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, Option<String>>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<i64>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, Option<String>>(5)?,
+                r.get::<_, String>(6)?,
+            ))
+        })?;
+        for row in rows {
+            old_evidence_rows.push(row?);
+        }
+    }
+    backfill_knowledge_items(conn)?;
+    backfill_project_revisions(conn)?;
+    backfill_knowledge_revisions(conn)?;
+    if old_evidence {
+        conn.execute_batch("PRAGMA defer_foreign_keys = ON;")?;
+        conn.execute_batch(
+            r#"CREATE TABLE knowledge_evidence_v2 (
+  problem_id TEXT NOT NULL,
+  knowledge_id TEXT NOT NULL,
+  knowledge_revision INTEGER NOT NULL,
+  evidence_kind TEXT NOT NULL,
+  evidence_id TEXT NOT NULL,
+  source_revision TEXT NOT NULL DEFAULT 'unknown',
+  relation TEXT NOT NULL DEFAULT 'provenance' CHECK(relation IN ('supports','contradicts','context','provenance')),
+  material_version_id TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (problem_id, knowledge_id, knowledge_revision, evidence_kind, evidence_id, source_revision, relation),
+  FOREIGN KEY(problem_id, knowledge_id, knowledge_revision) REFERENCES knowledge_revisions(problem_id, knowledge_id, revision) ON DELETE CASCADE
+);"#,
+        )?;
+        let now = now_rfc3339();
+        for (problem_id, knowledge_id, knowledge_revision, kind, id, mat, created_at) in
+            &old_evidence_rows
+        {
+            match (problem_id, knowledge_revision) {
+                (Some(problem_id), Some(knowledge_revision)) => {
+                    conn.execute(
+                        "INSERT OR IGNORE INTO knowledge_evidence_v2(problem_id, knowledge_id, knowledge_revision, evidence_kind, evidence_id, source_revision, relation, material_version_id, created_at)
+                         VALUES (?1,?2,?3,?4,?5,'unknown','provenance',?6,?7)",
+                        params![
+                            problem_id,
+                            knowledge_id,
+                            knowledge_revision,
+                            kind,
+                            id,
+                            mat,
+                            created_at
+                        ],
+                    )?;
+                }
+                _ => {
+                    // Orphan reference from the pre-FK table: preserve it in
+                    // a restricted reconciliation list instead of dropping it.
+                    conn.execute(
+                        "INSERT INTO migration_anomalies(id, migration_batch, problem_id, anomaly_type, detail_json, created_at)
+                         VALUES (?1,?2,NULL,'orphan_knowledge_evidence',?3,?4)",
+                        params![
+                            new_id("anm"),
+                            MIGRATION_BATCH_V1,
+                            serde_json::to_string(&json!({
+                                "knowledge_id": knowledge_id,
+                                "evidence_kind": kind,
+                                "evidence_id": id,
+                                "material_version_id": mat,
+                                "source_created_at": created_at,
+                            }))
+                            .unwrap_or_else(|_| "{}".into()),
+                            now,
+                        ],
+                    )?;
+                }
+            }
+        }
+        conn.execute_batch(
+            "DROP TABLE knowledge_evidence;
+             ALTER TABLE knowledge_evidence_v2 RENAME TO knowledge_evidence;",
+        )?;
+    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_knowledge_evidence_item ON knowledge_evidence(problem_id, knowledge_id, knowledge_revision);",
+    )?;
+    backfill_report_digests(conn)?;
+    record_migration_changes(conn)?;
+    Ok(())
+}
+
+fn backfill_project_revisions(conn: &Connection) -> AppResult<()> {
+    type ProjectRow = (String, String, String, i64, String);
+    let mut rows_data: Vec<ProjectRow> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT p.id, p.title, p.target, p.target_revision, p.created_at
+             FROM problems p
+             WHERE NOT EXISTS (SELECT 1 FROM project_revisions r WHERE r.problem_id = p.id)",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+            ))
+        })?;
+        for row in rows {
+            rows_data.push(row?);
+        }
+    }
+    for (problem_id, title, target, revision, created_at) in rows_data {
+        conn.execute(
+            "INSERT INTO project_revisions(problem_id, revision, title, objective, scope_json, constraints_json, acceptance_criteria_json, stop_conditions_json, created_at, actor_type, actor_id, reason)
+             VALUES (?1,?2,?3,?4,'{\"kind\":\"unknown\"}','[]','[]','[]',?5,'migration','migration','baseline observed at migration; earlier revisions unavailable')",
+            params![problem_id, revision, title, target, created_at],
+        )?;
+    }
+    Ok(())
+}
+
+fn knowledge_nature_for_kind(kind: &str) -> &'static str {
+    match kind {
+        "fact" => "claim",
+        "assumption" => "assumption",
+        "excluded" => "exclusion",
+        _ => "claim",
+    }
+}
+
+fn backfill_knowledge_revisions(conn: &Connection) -> AppResult<()> {
+    type RowData = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<i64>,
+        Option<i64>,
+        Option<String>,
+        String,
+        i64,
+        i64,
+    );
+    let mut rows_data: Vec<RowData> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT k.id, k.problem_id, k.kind, k.text, k.status, k.confidence, k.verify_by,
+                    k.supersedes, k.created_round, k.updated_round, k.supersedes,
+                    k.created_at, k.head_revision, p.target_revision
+             FROM knowledge_items k
+             JOIN problems p ON p.id = k.problem_id
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM knowledge_revisions r
+                 WHERE r.problem_id = k.problem_id AND r.knowledge_id = k.id AND r.revision = k.head_revision
+             )",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, Option<String>>(6)?,
+                r.get::<_, Option<String>>(7)?,
+                r.get::<_, Option<i64>>(8)?,
+                r.get::<_, Option<i64>>(9)?,
+                r.get::<_, Option<String>>(10)?,
+                r.get::<_, String>(11)?,
+                r.get::<_, i64>(12)?,
+                r.get::<_, i64>(13)?,
+            ))
+        })?;
+        for row in rows {
+            rows_data.push(row?);
+        }
+    }
+    for (
+        id,
+        problem_id,
+        kind,
+        text,
+        status,
+        confidence,
+        verify_by,
+        supersedes,
+        created_round,
+        _updated_round,
+        _supersedes_again,
+        created_at,
+        head_revision,
+        project_revision,
+    ) in rows_data
+    {
+        let lifecycle = match status.as_str() {
+            "active" | "superseded" | "retracted" => status.as_str(),
+            _ => "active",
+        };
+        conn.execute(
+            "INSERT OR IGNORE INTO knowledge_revisions(problem_id, knowledge_id, revision, kind, nature, verification, lifecycle, text, confidence, verify_by, project_revision, material_scope_json, previous_revision, supersedes_knowledge_id, reason, actor_type, actor_id, round, created_at)
+             VALUES (?1,?2,?3,?4,?5,'unverified',?6,?7,?8,?9,?10,'{\"kind\":\"unknown\"}',NULL,?11,'migration baseline; original actor and verification unknown','migration','migration',?12,?13)",
+            params![
+                problem_id,
+                id,
+                head_revision,
+                kind,
+                knowledge_nature_for_kind(&kind),
+                lifecycle,
+                text,
+                confidence,
+                verify_by,
+                project_revision,
+                supersedes,
+                created_round,
+                created_at
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+fn backfill_knowledge_items(conn: &Connection) -> AppResult<()> {
+    let mut problems: Vec<(String, String, String)> = Vec::new();
+    {
+        let mut stmt = conn.prepare("SELECT id, state_json, created_at FROM problems")?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            problems.push(row?);
+        }
+    }
+    for (problem_id, state_json, created_at) in problems {
+        // Partial backfills must not drop JSON-only rows. Existing rows (even
+        // retracted/superseded ones) win by exact same-kind text, so migration
+        // never revives explicitly invalidated knowledge.
+        let mut existing: BTreeSet<(String, String)> = BTreeSet::new();
+        {
+            let mut stmt =
+                conn.prepare("SELECT kind, text FROM knowledge_items WHERE problem_id=?1")?;
+            let rows = stmt.query_map(params![problem_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                existing.insert(row?);
+            }
+        }
+        let state: FactState = serde_json::from_str(&state_json).unwrap_or_default();
+        for (kind, list) in [
+            ("fact", &state.facts),
+            ("assumption", &state.assumptions),
+            ("excluded", &state.excluded),
+        ] {
+            for text in list {
+                let trimmed = text.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if existing.contains(&(kind.to_string(), trimmed.to_string())) {
+                    continue;
+                }
+                let id = new_id("kn");
+                conn.execute(
+                    "INSERT INTO knowledge_items(id, problem_id, kind, text, status, confidence, created_round, updated_round, created_at, updated_at, head_revision)
+                     VALUES (?1,?2,?3,?4,'active','medium',0,0,?5,?5,1)",
+                    params![id, problem_id, kind, trimmed, created_at],
+                )?;
+                existing.insert((kind.to_string(), trimmed.to_string()));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct StateChangeInput {
+    pub actor_type: String,
+    pub actor_id: String,
+    pub component: String,
+    pub entity_type: String,
+    pub entity_id: String,
+    pub change_type: String,
+    pub before_ref: Option<String>,
+    pub after_ref: Option<String>,
+    pub reason_code: Option<String>,
+    pub reason: Option<String>,
+    pub evidence_refs: Vec<String>,
+    pub request_id: Option<String>,
+    pub run_id: Option<String>,
+    pub change_set_id: Option<String>,
+    pub event_seq: Option<i64>,
+    pub migration_batch: Option<String>,
+}
+
+impl StateChangeInput {
+    pub(crate) fn new(
+        actor_type: &str,
+        actor_id: &str,
+        component: &str,
+        entity_type: &str,
+        entity_id: &str,
+        change_type: &str,
+    ) -> Self {
+        Self {
+            actor_type: actor_type.to_string(),
+            actor_id: actor_id.to_string(),
+            component: component.to_string(),
+            entity_type: entity_type.to_string(),
+            entity_id: entity_id.to_string(),
+            change_type: change_type.to_string(),
+            before_ref: None,
+            after_ref: None,
+            reason_code: None,
+            reason: None,
+            evidence_refs: Vec::new(),
+            request_id: None,
+            run_id: None,
+            change_set_id: None,
+            event_seq: None,
+            migration_batch: None,
+        }
+    }
+}
+
+/// Append one durable state change inside an existing transaction.
+pub(crate) fn record_state_change_tx(
+    tx: &Transaction<'_>,
+    problem_id: &str,
+    input: &StateChangeInput,
+    now: &str,
+) -> AppResult<(String, i64)> {
+    record_state_change_conn(tx, problem_id, input, now)
+}
+
+fn record_state_change_conn(
+    conn: &Connection,
+    problem_id: &str,
+    input: &StateChangeInput,
+    now: &str,
+) -> AppResult<(String, i64)> {
+    let seq: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(change_seq),0)+1 FROM state_changes WHERE problem_id=?1",
+        params![problem_id],
+        |r| r.get(0),
+    )?;
+    let id = new_id("chg");
+    let change_set_id = input.change_set_id.clone().unwrap_or_else(|| new_id("chs"));
+    conn.execute(
+        "INSERT INTO state_changes(id, problem_id, change_seq, change_set_id, at, actor_type, actor_id, component, entity_type, entity_id, change_type, before_ref, after_ref, reason_code, reason, evidence_refs_json, request_id, run_id, format_version, event_seq, migration_batch)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,1,?19,?20)",
+        params![
+            id,
+            problem_id,
+            seq,
+            change_set_id,
+            now,
+            input.actor_type,
+            input.actor_id,
+            input.component,
+            input.entity_type,
+            input.entity_id,
+            input.change_type,
+            input.before_ref,
+            input.after_ref,
+            input.reason_code,
+            input.reason,
+            serde_json::to_string(&input.evidence_refs).unwrap_or_else(|_| "[]".into()),
+            input.request_id,
+            input.run_id,
+            input.event_seq,
+            input.migration_batch,
+        ],
+    )?;
+    Ok((id, seq))
+}
+
+fn record_migration_changes(conn: &Connection) -> AppResult<()> {
+    let problem_ids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT p.id FROM problems p
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM state_changes c
+                 WHERE c.problem_id = p.id AND c.change_type = 'schema_migrated'
+             )",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
         }
         out
     };
-    if !columns.iter().any(|name| name == "model_retry_count") {
+    let now = now_rfc3339();
+    for pid in problem_ids {
+        let mut input = StateChangeInput::new(
+            "migration",
+            "migration",
+            "migration",
+            "problem",
+            &pid,
+            "schema_migrated",
+        );
+        input.after_ref = Some(format!("schema:v{SCHEMA_VERSION}"));
+        input.reason_code = Some("schema_migration".to_string());
+        input.reason =
+            Some("migrated baseline; historical actors and times left unknown".to_string());
+        input.migration_batch = Some(MIGRATION_BATCH_V1.to_string());
+        record_state_change_conn(conn, &pid, &input, &now)?;
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Evidence references
+// ---------------------------------------------------------------------------
+
+fn parse_evidence_ref(raw: &str) -> (String, String) {
+    let trimmed = raw.trim();
+    if let Some((kind, id)) = trimmed.split_once(':') {
+        let kind = kind.trim().to_ascii_lowercase();
+        let id = id.trim();
+        if !kind.is_empty()
+            && !id.is_empty()
+            && matches!(
+                kind.as_str(),
+                "report"
+                    | "task"
+                    | "fingerprint"
+                    | "material"
+                    | "message"
+                    | "candidate"
+                    | "conclusion"
+                    | "source"
+                    | "probe"
+                    | "run"
+                    | "snapshot"
+            )
+        {
+            return (kind, id.to_string());
+        }
+    }
+    ("ref".to_string(), trimmed.to_string())
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedEvidence {
+    pub kind: String,
+    pub id: String,
+    pub source_revision: String,
+    pub relation: String,
+    pub material_version_id: Option<String>,
+}
+
+fn resolve_evidence_ref_conn(
+    conn: &Connection,
+    problem_id: &str,
+    raw: &str,
+    strict: bool,
+) -> AppResult<Option<ResolvedEvidence>> {
+    let (kind, id) = parse_evidence_ref(raw);
+    if id.is_empty() {
+        if strict {
+            return Err(AppError::conflict(
+                "invalid_evidence_ref",
+                "证据引用不能为空",
+            ));
+        }
+        return Ok(None);
+    }
+    let row: Option<(String, Option<String>)> = match kind.as_str() {
+        "material" => conn
+            .query_row(
+                "SELECT printf('v%d:%s', version_no, sha256), id FROM materials WHERE id=?1 AND problem_id=?2",
+                params![id, problem_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?,
+        "report" => conn
+            .query_row(
+                "SELECT attempt_id, NULL FROM reports WHERE id=?1 AND problem_id=?2",
+                params![id, problem_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?,
+        "task" => conn
+            .query_row(
+                "SELECT id, NULL FROM tasks WHERE id=?1 AND problem_id=?2",
+                params![id, problem_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?,
+        "fingerprint" => conn
+            .query_row(
+                "SELECT created_at, NULL FROM fingerprints WHERE id=?1 AND problem_id=?2",
+                params![id, problem_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?,
+        "message" => conn
+            .query_row(
+                "SELECT created_at, NULL FROM messages WHERE id=?1 AND problem_id=?2",
+                params![id, problem_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?,
+        "candidate" => conn
+            .query_row(
+                "SELECT status, NULL FROM candidates WHERE id=?1 AND problem_id=?2",
+                params![id, problem_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?,
+        "conclusion" => conn
+            .query_row(
+                "SELECT created_at, NULL FROM conclusions WHERE id=?1 AND problem_id=?2",
+                params![id, problem_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?,
+        "run" => conn
+            .query_row(
+                "SELECT created_at, NULL FROM decision_runs WHERE id=?1 AND problem_id=?2",
+                params![id, problem_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?,
+        "snapshot" => conn
+            .query_row(
+                "SELECT created_at, NULL FROM snapshots WHERE id=?1 AND problem_id=?2",
+                params![id, problem_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?,
+        _ => {
+            return Ok(Some(ResolvedEvidence {
+                kind,
+                id,
+                source_revision: "unresolved".to_string(),
+                relation: "provenance".to_string(),
+                material_version_id: None,
+            }));
+        }
+    };
+    match row {
+        Some((source_revision, material_version_id)) => {
+            let relation = match kind.as_str() {
+                "material" | "report" | "message" | "snapshot" => "supports",
+                // Derived metadata and judgments are provenance only; they
+                // must not be usable as independent verification support.
+                _ => "provenance",
+            };
+            Ok(Some(ResolvedEvidence {
+                kind,
+                id,
+                source_revision,
+                relation: relation.to_string(),
+                material_version_id,
+            }))
+        }
+        None => {
+            if strict {
+                Err(AppError::conflict(
+                    "invalid_evidence_ref",
+                    format!("证据引用不存在或不属于该题目：{raw}"),
+                ))
+            } else {
+                Ok(None)
+            }
+        }
+    }
+}
+
+pub(crate) fn resolve_evidence_refs_conn(
+    conn: &Connection,
+    problem_id: &str,
+    refs: &[String],
+    strict: bool,
+) -> AppResult<Vec<ResolvedEvidence>> {
+    let mut out: Vec<ResolvedEvidence> = Vec::new();
+    for raw in refs {
+        if let Some(resolved) = resolve_evidence_ref_conn(conn, problem_id, raw, strict)? {
+            if !out.contains(&resolved) {
+                out.push(resolved);
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn insert_evidence_rows_conn(
+    conn: &Connection,
+    problem_id: &str,
+    knowledge_id: &str,
+    revision: i64,
+    resolved: &[ResolvedEvidence],
+    now: &str,
+) -> AppResult<usize> {
+    let mut inserted = 0usize;
+    for ev in resolved {
+        inserted += conn.execute(
+            "INSERT OR IGNORE INTO knowledge_evidence(problem_id, knowledge_id, knowledge_revision, evidence_kind, evidence_id, source_revision, relation, material_version_id, created_at)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)",
+            params![
+                problem_id,
+                knowledge_id,
+                revision,
+                ev.kind,
+                ev.id,
+                ev.source_revision,
+                ev.relation,
+                ev.material_version_id,
+                now,
+            ],
+        )?;
+    }
+    Ok(inserted)
+}
+
+fn evidence_rows_conn(
+    conn: &Connection,
+    problem_id: &str,
+    knowledge_id: &str,
+    revision: i64,
+) -> AppResult<Vec<(String, String, String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT evidence_kind, evidence_id, source_revision, relation
+         FROM knowledge_evidence
+         WHERE problem_id=?1 AND knowledge_id=?2 AND knowledge_revision=?3",
+    )?;
+    let rows = stmt.query_map(params![problem_id, knowledge_id, revision], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn material_scope_for_revision_conn(
+    conn: &Connection,
+    problem_id: &str,
+    knowledge_id: &str,
+    revision: i64,
+) -> AppResult<String> {
+    let mut stmt = conn.prepare(
+        "SELECT e.evidence_id, m.version_no, m.sha256
+         FROM knowledge_evidence e
+         LEFT JOIN materials m ON m.id = e.evidence_id AND m.problem_id = e.problem_id
+         WHERE e.problem_id=?1 AND e.knowledge_id=?2 AND e.knowledge_revision=?3
+           AND e.evidence_kind='material'
+         ORDER BY e.evidence_id ASC",
+    )?;
+    let rows = stmt.query_map(params![problem_id, knowledge_id, revision], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, Option<i64>>(1)?,
+            r.get::<_, Option<String>>(2)?,
+        ))
+    })?;
+    let mut materials = Vec::new();
+    for row in rows {
+        let (id, version_no, sha256) = row?;
+        materials.push(json!({
+            "id": id,
+            "version_no": version_no,
+            "sha256": sha256,
+        }));
+    }
+    if materials.is_empty() {
+        Ok("{\"kind\":\"unknown\"}".to_string())
+    } else {
+        Ok(json!({"kind": "material_set", "materials": materials}).to_string())
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Knowledge revisions
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+struct KnowledgeHeadRow {
+    id: String,
+    kind: String,
+    text: String,
+    confidence: String,
+    verify_by: Option<String>,
+    head_revision: i64,
+    project_revision: i64,
+    nature: String,
+    verification: String,
+    lifecycle: String,
+    material_scope_json: String,
+    supersedes_knowledge_id: Option<String>,
+    supersedes_revision: Option<i64>,
+}
+
+fn load_knowledge_head_conn(
+    conn: &Connection,
+    problem_id: &str,
+    knowledge_id: &str,
+) -> AppResult<Option<KnowledgeHeadRow>> {
+    conn.query_row(
+        "SELECT k.id, k.kind, k.text, k.confidence, k.verify_by, k.head_revision,
+                COALESCE(r.project_revision, p.target_revision, 1),
+                COALESCE(r.nature, 'claim'),
+                COALESCE(r.verification, 'unverified'),
+                COALESCE(r.lifecycle, k.status),
+                COALESCE(r.material_scope_json, '{\"kind\":\"unknown\"}'),
+                r.supersedes_knowledge_id, r.supersedes_revision
+         FROM knowledge_items k
+         JOIN problems p ON p.id = k.problem_id
+         LEFT JOIN knowledge_revisions r
+           ON r.problem_id = k.problem_id AND r.knowledge_id = k.id AND r.revision = k.head_revision
+         WHERE k.problem_id=?1 AND k.id=?2",
+        params![problem_id, knowledge_id],
+        |r| {
+            Ok(KnowledgeHeadRow {
+                id: r.get(0)?,
+                kind: r.get(1)?,
+                text: r.get(2)?,
+                confidence: r.get(3)?,
+                verify_by: r.get(4)?,
+                head_revision: r.get(5)?,
+                project_revision: r.get(6)?,
+                nature: r.get(7)?,
+                verification: r.get(8)?,
+                lifecycle: r.get(9)?,
+                material_scope_json: r.get(10)?,
+                supersedes_knowledge_id: r.get(11)?,
+                supersedes_revision: r.get(12)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+pub(crate) struct KnowledgeActor<'a> {
+    pub actor_type: &'a str,
+    pub actor_id: &'a str,
+    pub component: &'a str,
+    pub round: Option<i64>,
+    pub run_id: Option<&'a str>,
+    pub request_id: Option<&'a str>,
+    pub reason: Option<&'a str>,
+    pub strict_evidence: bool,
+    pub change_set_id: Option<&'a str>,
+}
+
+impl<'a> KnowledgeActor<'a> {
+    pub(crate) fn workflow(round: i64, run_id: &'a str, change_set_id: Option<&'a str>) -> Self {
+        Self {
+            actor_type: "model",
+            actor_id: "workflow",
+            component: "workflow",
+            round: Some(round),
+            run_id: Some(run_id),
+            request_id: None,
+            reason: None,
+            strict_evidence: true,
+            change_set_id,
+        }
+    }
+
+    pub(crate) fn legacy(round: i64, run_id: &'a str, change_set_id: Option<&'a str>) -> Self {
+        Self {
+            strict_evidence: false,
+            ..Self::workflow(round, run_id, change_set_id)
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+#[allow(dead_code)]
+pub(crate) struct KnowledgeMutation {
+    pub knowledge_id: String,
+    pub revision: i64,
+    pub created: bool,
+    pub changed: bool,
+}
+
+fn state_change_input_for_knowledge(
+    actor: &KnowledgeActor<'_>,
+    knowledge_id: &str,
+    change_type: &str,
+    before_ref: Option<String>,
+    after_ref: Option<String>,
+    reason: Option<&str>,
+    evidence_refs: Vec<String>,
+) -> StateChangeInput {
+    let mut input = StateChangeInput::new(
+        actor.actor_type,
+        actor.actor_id,
+        actor.component,
+        "knowledge",
+        knowledge_id,
+        change_type,
+    );
+    input.before_ref = before_ref;
+    input.after_ref = after_ref;
+    input.reason_code = Some(change_type.to_string());
+    input.reason = reason.map(str::to_string);
+    input.evidence_refs = evidence_refs.into_iter().take(16).collect();
+    input.request_id = actor.request_id.map(str::to_string);
+    input.run_id = actor.run_id.map(str::to_string);
+    input.change_set_id = actor.change_set_id.map(str::to_string);
+    input
+}
+
+#[allow(clippy::too_many_arguments)]
+fn insert_knowledge_version_conn(
+    conn: &Connection,
+    problem_id: &str,
+    knowledge_id: &str,
+    revision: i64,
+    kind: &str,
+    nature: &str,
+    verification: &str,
+    lifecycle: &str,
+    text: &str,
+    confidence: &str,
+    verify_by: Option<&str>,
+    project_revision: i64,
+    previous_revision: Option<i64>,
+    supersedes_knowledge_id: Option<&str>,
+    supersedes_revision: Option<i64>,
+    superseded_by_knowledge_id: Option<&str>,
+    superseded_by_revision: Option<i64>,
+    reason: Option<&str>,
+    actor: &KnowledgeActor<'_>,
+    now: &str,
+) -> AppResult<()> {
+    conn.execute(
+        "INSERT INTO knowledge_revisions(problem_id, knowledge_id, revision, kind, nature, verification, lifecycle, text, confidence, verify_by, project_revision, material_scope_json, previous_revision, supersedes_knowledge_id, supersedes_revision, superseded_by_knowledge_id, superseded_by_revision, reason, actor_type, actor_id, round, run_id, created_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,'{\"kind\":\"unknown\"}',?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22)",
+        params![
+            problem_id,
+            knowledge_id,
+            revision,
+            kind,
+            nature,
+            verification,
+            lifecycle,
+            text,
+            confidence,
+            verify_by,
+            project_revision,
+            previous_revision,
+            supersedes_knowledge_id,
+            supersedes_revision,
+            superseded_by_knowledge_id,
+            superseded_by_revision,
+            reason,
+            actor.actor_type,
+            actor.actor_id,
+            actor.round,
+            actor.run_id,
+            now,
+        ],
+    )?;
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn update_revision_scope_and_projection_conn(
+    conn: &Connection,
+    problem_id: &str,
+    knowledge_id: &str,
+    revision: i64,
+    lifecycle: &str,
+    text: &str,
+    confidence: &str,
+    verify_by: Option<&str>,
+    supersedes: Option<&str>,
+    actor: &KnowledgeActor<'_>,
+    now: &str,
+) -> AppResult<()> {
+    let scope = material_scope_for_revision_conn(conn, problem_id, knowledge_id, revision)?;
+    conn.execute(
+        "UPDATE knowledge_revisions SET material_scope_json=?1 WHERE problem_id=?2 AND knowledge_id=?3 AND revision=?4",
+        params![scope, problem_id, knowledge_id, revision],
+    )?;
+    conn.execute(
+        "UPDATE knowledge_items SET text=?1, status=?2, confidence=?3, verify_by=?4,
+                updated_round=?5, updated_at=?6, head_revision=?7,
+                supersedes=COALESCE(?8, supersedes)
+         WHERE id=?9 AND problem_id=?10",
+        params![
+            text,
+            lifecycle,
+            confidence,
+            verify_by,
+            actor.round,
+            now,
+            revision,
+            supersedes,
+            knowledge_id,
+            problem_id,
+        ],
+    )?;
+    Ok(())
+}
+
+fn current_project_revision_conn(conn: &Connection, problem_id: &str) -> AppResult<i64> {
+    conn.query_row(
+        "SELECT target_revision FROM problems WHERE id=?1",
+        params![problem_id],
+        |r| r.get(0),
+    )
+    .map_err(Into::into)
+}
+
+/// Material scope derived from resolved references before a write. Unknown is
+/// used when no fixed material version is cited; it is never treated as
+/// project_only or as an empty material set.
+fn material_scope_json_from_resolved_conn(
+    conn: &Connection,
+    problem_id: &str,
+    resolved: &[ResolvedEvidence],
+) -> AppResult<String> {
+    let mut materials: Vec<(String, Option<i64>, Option<String>)> = Vec::new();
+    for ev in resolved.iter().filter(|ev| ev.kind == "material") {
+        if materials.iter().any(|(id, _, _)| id == &ev.id) {
+            continue;
+        }
+        let row: Option<(i64, String)> = conn
+            .query_row(
+                "SELECT version_no, sha256 FROM materials WHERE id=?1 AND problem_id=?2",
+                params![ev.id, problem_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        let (version_no, sha256) = match row {
+            Some((version_no, sha256)) => (Some(version_no), Some(sha256)),
+            None => (None, None),
+        };
+        materials.push((ev.id.clone(), version_no, sha256));
+    }
+    materials.sort_by(|a, b| a.0.cmp(&b.0));
+    if materials.is_empty() {
+        Ok("{\"kind\":\"unknown\"}".to_string())
+    } else {
+        Ok(json!({
+            "kind": "material_set",
+            "materials": materials
+                .into_iter()
+                .map(|(id, version_no, sha256)| json!({
+                    "id": id,
+                    "version_no": version_no,
+                    "sha256": sha256,
+                }))
+                .collect::<Vec<_>>()
+        })
+        .to_string())
+    }
+}
+
+/// Exact same text only counts as the same knowledge identity when the item
+/// was asserted under the same project revision and the same fixed material
+/// scope. Other versions remain separate identities.
+fn active_exact_matches_conn(
+    conn: &Connection,
+    problem_id: &str,
+    kind: &str,
+    text: &str,
+    project_revision: i64,
+    material_scope_json: &str,
+) -> AppResult<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT k.id, COALESCE(r.lifecycle, k.status),
+                COALESCE(r.project_revision, p.target_revision, 1),
+                COALESCE(r.material_scope_json, '{\"kind\":\"unknown\"}')
+         FROM knowledge_items k
+         JOIN problems p ON p.id = k.problem_id
+         LEFT JOIN knowledge_revisions r
+           ON r.problem_id = k.problem_id AND r.knowledge_id = k.id AND r.revision = k.head_revision
+         WHERE k.problem_id=?1 AND k.kind=?2 AND COALESCE(r.text, k.text)=?3
+         ORDER BY k.created_at ASC, k.rowid ASC, k.id ASC",
+    )?;
+    let rows = stmt.query_map(params![problem_id, kind, text], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+            r.get::<_, String>(3)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        let (id, lifecycle, revision, scope_json) = row?;
+        if revision == project_revision && scope_json == material_scope_json {
+            out.push((id, lifecycle));
+        }
+    }
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn create_knowledge_record_conn(
+    conn: &Connection,
+    problem_id: &str,
+    kind: &str,
+    input: &KnowledgeInput,
+    lifecycle: &str,
+    actor: &KnowledgeActor<'_>,
+    supersedes: Option<(&str, i64)>,
+    now: &str,
+) -> AppResult<KnowledgeMutation> {
+    let text = input.text.trim();
+    if text.is_empty() {
+        return Err(AppError::bad_request(
+            "empty_knowledge_text",
+            "知识正文不能为空",
+        ));
+    }
+    let project_revision: i64 = conn.query_row(
+        "SELECT target_revision FROM problems WHERE id=?1",
+        params![problem_id],
+        |r| r.get(0),
+    )?;
+    let id = new_id("kn");
+    let confidence = input
+        .confidence
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| matches!(*value, "high" | "medium" | "low"))
+        .unwrap_or("medium");
+    let nature = knowledge_nature_for_kind(kind);
+    conn.execute(
+        "INSERT INTO knowledge_items(id, problem_id, kind, text, status, confidence, verify_by, created_round, updated_round, supersedes, created_at, updated_at, head_revision)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8,?9,?10,?10,1)",
+        params![
+            id,
+            problem_id,
+            kind,
+            text,
+            lifecycle,
+            confidence,
+            input.verify_by.as_deref(),
+            actor.round,
+            supersedes.map(|(old, _)| old),
+            now,
+        ],
+    )?;
+    insert_knowledge_version_conn(
+        conn,
+        problem_id,
+        &id,
+        1,
+        kind,
+        nature,
+        "unverified",
+        lifecycle,
+        text,
+        confidence,
+        input.verify_by.as_deref(),
+        project_revision,
+        None,
+        supersedes.map(|(old, _)| old),
+        supersedes.map(|(_, rev)| rev),
+        None,
+        None,
+        actor.reason,
+        actor,
+        now,
+    )?;
+    let resolved = resolve_evidence_refs_conn(
+        conn,
+        problem_id,
+        &input.evidence_refs,
+        actor.strict_evidence,
+    )?;
+    insert_evidence_rows_conn(conn, problem_id, &id, 1, &resolved, now)?;
+    update_revision_scope_and_projection_conn(
+        conn,
+        problem_id,
+        &id,
+        1,
+        lifecycle,
+        text,
+        confidence,
+        input.verify_by.as_deref(),
+        supersedes.map(|(old, _)| old),
+        actor,
+        now,
+    )?;
+    let change = state_change_input_for_knowledge(
+        actor,
+        &id,
+        "knowledge_added",
+        None,
+        Some(format!("knowledge:{id}@r1")),
+        actor.reason,
+        input.evidence_refs.clone(),
+    );
+    record_state_change_conn(conn, problem_id, &change, now)?;
+    Ok(KnowledgeMutation {
+        knowledge_id: id,
+        revision: 1,
+        created: true,
+        changed: true,
+    })
+}
+
+/// Add a knowledge item as an explicit proposal. Exact duplicate active text
+/// reuses the existing identity and only appends a revision when new valid
+/// evidence is attached. Revoked history is never reactivated by an ordinary
+/// add; punctuation/case normalization is never used for identity.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn add_knowledge_item_tx(
+    tx: &Transaction<'_>,
+    problem_id: &str,
+    kind: &str,
+    input: &KnowledgeInput,
+    _status: &str,
+    actor: &KnowledgeActor<'_>,
+    now: &str,
+) -> AppResult<KnowledgeMutation> {
+    let text = input.text.trim();
+    if text.is_empty() {
+        return Err(AppError::bad_request(
+            "empty_knowledge_text",
+            "知识正文不能为空",
+        ));
+    }
+    let project_revision = current_project_revision_conn(tx, problem_id)?;
+    let resolved =
+        resolve_evidence_refs_conn(tx, problem_id, &input.evidence_refs, actor.strict_evidence)?;
+    let material_scope_json = material_scope_json_from_resolved_conn(tx, problem_id, &resolved)?;
+    let matches = active_exact_matches_conn(
+        tx,
+        problem_id,
+        kind,
+        text,
+        project_revision,
+        &material_scope_json,
+    )?;
+    if let Some((existing_id, _lifecycle)) = matches
+        .iter()
+        .find(|(_, lifecycle)| lifecycle == "active")
+        .cloned()
+    {
+        let Some(head) = load_knowledge_head_conn(tx, problem_id, &existing_id)? else {
+            return Err(AppError::conflict(
+                "knowledge_head_missing",
+                "知识条目缺少当前版本",
+            ));
+        };
+        // Human-decided knowledge is not silently rewritten by a model; the
+        // model's duplicate proposal is a no-op (a human can add evidence via
+        // the verification flow if needed).
+        if actor.actor_type == "model" && head.verification != "unverified" {
+            return Ok(KnowledgeMutation {
+                knowledge_id: existing_id,
+                revision: head.head_revision,
+                created: false,
+                changed: false,
+            });
+        }
+        let existing = evidence_rows_conn(tx, problem_id, &existing_id, head.head_revision)?;
+        let new_evidence: Vec<ResolvedEvidence> = resolved
+            .iter()
+            .filter(|ev| {
+                !existing.iter().any(|(kind, id, source, relation)| {
+                    kind == &ev.kind
+                        && id == &ev.id
+                        && source == &ev.source_revision
+                        && relation == &ev.relation
+                })
+            })
+            .cloned()
+            .collect();
+        if new_evidence.is_empty() {
+            return Ok(KnowledgeMutation {
+                knowledge_id: existing_id,
+                revision: head.head_revision,
+                created: false,
+                changed: false,
+            });
+        }
+        let next = head.head_revision + 1;
+        let confidence = input
+            .confidence
+            .as_deref()
+            .filter(|v| matches!(*v, "high" | "medium" | "low"))
+            .unwrap_or(&head.confidence)
+            .to_string();
+        let verify_by = input.verify_by.clone().or_else(|| head.verify_by.clone());
+        insert_knowledge_version_conn(
+            tx,
+            problem_id,
+            &head.id,
+            next,
+            &head.kind,
+            &head.nature,
+            &head.verification,
+            &head.lifecycle,
+            &head.text,
+            &confidence,
+            verify_by.as_deref(),
+            head.project_revision,
+            Some(head.head_revision),
+            head.supersedes_knowledge_id.as_deref(),
+            head.supersedes_revision,
+            None,
+            None,
+            actor.reason,
+            actor,
+            now,
+        )?;
+        tx.execute(
+            "INSERT OR IGNORE INTO knowledge_evidence(problem_id, knowledge_id, knowledge_revision, evidence_kind, evidence_id, source_revision, relation, material_version_id, created_at)
+             SELECT problem_id, knowledge_id, ?1, evidence_kind, evidence_id, source_revision, relation, material_version_id, created_at
+             FROM knowledge_evidence WHERE problem_id=?2 AND knowledge_id=?3 AND knowledge_revision=?4",
+            params![next, problem_id, head.id, head.head_revision],
+        )?;
+        insert_evidence_rows_conn(tx, problem_id, &head.id, next, &new_evidence, now)?;
+        update_revision_scope_and_projection_conn(
+            tx,
+            problem_id,
+            &head.id,
+            next,
+            &head.lifecycle,
+            &head.text,
+            &confidence,
+            verify_by.as_deref(),
+            head.supersedes_knowledge_id.as_deref(),
+            actor,
+            now,
+        )?;
+        let change = state_change_input_for_knowledge(
+            actor,
+            &head.id,
+            "knowledge_evidence_added",
+            Some(format!("knowledge:{}@r{}", head.id, head.head_revision)),
+            Some(format!("knowledge:{}@r{next}", head.id)),
+            actor.reason,
+            input.evidence_refs.clone(),
+        );
+        record_state_change_conn(tx, problem_id, &change, now)?;
+        return Ok(KnowledgeMutation {
+            knowledge_id: existing_id,
+            revision: next,
+            created: false,
+            changed: true,
+        });
+    }
+    if let Some((revoked_id, lifecycle)) = matches.first() {
+        return Err(AppError::conflict(
+            "knowledge_reactivation_required",
+            format!(
+                "知识 {revoked_id} 已处于 {lifecycle} 状态，普通新增不能重新激活；需要显式重新考虑流程"
+            ),
+        ));
+    }
+    create_knowledge_record_conn(tx, problem_id, kind, input, "active", actor, None, now)
+}
+
+pub(crate) fn retract_knowledge_tx(
+    tx: &Transaction<'_>,
+    problem_id: &str,
+    knowledge_id: &str,
+    actor: &KnowledgeActor<'_>,
+    now: &str,
+) -> AppResult<KnowledgeMutation> {
+    let Some(head) = load_knowledge_head_conn(tx, problem_id, knowledge_id)? else {
+        return Err(AppError::conflict(
+            "invalid_knowledge_target",
+            format!("撤回目标不存在或不属于该题目：{knowledge_id}"),
+        ));
+    };
+    if head.lifecycle != "active" {
+        return Err(AppError::conflict(
+            "invalid_knowledge_target",
+            format!(
+                "知识 {knowledge_id} 当前状态为 {}，不能撤回",
+                head.lifecycle
+            ),
+        ));
+    }
+    if actor.actor_type == "model" && head.verification != "unverified" {
+        return Err(AppError::conflict(
+            "human_verification_protected",
+            "人工已核验、争议或证伪的知识不能由模型直接撤回",
+        ));
+    }
+    let next = head.head_revision + 1;
+    insert_knowledge_version_conn(
+        tx,
+        problem_id,
+        &head.id,
+        next,
+        &head.kind,
+        &head.nature,
+        &head.verification,
+        "retracted",
+        &head.text,
+        &head.confidence,
+        head.verify_by.as_deref(),
+        head.project_revision,
+        Some(head.head_revision),
+        head.supersedes_knowledge_id.as_deref(),
+        head.supersedes_revision,
+        None,
+        None,
+        actor.reason.or(Some("retracted")),
+        actor,
+        now,
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO knowledge_evidence(problem_id, knowledge_id, knowledge_revision, evidence_kind, evidence_id, source_revision, relation, material_version_id, created_at)
+         SELECT problem_id, knowledge_id, ?1, evidence_kind, evidence_id, source_revision, relation, material_version_id, created_at
+         FROM knowledge_evidence WHERE problem_id=?2 AND knowledge_id=?3 AND knowledge_revision=?4",
+        params![next, problem_id, head.id, head.head_revision],
+    )?;
+    update_revision_scope_and_projection_conn(
+        tx,
+        problem_id,
+        &head.id,
+        next,
+        "retracted",
+        &head.text,
+        &head.confidence,
+        head.verify_by.as_deref(),
+        head.supersedes_knowledge_id.as_deref(),
+        actor,
+        now,
+    )?;
+    let change = state_change_input_for_knowledge(
+        actor,
+        &head.id,
+        "knowledge_retracted",
+        Some(format!("knowledge:{}@r{}", head.id, head.head_revision)),
+        Some(format!("knowledge:{}@r{next}", head.id)),
+        actor.reason,
+        Vec::new(),
+    );
+    record_state_change_conn(tx, problem_id, &change, now)?;
+    Ok(KnowledgeMutation {
+        knowledge_id: head.id,
+        revision: next,
+        created: false,
+        changed: true,
+    })
+}
+
+/// Human verification/dispute/refutation appends a new immutable revision.
+/// Requires the caller's expected revision and at least one resolvable fixed
+/// evidence reference; missing/unknown refs reject the whole change.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn verify_knowledge_tx(
+    tx: &Transaction<'_>,
+    problem_id: &str,
+    knowledge_id: &str,
+    verification: &str,
+    reason: &str,
+    evidence_refs: &[String],
+    expected_revision: Option<i64>,
+    actor: &KnowledgeActor<'_>,
+    now: &str,
+) -> AppResult<KnowledgeMutation> {
+    if !matches!(verification, "verified" | "disputed" | "refuted") {
+        return Err(AppError::bad_request(
+            "invalid_verification",
+            "核验结果必须是 verified、disputed 或 refuted",
+        ));
+    }
+    let reason = reason.trim();
+    if reason.is_empty() {
+        return Err(AppError::bad_request(
+            "reason_required",
+            "核验、争议或证伪必须填写理由",
+        ));
+    }
+    let Some(head) = load_knowledge_head_conn(tx, problem_id, knowledge_id)? else {
+        return Err(AppError::conflict(
+            "invalid_knowledge_target",
+            format!("核验目标不存在或不属于该题目：{knowledge_id}"),
+        ));
+    };
+    if head.lifecycle != "active" {
+        return Err(AppError::conflict(
+            "invalid_knowledge_target",
+            format!(
+                "知识 {knowledge_id} 当前状态为 {}，不能核验",
+                head.lifecycle
+            ),
+        ));
+    }
+    let Some(expected) = expected_revision else {
+        return Err(AppError::precondition_required(
+            "precondition_required",
+            "修改知识核验必须提供 expected_revision，请刷新后再操作",
+        )
+        .with_details(json!({"knowledge_revision": head.head_revision})));
+    };
+    if expected != head.head_revision {
+        return Err(AppError::conflict(
+            "stale_knowledge_revision",
+            "知识条目已被修改，请刷新后再核验",
+        )
+        .with_details(json!({"knowledge_revision": head.head_revision})));
+    }
+    let mut resolved = resolve_evidence_refs_conn(tx, problem_id, evidence_refs, true)?;
+    let valid_support = resolved
+        .iter()
+        .any(|ev| ev.source_revision != "unresolved" && ev.relation != "provenance");
+    if !valid_support {
+        return Err(AppError::conflict(
+            "verification_evidence_required",
+            "核验、争议或证伪必须引用至少一条可解析的同题证据",
+        ));
+    }
+    for ev in &mut resolved {
+        if ev.source_revision != "unresolved" && ev.relation != "provenance" {
+            ev.relation = match verification {
+                "verified" => "supports",
+                _ => "contradicts",
+            }
+            .to_string();
+        }
+    }
+    let next = head.head_revision + 1;
+    insert_knowledge_version_conn(
+        tx,
+        problem_id,
+        &head.id,
+        next,
+        &head.kind,
+        &head.nature,
+        verification,
+        &head.lifecycle,
+        &head.text,
+        &head.confidence,
+        head.verify_by.as_deref(),
+        head.project_revision,
+        Some(head.head_revision),
+        head.supersedes_knowledge_id.as_deref(),
+        head.supersedes_revision,
+        None,
+        None,
+        Some(reason),
+        actor,
+        now,
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO knowledge_evidence(problem_id, knowledge_id, knowledge_revision, evidence_kind, evidence_id, source_revision, relation, material_version_id, created_at)
+         SELECT problem_id, knowledge_id, ?1, evidence_kind, evidence_id, source_revision, relation, material_version_id, created_at
+         FROM knowledge_evidence WHERE problem_id=?2 AND knowledge_id=?3 AND knowledge_revision=?4",
+        params![next, problem_id, head.id, head.head_revision],
+    )?;
+    insert_evidence_rows_conn(tx, problem_id, &head.id, next, &resolved, now)?;
+    update_revision_scope_and_projection_conn(
+        tx,
+        problem_id,
+        &head.id,
+        next,
+        &head.lifecycle,
+        &head.text,
+        &head.confidence,
+        head.verify_by.as_deref(),
+        head.supersedes_knowledge_id.as_deref(),
+        actor,
+        now,
+    )?;
+    let change_type = match verification {
+        "verified" => "knowledge_verified",
+        "disputed" => "knowledge_disputed",
+        _ => "knowledge_refuted",
+    };
+    let change = state_change_input_for_knowledge(
+        actor,
+        &head.id,
+        change_type,
+        Some(format!("knowledge:{}@r{}", head.id, head.head_revision)),
+        Some(format!("knowledge:{}@r{next}", head.id)),
+        Some(reason),
+        evidence_refs.to_vec(),
+    );
+    record_state_change_conn(tx, problem_id, &change, now)?;
+    rebuild_state_projection_tx(tx, problem_id, now)?;
+    Ok(KnowledgeMutation {
+        knowledge_id: head.id,
+        revision: next,
+        created: false,
+        changed: true,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn supersede_knowledge_tx(
+    tx: &Transaction<'_>,
+    problem_id: &str,
+    old_id: &str,
+    new_input: &KnowledgeInput,
+    actor: &KnowledgeActor<'_>,
+    now: &str,
+) -> AppResult<(KnowledgeMutation, KnowledgeMutation)> {
+    let Some(old) = load_knowledge_head_conn(tx, problem_id, old_id)? else {
+        return Err(AppError::conflict(
+            "invalid_knowledge_target",
+            format!("替代目标不存在或不属于该题目：{old_id}"),
+        ));
+    };
+    if old.lifecycle != "active" {
+        return Err(AppError::conflict(
+            "invalid_knowledge_target",
+            format!("知识 {old_id} 当前状态为 {}，不能替代", old.lifecycle),
+        ));
+    }
+    if actor.actor_type == "model" && old.verification != "unverified" {
+        return Err(AppError::conflict(
+            "human_verification_protected",
+            "人工已核验、争议或证伪的知识不能由模型直接替代",
+        ));
+    }
+    let new_text = new_input.text.trim();
+    if new_text.is_empty() {
+        return Err(AppError::bad_request(
+            "empty_knowledge_text",
+            "知识正文不能为空",
+        ));
+    }
+    // Validate new evidence before any write so a failing supersede leaves the
+    // old record active.
+    let resolved = resolve_evidence_refs_conn(
+        tx,
+        problem_id,
+        &new_input.evidence_refs,
+        actor.strict_evidence,
+    )?;
+    let project_revision = current_project_revision_conn(tx, problem_id)?;
+    let material_scope_json = material_scope_json_from_resolved_conn(tx, problem_id, &resolved)?;
+    let matches = active_exact_matches_conn(
+        tx,
+        problem_id,
+        &old.kind,
+        new_text,
+        project_revision,
+        &material_scope_json,
+    )?;
+    if let Some((existing_id, lifecycle)) = matches.first() {
+        return Err(AppError::conflict(
+            "duplicate_knowledge_text",
+            format!("替代后的新内容与既有知识 {existing_id}（{lifecycle}）原文冲突"),
+        ));
+    }
+    let old_next = old.head_revision + 1;
+    // New record first (so old revision can point to it), still in the same tx.
+    let id = new_id("kn");
+    let confidence = new_input
+        .confidence
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| matches!(*value, "high" | "medium" | "low"))
+        .unwrap_or("medium");
+    tx.execute(
+        "INSERT INTO knowledge_items(id, problem_id, kind, text, status, confidence, verify_by, created_round, updated_round, supersedes, created_at, updated_at, head_revision)
+         VALUES (?1,?2,?3,?4,'active',?5,?6,?7,?7,?8,?9,?9,1)",
+        params![
+            id,
+            problem_id,
+            old.kind,
+            new_text,
+            confidence,
+            new_input.verify_by.as_deref(),
+            actor.round,
+            old.id,
+            now,
+        ],
+    )?;
+    insert_knowledge_version_conn(
+        tx,
+        problem_id,
+        &id,
+        1,
+        &old.kind,
+        &old.nature,
+        "unverified",
+        "active",
+        new_text,
+        confidence,
+        new_input.verify_by.as_deref(),
+        project_revision,
+        None,
+        Some(&old.id),
+        Some(old_next),
+        None,
+        None,
+        actor.reason,
+        actor,
+        now,
+    )?;
+    insert_evidence_rows_conn(tx, problem_id, &id, 1, &resolved, now)?;
+    update_revision_scope_and_projection_conn(
+        tx,
+        problem_id,
+        &id,
+        1,
+        "active",
+        new_text,
+        confidence,
+        new_input.verify_by.as_deref(),
+        Some(&old.id),
+        actor,
+        now,
+    )?;
+    // Mark the old record superseded with a new immutable revision.
+    insert_knowledge_version_conn(
+        tx,
+        problem_id,
+        &old.id,
+        old_next,
+        &old.kind,
+        &old.nature,
+        &old.verification,
+        "superseded",
+        &old.text,
+        &old.confidence,
+        old.verify_by.as_deref(),
+        old.project_revision,
+        Some(old.head_revision),
+        old.supersedes_knowledge_id.as_deref(),
+        old.supersedes_revision,
+        Some(&id),
+        Some(1),
+        actor.reason.or(Some("superseded")),
+        actor,
+        now,
+    )?;
+    tx.execute(
+        "INSERT OR IGNORE INTO knowledge_evidence(problem_id, knowledge_id, knowledge_revision, evidence_kind, evidence_id, source_revision, relation, material_version_id, created_at)
+         SELECT problem_id, knowledge_id, ?1, evidence_kind, evidence_id, source_revision, relation, material_version_id, created_at
+         FROM knowledge_evidence WHERE problem_id=?2 AND knowledge_id=?3 AND knowledge_revision=?4",
+        params![old_next, problem_id, old.id, old.head_revision],
+    )?;
+    update_revision_scope_and_projection_conn(
+        tx,
+        problem_id,
+        &old.id,
+        old_next,
+        "superseded",
+        &old.text,
+        &old.confidence,
+        old.verify_by.as_deref(),
+        old.supersedes_knowledge_id.as_deref(),
+        actor,
+        now,
+    )?;
+    let new_change = state_change_input_for_knowledge(
+        actor,
+        &id,
+        "knowledge_added",
+        Some(format!("knowledge:{}@r{}", old.id, old.head_revision)),
+        Some(format!("knowledge:{id}@r1")),
+        actor.reason,
+        new_input.evidence_refs.clone(),
+    );
+    record_state_change_conn(tx, problem_id, &new_change, now)?;
+    let old_change = state_change_input_for_knowledge(
+        actor,
+        &old.id,
+        "knowledge_superseded",
+        Some(format!("knowledge:{}@r{}", old.id, old.head_revision)),
+        Some(format!("knowledge:{}@r{old_next}", old.id)),
+        actor.reason,
+        vec![format!("knowledge:{id}@r1")],
+    );
+    record_state_change_conn(tx, problem_id, &old_change, now)?;
+    Ok((
+        KnowledgeMutation {
+            knowledge_id: id,
+            revision: 1,
+            created: true,
+            changed: true,
+        },
+        KnowledgeMutation {
+            knowledge_id: old.id,
+            revision: old_next,
+            created: false,
+            changed: true,
+        },
+    ))
+}
+
+/// Legacy-compatible list handling (Plan Schema v1). Legacy lists are treated
+/// as add-only proposals: exact active matches reuse the identity, new text
+/// creates an item, and items missing from the list are NEVER marked
+/// superseded. Matching revoked history is an explicit conflict.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn sync_knowledge_from_lists_tx(
+    tx: &Transaction<'_>,
+    problem_id: &str,
+    facts: &[String],
+    assumptions: &[String],
+    excluded: &[String],
+    default_refs: &[String],
+    round: Option<i64>,
+    run_id: Option<&str>,
+    now: &str,
+) -> AppResult<()> {
+    let actor = KnowledgeActor::legacy(round.unwrap_or(0), run_id.unwrap_or(""), None);
+    for (kind, list) in [
+        ("fact", facts),
+        ("assumption", assumptions),
+        ("excluded", excluded),
+    ] {
+        for text in list {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let input = KnowledgeInput {
+                text: trimmed.to_string(),
+                evidence_refs: default_refs.to_vec(),
+                confidence: None,
+                verify_by: None,
+            };
+            add_knowledge_item_tx(tx, problem_id, kind, &input, "active", &actor, now)?;
+        }
+    }
+    Ok(())
+}
+
+fn load_knowledge_items_conn(
+    conn: &Connection,
+    problem_id: &str,
+) -> AppResult<Vec<KnowledgeItemView>> {
+    let mut stmt = conn.prepare(
+        "SELECT k.id, k.problem_id, k.kind, k.text, k.status, k.confidence, k.verify_by,
+                k.created_round, k.updated_round, k.supersedes, k.created_at, k.updated_at,
+                k.head_revision, COALESCE(r.nature, 'claim'), COALESCE(r.verification, 'unverified'),
+                COALESCE(r.lifecycle, k.status), COALESCE(r.project_revision, 1),
+                COALESCE(r.material_scope_json, '{\"kind\":\"unknown\"}'),
+                e.evidence_kind, e.evidence_id, e.material_version_id,
+                r.superseded_by_knowledge_id
+         FROM knowledge_items k
+         LEFT JOIN knowledge_revisions r
+           ON r.problem_id = k.problem_id AND r.knowledge_id = k.id AND r.revision = k.head_revision
+         LEFT JOIN knowledge_evidence e
+           ON e.problem_id = k.problem_id AND e.knowledge_id = k.id AND e.knowledge_revision = k.head_revision
+         WHERE k.problem_id=?1
+         ORDER BY k.created_at ASC, k.rowid ASC, k.id ASC, e.evidence_kind ASC, e.evidence_id ASC",
+    )?;
+    let mut rows = stmt.query(params![problem_id])?;
+    let mut items: Vec<KnowledgeItemView> = Vec::new();
+    let mut index_by_id: HashMap<String, usize> = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        let idx = if let Some(idx) = index_by_id.get(&id).copied() {
+            idx
+        } else {
+            let scope_json: String = row.get(17)?;
+            let item = KnowledgeItemView {
+                id: id.clone(),
+                problem_id: row.get(1)?,
+                kind: row.get(2)?,
+                text: row.get(3)?,
+                status: row.get(4)?,
+                confidence: row.get(5)?,
+                verify_by: row.get(6)?,
+                evidence_refs: Vec::new(),
+                created_round: row.get(7)?,
+                updated_round: row.get(8)?,
+                supersedes: row.get(9)?,
+                superseded_by: row.get(21)?,
+                created_at: row.get(10)?,
+                updated_at: row.get(11)?,
+                revision: row.get(12)?,
+                nature: row.get(13)?,
+                verification: row.get(14)?,
+                lifecycle: row.get(15)?,
+                project_revision: row.get(16)?,
+                material_scope: serde_json::from_str(&scope_json)
+                    .unwrap_or_else(|_| json!({"kind": "unknown"})),
+            };
+            items.push(item);
+            let idx = items.len() - 1;
+            index_by_id.insert(id, idx);
+            idx
+        };
+        let evidence_kind: Option<String> = row.get(18)?;
+        let evidence_id: Option<String> = row.get(19)?;
+        if let (Some(kind), Some(id)) = (evidence_kind, evidence_id) {
+            let material_version_id: Option<String> = row.get(20)?;
+            let reference = KnowledgeEvidenceRef {
+                kind,
+                id,
+                material_version_id,
+            };
+            if !items[idx].evidence_refs.contains(&reference) {
+                items[idx].evidence_refs.push(reference);
+            }
+        }
+    }
+    Ok(items)
+}
+
+pub(crate) fn load_knowledge_items_tx(
+    tx: &Transaction<'_>,
+    problem_id: &str,
+) -> AppResult<Vec<KnowledgeItemView>> {
+    load_knowledge_items_conn(tx, problem_id)
+}
+
+/// Rebuild the compatibility `problems.state_json` from the current effective
+/// knowledge rows. Only current-project active items that are not disputed or
+/// refuted are projected; truncation never writes back to knowledge tables.
+pub(crate) fn rebuild_state_projection_tx(
+    tx: &Transaction<'_>,
+    problem_id: &str,
+    now: &str,
+) -> AppResult<()> {
+    let project_revision = current_project_revision_conn(tx, problem_id)?;
+    let items = load_knowledge_items_conn(tx, problem_id)?;
+    let mut facts: Vec<String> = Vec::new();
+    let mut assumptions: Vec<String> = Vec::new();
+    let mut excluded: Vec<String> = Vec::new();
+    for item in items.into_iter().filter(|item| {
+        item.lifecycle == "active"
+            && item.project_revision == project_revision
+            && !matches!(item.verification.as_str(), "disputed" | "refuted")
+    }) {
+        match item.kind.as_str() {
+            "fact" if facts.len() < 300 && !facts.contains(&item.text) => {
+                facts.push(item.text);
+            }
+            "assumption" if assumptions.len() < 300 && !assumptions.contains(&item.text) => {
+                assumptions.push(item.text);
+            }
+            "excluded" if excluded.len() < 300 && !excluded.contains(&item.text) => {
+                excluded.push(item.text);
+            }
+            _ => {}
+        }
+    }
+    let state = serde_json::to_string(&FactState {
+        facts,
+        assumptions,
+        excluded,
+    })
+    .unwrap_or_else(|_| "{\"facts\":[],\"assumptions\":[],\"excluded\":[]}".into());
+    tx.execute(
+        "UPDATE problems SET state_json=?1, updated_at=?2 WHERE id=?3",
+        params![state, now, problem_id],
+    )?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Project revisions, blockers and durable history helpers
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn insert_project_revision_tx(
+    tx: &Transaction<'_>,
+    problem_id: &str,
+    revision: i64,
+    title: &str,
+    objective: &str,
+    previous_revision: Option<i64>,
+    actor_type: &str,
+    actor_id: &str,
+    reason: Option<&str>,
+    now: &str,
+) -> AppResult<()> {
+    let previous: Option<(String, String, String, String, Option<String>)> = match previous_revision
+    {
+        Some(prev) => tx
+            .query_row(
+                "SELECT scope_json, constraints_json, acceptance_criteria_json, stop_conditions_json, flag_format
+                 FROM project_revisions WHERE problem_id=?1 AND revision=?2",
+                params![problem_id, prev],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            )
+            .optional()?,
+        None => None,
+    };
+    let (scope, constraints, acceptance, stop, flag_format) = previous.unwrap_or_else(|| {
+        (
+            "{\"kind\":\"unknown\"}".to_string(),
+            "[]".to_string(),
+            "[]".to_string(),
+            "[]".to_string(),
+            None,
+        )
+    });
+    tx.execute(
+        "INSERT INTO project_revisions(problem_id, revision, title, objective, scope_json, constraints_json, acceptance_criteria_json, stop_conditions_json, flag_format, previous_revision, created_at, actor_type, actor_id, reason)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14)",
+        params![
+            problem_id,
+            revision,
+            title,
+            objective,
+            scope,
+            constraints,
+            acceptance,
+            stop,
+            flag_format,
+            previous_revision,
+            now,
+            actor_type,
+            actor_id,
+            reason,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn open_blockers_conn(
+    conn: &Connection,
+    problem_id: &str,
+) -> AppResult<Vec<(String, i64, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT o.entity_id, o.change_seq, COALESCE(o.reason_code,'')
+         FROM state_changes o
+         WHERE o.problem_id=?1 AND o.entity_type='blocker' AND o.change_type='blocker_opened'
+           AND NOT EXISTS (
+               SELECT 1 FROM state_changes r
+               WHERE r.problem_id=o.problem_id AND r.entity_type='blocker'
+                 AND r.entity_id=o.entity_id AND r.change_type='blocker_resolved'
+                 AND r.change_seq > o.change_seq
+           )
+         ORDER BY o.change_seq ASC",
+    )?;
+    let rows = stmt.query_map(params![problem_id], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, i64>(1)?,
+            r.get::<_, String>(2)?,
+        ))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+/// Latest still-open blocker: (reason_code, message). Used when resuming a
+/// paused problem that still has an unresolved waiting condition.
+pub(crate) fn latest_open_blocker_info_conn(
+    conn: &Connection,
+    problem_id: &str,
+) -> AppResult<Option<(String, String)>> {
+    let open = open_blockers_conn(conn, problem_id)?;
+    let Some((blocker_id, _seq, reason_code)) = open.last().cloned() else {
+        return Ok(None);
+    };
+    let message: Option<String> = conn
+        .query_row(
+            "SELECT reason FROM state_changes
+             WHERE problem_id=?1 AND entity_type='blocker' AND entity_id=?2
+               AND change_type='blocker_opened'
+             ORDER BY change_seq DESC LIMIT 1",
+            params![problem_id, blocker_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(Some((reason_code, message.unwrap_or_default())))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn record_blocker_opened_tx(
+    tx: &Transaction<'_>,
+    problem_id: &str,
+    reason_code: &str,
+    message: &str,
+    source_ref: &str,
+    actor_type: &str,
+    actor_id: &str,
+    component: &str,
+    run_id: Option<&str>,
+    change_set_id: Option<&str>,
+    now: &str,
+) -> AppResult<String> {
+    let blocker_id = new_id("blr");
+    let mut input = StateChangeInput::new(
+        actor_type,
+        actor_id,
+        component,
+        "blocker",
+        &blocker_id,
+        "blocker_opened",
+    );
+    input.after_ref = Some(source_ref.to_string());
+    input.reason_code = Some(reason_code.to_string());
+    input.reason = Some(message.to_string());
+    input.run_id = run_id.map(str::to_string);
+    input.change_set_id = change_set_id.map(str::to_string);
+    record_state_change_tx(tx, problem_id, &input, now)?;
+    Ok(blocker_id)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_open_blockers_tx(
+    tx: &Transaction<'_>,
+    problem_id: &str,
+    actor_type: &str,
+    actor_id: &str,
+    component: &str,
+    reason_code: &str,
+    reason: &str,
+    request_id: Option<&str>,
+    change_set_id: Option<&str>,
+    now: &str,
+) -> AppResult<usize> {
+    let open = open_blockers_conn(tx, problem_id)?;
+    let mut count = 0usize;
+    for (blocker_id, _seq, _code) in open {
+        let mut input = StateChangeInput::new(
+            actor_type,
+            actor_id,
+            component,
+            "blocker",
+            &blocker_id,
+            "blocker_resolved",
+        );
+        input.before_ref = Some(format!("blocker:{blocker_id}"));
+        input.reason_code = Some(reason_code.to_string());
+        input.reason = Some(reason.to_string());
+        input.request_id = request_id.map(str::to_string);
+        input.change_set_id = change_set_id.map(str::to_string);
+        record_state_change_tx(tx, problem_id, &input, now)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Resolve only still-open blockers whose reason code matches the condition
+/// being explicitly cleared by this action. Other unresolved conditions stay
+/// open and visible in the overview.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn resolve_open_blockers_for_reason_tx(
+    tx: &Transaction<'_>,
+    problem_id: &str,
+    blocker_reason: &str,
+    actor_type: &str,
+    actor_id: &str,
+    component: &str,
+    reason_code: &str,
+    reason: &str,
+    request_id: Option<&str>,
+    change_set_id: Option<&str>,
+    now: &str,
+) -> AppResult<usize> {
+    let open = open_blockers_conn(tx, problem_id)?;
+    let mut count = 0usize;
+    for (blocker_id, _seq, code) in open {
+        if code != blocker_reason {
+            continue;
+        }
+        let mut input = StateChangeInput::new(
+            actor_type,
+            actor_id,
+            component,
+            "blocker",
+            &blocker_id,
+            "blocker_resolved",
+        );
+        input.before_ref = Some(format!("blocker:{blocker_id}"));
+        input.reason_code = Some(reason_code.to_string());
+        input.reason = Some(reason.to_string());
+        input.request_id = request_id.map(str::to_string);
+        input.change_set_id = change_set_id.map(str::to_string);
+        record_state_change_tx(tx, problem_id, &input, now)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+pub(crate) fn load_project_revision_conn(
+    conn: &Connection,
+    problem_id: &str,
+) -> AppResult<Option<ProjectRevisionView>> {
+    let revision: Option<i64> = conn
+        .query_row(
+            "SELECT target_revision FROM problems WHERE id=?1",
+            params![problem_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(revision) = revision else {
+        return Ok(None);
+    };
+    conn.query_row(
+        "SELECT problem_id, revision, title, objective, scope_json, constraints_json,
+                acceptance_criteria_json, stop_conditions_json, flag_format, previous_revision,
+                created_at, actor_type, actor_id, reason
+         FROM project_revisions WHERE problem_id=?1 AND revision=?2",
+        params![problem_id, revision],
+        |r| {
+            let scope_json: String = r.get(4)?;
+            let constraints_json: String = r.get(5)?;
+            let acceptance_json: String = r.get(6)?;
+            let stop_json: String = r.get(7)?;
+            Ok(ProjectRevisionView {
+                problem_id: r.get(0)?,
+                revision: r.get(1)?,
+                title: r.get(2)?,
+                objective: r.get(3)?,
+                scope: serde_json::from_str(&scope_json).unwrap_or(Value::Null),
+                constraints: serde_json::from_str(&constraints_json).unwrap_or_default(),
+                acceptance_criteria: serde_json::from_str(&acceptance_json).unwrap_or_default(),
+                stop_conditions: serde_json::from_str(&stop_json).unwrap_or_default(),
+                flag_format: r.get(8)?,
+                previous_revision: r.get(9)?,
+                created_at: r.get(10)?,
+                actor_type: r.get(11)?,
+                actor_id: r.get(12)?,
+                reason: r.get(13)?,
+            })
+        },
+    )
+    .optional()
+    .map_err(Into::into)
+}
+
+// ---------------------------------------------------------------------------
+// Report digests (rebuildable cache, never authoritative history)
+// ---------------------------------------------------------------------------
+
+#[allow(clippy::too_many_arguments)]
+fn build_report_digest(
+    report_id: &str,
+    problem_id: &str,
+    task_id: &str,
+    attempt_id: &str,
+    status: &str,
+    summary: &str,
+    known: &[String],
+    unknown: &[String],
+    blockers: &[Blocker],
+    error: Option<&str>,
+    snapshot_id: Option<&str>,
+    log_path: Option<&str>,
+    created_at: &str,
+) -> ReportDigest {
+    ReportDigest {
+        report_id: report_id.to_string(),
+        problem_id: problem_id.to_string(),
+        task_id: task_id.to_string(),
+        attempt_id: attempt_id.to_string(),
+        status: status.to_string(),
+        summary: summary.to_string(),
+        key_findings: known.iter().take(12).cloned().collect(),
+        unknown: unknown.iter().take(8).cloned().collect(),
+        blockers: blockers
+            .iter()
+            .take(8)
+            .map(|blocker| format!("{}: {}", blocker.code, blocker.message))
+            .collect(),
+        error: error.map(str::to_string),
+        snapshot_id: snapshot_id.map(str::to_string),
+        log_path: log_path.map(str::to_string),
+        created_at: created_at.to_string(),
+    }
+}
+
+fn insert_report_digest_tx(
+    tx: &Transaction<'_>,
+    digest: &ReportDigest,
+    now: &str,
+) -> AppResult<()> {
+    tx.execute(
+        "INSERT OR REPLACE INTO report_digests(report_id, problem_id, task_id, digest_json, created_at)
+         VALUES (?1,?2,?3,?4,?5)",
+        params![
+            digest.report_id,
+            digest.problem_id,
+            digest.task_id,
+            serde_json::to_string(digest).unwrap_or_else(|_| "{}".into()),
+            now,
+        ],
+    )?;
+    Ok(())
+}
+
+fn backfill_report_digests(conn: &Connection) -> AppResult<()> {
+    type BackfillReportRow = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        String,
+        Option<String>,
+    );
+    let mut rows_data: Vec<BackfillReportRow> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT r.id, r.problem_id, r.task_id, r.attempt_id, r.status, r.summary,
+                    r.known_json, r.unknown_json, r.blockers_json, r.error, r.snapshot_id,
+                    r.created_at, a.log_path
+             FROM reports r
+             LEFT JOIN task_attempts a ON a.id = r.attempt_id
+             WHERE NOT EXISTS (SELECT 1 FROM report_digests d WHERE d.report_id = r.id)",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, String>(6)?,
+                r.get::<_, String>(7)?,
+                r.get::<_, String>(8)?,
+                r.get::<_, Option<String>>(9)?,
+                r.get::<_, Option<String>>(10)?,
+                r.get::<_, String>(11)?,
+                r.get::<_, Option<String>>(12)?,
+            ))
+        })?;
+        for row in rows {
+            rows_data.push(row?);
+        }
+    }
+    for (
+        report_id,
+        problem_id,
+        task_id,
+        attempt_id,
+        status,
+        summary,
+        known_json,
+        unknown_json,
+        blockers_json,
+        error,
+        snapshot_id,
+        created_at,
+        log_path,
+    ) in rows_data
+    {
+        let known: Vec<String> = serde_json::from_str(&known_json).unwrap_or_default();
+        let unknown: Vec<String> = serde_json::from_str(&unknown_json).unwrap_or_default();
+        let blockers: Vec<Blocker> = serde_json::from_str(&blockers_json).unwrap_or_default();
+        let digest = build_report_digest(
+            &report_id,
+            &problem_id,
+            &task_id,
+            &attempt_id,
+            &status,
+            &summary,
+            &known,
+            &unknown,
+            &blockers,
+            error.as_deref(),
+            snapshot_id.as_deref(),
+            log_path.as_deref(),
+            &created_at,
+        );
         conn.execute(
-            "ALTER TABLE problems ADD COLUMN model_retry_count INTEGER NOT NULL DEFAULT 0",
-            [],
+            "INSERT OR REPLACE INTO report_digests(report_id, problem_id, task_id, digest_json, created_at)
+             VALUES (?1,?2,?3,?4,?5)",
+            params![
+                digest.report_id,
+                digest.problem_id,
+                digest.task_id,
+                serde_json::to_string(&digest).unwrap_or_else(|_| "{}".into()),
+                digest.created_at,
+            ],
         )?;
     }
     Ok(())
 }
 
+fn state_change_view_value(row: StateChangeView) -> Value {
+    serde_json::to_value(row).unwrap_or(Value::Null)
+}
+
+fn build_open_blocker_views_conn(conn: &Connection, problem_id: &str) -> AppResult<Vec<Value>> {
+    let mut stmt = conn.prepare(
+        "SELECT o.entity_id, o.change_seq, COALESCE(o.reason_code,''), o.reason, o.at
+         FROM state_changes o
+         WHERE o.problem_id=?1 AND o.entity_type='blocker' AND o.change_type='blocker_opened'
+           AND NOT EXISTS (
+               SELECT 1 FROM state_changes r
+               WHERE r.problem_id=o.problem_id AND r.entity_type='blocker'
+                 AND r.entity_id=o.entity_id AND r.change_type='blocker_resolved'
+                 AND r.change_seq > o.change_seq
+           )
+         ORDER BY o.change_seq ASC",
+    )?;
+    let rows = stmt.query_map(params![problem_id], |r| {
+        Ok(json!({
+            "blocker_id": r.get::<_, String>(0)?,
+            "opened_change_seq": r.get::<_, i64>(1)?,
+            "reason_code": r.get::<_, String>(2)?,
+            "reason": r.get::<_, Option<String>>(3)?,
+            "started_at": r.get::<_, String>(4)?,
+        }))
+    })?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+fn count_statuses_conn(conn: &Connection, sql: &str, problem_id: &str) -> AppResult<(u64, Value)> {
+    let mut stmt = conn.prepare(sql)?;
+    let rows = stmt.query_map(params![problem_id], |r| {
+        Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+    })?;
+    let mut map = serde_json::Map::new();
+    let mut total: u64 = 0;
+    for row in rows {
+        let (status, count) = row?;
+        total = total.saturating_add(count.max(0) as u64);
+        map.insert(status, json!(count));
+    }
+    Ok((total, Value::Object(map)))
+}
+
+fn build_problem_overview_conn(conn: &Connection, problem_id: &str) -> AppResult<ProblemOverview> {
+    let row: Option<(String, i64, String, Option<String>, i64)> = conn
+        .query_row(
+            "SELECT status, control_version, target, waiting_json, target_revision FROM problems WHERE id=?1",
+            params![problem_id],
+            |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((status, control_version, target, waiting_json, project_revision)) = row else {
+        return Err(AppError::not_found("problem_not_found", "题目不存在"));
+    };
+    let waiting: Option<WaitingReason> =
+        waiting_json.and_then(|raw| serde_json::from_str(&raw).ok());
+    let as_of_change_seq: i64 = conn.query_row(
+        "SELECT COALESCE(MAX(change_seq),0) FROM state_changes WHERE problem_id=?1",
+        params![problem_id],
+        |r| r.get(0),
+    )?;
+    let non_migration_changes: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM state_changes WHERE problem_id=?1 AND change_type != 'schema_migrated'",
+        params![problem_id],
+        |r| r.get(0),
+    )?;
+
+    // 1. What to do: current project definition revision.
+    let project = load_project_revision_conn(conn, problem_id)?;
+    let what_to_do = match project {
+        Some(rev) => {
+            let scope_recorded = rev.scope.get("kind").and_then(Value::as_str) != Some("unknown")
+                && !rev.scope.is_null();
+            let mut missing = Vec::new();
+            if !scope_recorded {
+                missing.push("范围");
+            }
+            if rev.constraints.is_empty() {
+                missing.push("约束");
+            }
+            if rev.acceptance_criteria.is_empty() {
+                missing.push("验收标准");
+            }
+            if rev.stop_conditions.is_empty() {
+                missing.push("停止条件");
+            }
+            if rev.flag_format.is_none() {
+                missing.push("Flag 格式");
+            }
+            let status = if missing.is_empty() {
+                "complete"
+            } else {
+                "partial"
+            };
+            CoverageView {
+                status: status.to_string(),
+                data: json!({
+                    "revision": rev.revision,
+                    "title": rev.title,
+                    "objective": rev.objective,
+                    "scope": if scope_recorded { rev.scope } else { Value::Null },
+                    "constraints": if rev.constraints.is_empty() { Value::Null } else { json!(rev.constraints) },
+                    "acceptance_criteria": if rev.acceptance_criteria.is_empty() { Value::Null } else { json!(rev.acceptance_criteria) },
+                    "stop_conditions": if rev.stop_conditions.is_empty() { Value::Null } else { json!(rev.stop_conditions) },
+                    "flag_format": rev.flag_format,
+                    "previous_revision": rev.previous_revision,
+                    "not_recorded": missing,
+                }),
+                note: if missing.is_empty() {
+                    None
+                } else {
+                    Some(format!(
+                        "工程定义第 {} 版未记录：{}",
+                        rev.revision,
+                        missing.join("、")
+                    ))
+                },
+            }
+        }
+        None => CoverageView {
+            status: "not_recorded".to_string(),
+            data: json!({"objective": target}),
+            note: Some("当前只有目标字段，其余工程定义未记录".to_string()),
+        },
+    };
+
+    // 2. What was done: full task/attempt counts with explicit scope.
+    let (total_tasks, tasks_by_status) = count_statuses_conn(
+        conn,
+        "SELECT status, COUNT(*) FROM tasks WHERE problem_id=?1 GROUP BY status ORDER BY status",
+        problem_id,
+    )?;
+    let (total_attempts, attempts_by_status) = count_statuses_conn(
+        conn,
+        "SELECT status, COUNT(*) FROM task_attempts WHERE problem_id=?1 GROUP BY status ORDER BY status",
+        problem_id,
+    )?;
+    let what_done = CoverageView {
+        status: "complete".to_string(),
+        data: json!({
+            "scope": "all_tasks_in_store",
+            "total_tasks": total_tasks,
+            "total_attempts": total_attempts,
+            "tasks_by_status": tasks_by_status,
+            "attempts_by_status": attempts_by_status,
+        }),
+        note: None,
+    };
+
+    // 3. Why: recorded conclusions with their stored evidence.
+    let mut conclusions: Vec<Value> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, run_id, round_no, content, facts_json, evidence_json, created_at
+             FROM conclusions WHERE problem_id=?1
+             ORDER BY created_at DESC, id DESC LIMIT 20",
+        )?;
+        let rows = stmt.query_map(params![problem_id], |r| {
+            let facts_json: String = r.get(4)?;
+            let evidence_json: String = r.get(5)?;
+            Ok(json!({
+                "conclusion_id": r.get::<_, String>(0)?,
+                "run_id": r.get::<_, Option<String>>(1)?,
+                "round_no": r.get::<_, Option<i64>>(2)?,
+                "content": r.get::<_, String>(3)?,
+                "facts": serde_json::from_str::<Value>(&facts_json).unwrap_or(Value::Array(Vec::new())),
+                "evidence": serde_json::from_str::<Value>(&evidence_json).unwrap_or(Value::Array(Vec::new())),
+                "created_at": r.get::<_, String>(6)?,
+            }))
+        })?;
+        for row in rows {
+            conclusions.push(row?);
+        }
+    }
+    let why = if conclusions.is_empty() {
+        CoverageView {
+            status: "not_recorded".to_string(),
+            data: json!({"conclusions": []}),
+            note: Some("当时未记录决策依据".to_string()),
+        }
+    } else {
+        CoverageView {
+            status: "partial".to_string(),
+            data: json!({"conclusions": conclusions, "task_rationales": Value::Null}),
+            note: Some("展示已明确保存的结论与证据；逐任务理由未单独记录".to_string()),
+        }
+    };
+
+    // 4. Why stopped here: current state, open blockers, last control change.
+    let open_blockers = build_open_blocker_views_conn(conn, problem_id)?;
+    let last_status_change: Option<Value> = conn
+        .query_row(
+            "SELECT id, problem_id, change_seq, change_set_id, at, actor_type, actor_id,
+                    component, entity_type, entity_id, change_type, before_ref, after_ref,
+                    reason_code, reason, evidence_refs_json, request_id, run_id,
+                    format_version, event_seq, migration_batch
+             FROM state_changes WHERE problem_id=?1 AND change_type='status_changed'
+             ORDER BY change_seq DESC LIMIT 1",
+            params![problem_id],
+            |r| {
+                let evidence_json: String = r.get(15)?;
+                Ok(state_change_view_value(StateChangeView {
+                    id: r.get(0)?,
+                    problem_id: r.get(1)?,
+                    change_seq: r.get(2)?,
+                    change_set_id: r.get(3)?,
+                    at: r.get(4)?,
+                    actor_type: r.get(5)?,
+                    actor_id: r.get(6)?,
+                    component: r.get(7)?,
+                    entity_type: r.get(8)?,
+                    entity_id: r.get(9)?,
+                    change_type: r.get(10)?,
+                    before_ref: r.get(11)?,
+                    after_ref: r.get(12)?,
+                    reason_code: r.get(13)?,
+                    reason: r.get(14)?,
+                    evidence_refs: serde_json::from_str(&evidence_json).unwrap_or_default(),
+                    request_id: r.get(16)?,
+                    run_id: r.get(17)?,
+                    format_version: r.get(18)?,
+                    event_seq: r.get(19)?,
+                    migration_batch: r.get(20)?,
+                }))
+            },
+        )
+        .optional()?;
+    let why_stopped_here = CoverageView {
+        status: if non_migration_changes > 0 {
+            "complete"
+        } else {
+            "partial"
+        }
+        .to_string(),
+        data: json!({
+            "status": status,
+            "control_version": control_version,
+            "waiting_reason": waiting,
+            "open_blockers": open_blockers,
+            "last_status_change": last_status_change,
+        }),
+        note: if non_migration_changes > 0 {
+            None
+        } else {
+            Some("旧版未记录当前状态之前的历史，原因显示为旧版未记录".to_string())
+        },
+    };
+
+    // 5. What is unresolved: open blockers, pending candidates, unverified
+    // assumptions and disputed/refuted knowledge (historical failures and
+    // resolved blockers are NOT counted as current blockers).
+    let mut pending_candidates: Vec<Value> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT id, value FROM candidates WHERE problem_id=?1 AND status='pending' ORDER BY first_seen_at DESC, id ASC LIMIT 50",
+        )?;
+        let rows = stmt.query_map(params![problem_id], |r| {
+            Ok(json!({
+                "candidate_id": r.get::<_, String>(0)?,
+                "value": r.get::<_, String>(1)?,
+            }))
+        })?;
+        for row in rows {
+            pending_candidates.push(row?);
+        }
+    }
+    let mut unverified_assumptions: Vec<Value> = Vec::new();
+    let mut disputed: Vec<Value> = Vec::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT k.id, r.nature, r.verification, r.text
+             FROM knowledge_items k
+             JOIN knowledge_revisions r ON r.problem_id=k.problem_id AND r.knowledge_id=k.id AND r.revision=k.head_revision
+             WHERE k.problem_id=?1 AND r.lifecycle='active'
+               AND (r.verification IN ('disputed','refuted')
+                    OR (r.nature='assumption' AND r.verification='unverified'))
+             ORDER BY k.created_at ASC, k.id ASC LIMIT 100",
+        )?;
+        let rows = stmt.query_map(params![problem_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+            ))
+        })?;
+        for row in rows {
+            let (id, nature, verification, text) = row?;
+            let entry = json!({
+                "knowledge_id": id,
+                "nature": nature,
+                "verification": verification,
+                "text": text,
+            });
+            if matches!(verification.as_str(), "disputed" | "refuted") {
+                disputed.push(entry);
+            } else {
+                unverified_assumptions.push(entry);
+            }
+        }
+    }
+    let empty_open = open_blockers.is_empty()
+        && pending_candidates.is_empty()
+        && unverified_assumptions.is_empty()
+        && disputed.is_empty();
+    let open_questions = CoverageView {
+        status: if non_migration_changes > 0 {
+            "complete"
+        } else {
+            "partial"
+        }
+        .to_string(),
+        data: json!({
+            "open_blockers": open_blockers,
+            "pending_candidates": pending_candidates,
+            "unverified_assumptions": unverified_assumptions,
+            "disputed_or_refuted": disputed,
+            "resolved_blockers_excluded": true,
+        }),
+        note: Some(if empty_open {
+            "在该范围内无未决记录".to_string()
+        } else if non_migration_changes > 0 {
+            "仅列出明确未解除的条件与待确认事项".to_string()
+        } else {
+            "旧版未记录完整历史，未决事项可能不完整".to_string()
+        }),
+    };
+
+    Ok(ProblemOverview {
+        problem_id: problem_id.to_string(),
+        project_revision,
+        as_of_change_seq,
+        what_to_do,
+        what_done,
+        why,
+        why_stopped_here,
+        open_questions,
+    })
+}
+
 impl Store {
     pub fn open(data_dir: &Path, event_retention: Option<usize>) -> AppResult<Arc<Self>> {
         std::fs::create_dir_all(data_dir)?;
+        harden_data_dir(data_dir);
         let db_path = data_dir.join("baton.db");
-        let conn = Connection::open(&db_path)?;
+        let existed = db_path.exists();
+        let mut conn = Connection::open(&db_path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        let version: i64 = if existed {
+            conn.pragma_query_value(None, "user_version", |r| r.get(0))?
+        } else {
+            0
+        };
+        if version > SCHEMA_VERSION {
+            // A newer schema is never written by an older binary. Keep the
+            // connection read-only so inspection remains possible and every
+            // write path fails with an explicit version error.
+            drop(conn);
+            let ro = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+            ro.busy_timeout(std::time::Duration::from_secs(5))?;
+            ro.pragma_update(None, "foreign_keys", "ON")?;
+            harden_db_files(&db_path);
+            let (event_tx, _) = broadcast::channel(1024);
+            return Ok(Arc::new(Self {
+                conn: Mutex::new(ro),
+                event_tx,
+                event_retention,
+                data_dir: data_dir.to_path_buf(),
+                db_path,
+                read_only: true,
+            }));
+        }
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))?;
-        conn.execute_batch(SCHEMA)?;
-        migrate_problem_columns(&conn)?;
+        if version < SCHEMA_VERSION {
+            // One transaction for schema, baseline copies, evidence binding and
+            // user_version. Any failure rolls the whole migration back.
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            migrate_to_v1(&tx)?;
+            let fk_violations: i64 =
+                tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
+                    r.get(0)
+                })?;
+            if fk_violations > 0 {
+                return Err(AppError::internal(format!(
+                    "迁移后外键完整性校验失败：{fk_violations} 项，已回滚"
+                )));
+            }
+            tx.execute_batch(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))?;
+            tx.commit()?;
+        }
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+        harden_db_files(&db_path);
         let (event_tx, _) = broadcast::channel(1024);
         Ok(Arc::new(Self {
             conn: Mutex::new(conn),
@@ -447,7 +3315,12 @@ impl Store {
             event_retention,
             data_dir: data_dir.to_path_buf(),
             db_path,
+            read_only: false,
         }))
+    }
+
+    pub fn is_read_only(&self) -> bool {
+        self.read_only
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -471,6 +3344,14 @@ impl Store {
     where
         F: FnOnce(&Transaction<'_>) -> AppResult<T>,
     {
+        if self.read_only {
+            return Err(AppError::conflict(
+                "schema_version_unsupported",
+                format!(
+                    "数据库结构版本高于当前程序支持的结构版本 {SCHEMA_VERSION}，已只读打开并拒绝写入"
+                ),
+            ));
+        }
         let mut guard = self.conn.lock().await;
         let before = guard.total_changes();
         let tx = guard.transaction()?;
@@ -478,6 +3359,9 @@ impl Store {
         tx.commit()?;
         let after = guard.total_changes();
         drop(guard);
+        // WAL/SHM are created lazily on first writes; re-assert restricted
+        // permissions after every commit instead of only at open time.
+        harden_db_files(&self.db_path);
         // Read-only transactions (for example, an idle scheduler claim) must
         // not wake subscribers and cause a self-sustaining loop.
         if after > before {
@@ -757,6 +3641,72 @@ impl Store {
                 )?;
             }
             let now = record.created_at.clone();
+            let change_set_id = new_id("chs");
+            insert_project_revision_tx(
+                tx,
+                &record.id,
+                record.target_revision,
+                &record.title,
+                &record.target,
+                None,
+                "user",
+                "local",
+                Some("initial problem creation"),
+                &now,
+            )?;
+            let mut project_change = StateChangeInput::new(
+                "user",
+                "local",
+                "engine",
+                "project",
+                &record.id,
+                "project_revision_created",
+            );
+            project_change.after_ref =
+                Some(format!("project:{}@r{}", record.id, record.target_revision));
+            project_change.reason_code = Some("initial".to_string());
+            project_change.request_id = record.request_id.clone();
+            project_change.change_set_id = Some(change_set_id.clone());
+            record_state_change_tx(tx, &record.id, &project_change, &now)?;
+            for mat in &materials {
+                let version_no: i64 = tx.query_row(
+                    "SELECT version_no FROM materials WHERE id=?1 AND problem_id=?2",
+                    params![mat.id, record.id],
+                    |r| r.get(0),
+                )?;
+                let mut material_change = StateChangeInput::new(
+                    "user",
+                    "local",
+                    "engine",
+                    "material",
+                    &mat.id,
+                    "material_version_created",
+                );
+                material_change.after_ref = Some(format!(
+                    "material:{}@v{}:{}",
+                    mat.id, version_no, mat.sha256
+                ));
+                material_change.reason_code = Some("upload".to_string());
+                material_change.request_id = record.request_id.clone();
+                material_change.change_set_id = Some(change_set_id.clone());
+                record_state_change_tx(tx, &record.id, &material_change, &now)?;
+                if mat.share_allowed {
+                    let mut share_change = StateChangeInput::new(
+                        "user",
+                        "local",
+                        "engine",
+                        "material",
+                        &mat.id,
+                        "share_permission_changed",
+                    );
+                    share_change.before_ref = Some("share_allowed=false".to_string());
+                    share_change.after_ref = Some("share_allowed=true".to_string());
+                    share_change.reason_code = Some("explicit_upload_option".to_string());
+                    share_change.request_id = record.request_id.clone();
+                    share_change.change_set_id = Some(change_set_id.clone());
+                    record_state_change_tx(tx, &record.id, &share_change, &now)?;
+                }
+            }
             Store::append_event_tx(
                 tx,
                 &record.id,
@@ -828,6 +3778,7 @@ impl Store {
                 return Err(AppError::conflict("problem_finished", "题目已结束，不能再补充材料"));
             }
             let now = now_rfc3339();
+            let change_set_id = new_id("chs");
             let mut ids = Vec::new();
             let mut new_ids = Vec::new();
             for mat in &materials {
@@ -838,12 +3789,24 @@ impl Store {
                         |r| Ok((r.get(0)?, r.get::<_, i64>(1)? != 0)),
                     )
                     .optional()?;
-                if let Some((existing_id, existing_share)) = existing {
-                    if mat.share_allowed && !existing_share {
-                        tx.execute(
-                            "UPDATE materials SET share_allowed=1 WHERE id=?1",
-                            params![existing_id],
-                        )?;
+                if let Some((existing_id, _existing_share)) = existing {
+                    // Re-uploading the same file never expands share permission;
+                    // widening share scope requires an explicit separate action.
+                    if mat.share_allowed && !_existing_share {
+                        let mut share_change = StateChangeInput::new(
+                            "user",
+                            "local",
+                            "engine",
+                            "material",
+                            &existing_id,
+                            "share_permission_promotion_ignored",
+                        );
+                        share_change.before_ref = Some("share_allowed=false".to_string());
+                        share_change.after_ref = Some("share_allowed=false".to_string());
+                        share_change.reason_code = Some("implicit_promotion_rejected".to_string());
+                        share_change.request_id = Some(rid.clone());
+                        share_change.change_set_id = Some(change_set_id.clone());
+                        record_state_change_tx(tx, &pid, &share_change, &now)?;
                     }
                     if !ids.contains(&existing_id) {
                         ids.push(existing_id);
@@ -874,6 +3837,38 @@ impl Store {
                         now,
                     ],
                 )?;
+                let mut material_change = StateChangeInput::new(
+                    "user",
+                    "local",
+                    "engine",
+                    "material",
+                    &mat.id,
+                    "material_version_created",
+                );
+                material_change.after_ref = Some(format!(
+                    "material:{}@v{}:{}",
+                    mat.id, version_no, mat.sha256
+                ));
+                material_change.reason_code = Some("upload".to_string());
+                material_change.request_id = Some(rid.clone());
+                material_change.change_set_id = Some(change_set_id.clone());
+                record_state_change_tx(tx, &pid, &material_change, &now)?;
+                if mat.share_allowed {
+                    let mut share_change = StateChangeInput::new(
+                        "user",
+                        "local",
+                        "engine",
+                        "material",
+                        &mat.id,
+                        "share_permission_changed",
+                    );
+                    share_change.before_ref = Some("share_allowed=false".to_string());
+                    share_change.after_ref = Some("share_allowed=true".to_string());
+                    share_change.reason_code = Some("explicit_upload_option".to_string());
+                    share_change.request_id = Some(rid.clone());
+                    share_change.change_set_id = Some(change_set_id.clone());
+                    record_state_change_tx(tx, &pid, &share_change, &now)?;
+                }
                 ids.push(mat.id.clone());
                 new_ids.push(mat.id.clone());
             }
@@ -1021,10 +4016,39 @@ impl Store {
         let sid = snapshot_id.to_string();
         let status = status.to_string();
         self.with_tx(move |tx| {
-            tx.execute(
-                "UPDATE snapshots SET status=?1 WHERE id=?2",
-                params![status, sid],
-            )?;
+            let row: Option<(String, String)> = tx
+                .query_row(
+                    "SELECT problem_id, status FROM snapshots WHERE id=?1",
+                    params![sid],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .optional()?;
+            if let Some((problem_id, old_status)) = row {
+                if old_status != status {
+                    let now = now_rfc3339();
+                    tx.execute(
+                        "UPDATE snapshots SET status=?1 WHERE id=?2",
+                        params![status, sid],
+                    )?;
+                    let mut change = StateChangeInput::new(
+                        "engine",
+                        "engine",
+                        "engine",
+                        "snapshot",
+                        &sid,
+                        "snapshot_status_changed",
+                    );
+                    change.before_ref = Some(format!("snapshot:{sid}@{old_status}"));
+                    change.after_ref = Some(format!("snapshot:{sid}@{status}"));
+                    change.reason_code = Some("validity_change".to_string());
+                    record_state_change_tx(tx, &problem_id, &change, &now)?;
+                }
+            } else {
+                tx.execute(
+                    "UPDATE snapshots SET status=?1 WHERE id=?2",
+                    params![status, sid],
+                )?;
+            }
             Ok(())
         })
         .await
@@ -1062,6 +4086,414 @@ impl Store {
             .ok_or_else(|| AppError::not_found("problem_not_found", "题目不存在"))
     }
 
+    /// Load normalized knowledge items (with evidence references) for one problem.
+    pub async fn load_knowledge_items(
+        &self,
+        problem_id: &str,
+    ) -> AppResult<Vec<KnowledgeItemView>> {
+        let pid = problem_id.to_string();
+        self.read(move |conn| load_knowledge_items_conn(conn, &pid))
+            .await
+    }
+
+    /// Current project definition revision (authoritative `project_revisions`).
+    pub async fn load_project_revision(
+        &self,
+        problem_id: &str,
+    ) -> AppResult<Option<ProjectRevisionView>> {
+        let pid = problem_id.to_string();
+        self.read(move |conn| load_project_revision_conn(conn, &pid))
+            .await
+    }
+
+    /// All immutable project definition revisions for a problem, oldest first.
+    pub async fn list_project_revisions(
+        &self,
+        problem_id: &str,
+    ) -> AppResult<Vec<ProjectRevisionView>> {
+        let pid = problem_id.to_string();
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT problem_id, revision, title, objective, scope_json, constraints_json,
+                        acceptance_criteria_json, stop_conditions_json, flag_format, previous_revision,
+                        created_at, actor_type, actor_id, reason
+                 FROM project_revisions WHERE problem_id=?1 ORDER BY revision ASC",
+            )?;
+            let rows = stmt.query_map(params![pid], |r| {
+                let scope_json: String = r.get(4)?;
+                let constraints_json: String = r.get(5)?;
+                let acceptance_json: String = r.get(6)?;
+                let stop_json: String = r.get(7)?;
+                Ok(ProjectRevisionView {
+                    problem_id: r.get(0)?,
+                    revision: r.get(1)?,
+                    title: r.get(2)?,
+                    objective: r.get(3)?,
+                    scope: serde_json::from_str(&scope_json).unwrap_or(Value::Null),
+                    constraints: serde_json::from_str(&constraints_json).unwrap_or_default(),
+                    acceptance_criteria: serde_json::from_str(&acceptance_json).unwrap_or_default(),
+                    stop_conditions: serde_json::from_str(&stop_json).unwrap_or_default(),
+                    flag_format: r.get(8)?,
+                    previous_revision: r.get(9)?,
+                    created_at: r.get(10)?,
+                    actor_type: r.get(11)?,
+                    actor_id: r.get(12)?,
+                    reason: r.get(13)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Durable state change history, independent of prunable `events`.
+    pub async fn list_state_changes(
+        &self,
+        problem_id: &str,
+        after_seq: Option<i64>,
+        limit: usize,
+    ) -> AppResult<StateChangesResponse> {
+        let pid = problem_id.to_string();
+        let limit = limit.clamp(1, 200) as i64;
+        let after = after_seq.unwrap_or(0);
+        self.read(move |conn| {
+            let problem_revision: Option<i64> = conn
+                .query_row(
+                    "SELECT target_revision FROM problems WHERE id=?1",
+                    params![pid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(project_revision) = problem_revision else {
+                return Err(AppError::not_found("problem_not_found", "题目不存在"));
+            };
+            let as_of: i64 = conn.query_row(
+                "SELECT COALESCE(MAX(change_seq),0) FROM state_changes WHERE problem_id=?1",
+                params![pid],
+                |r| r.get(0),
+            )?;
+            let total: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM state_changes WHERE problem_id=?1 AND change_seq>?2",
+                params![pid, after],
+                |r| r.get(0),
+            )?;
+            let mut stmt = conn.prepare(
+                "SELECT id, problem_id, change_seq, change_set_id, at, actor_type, actor_id,
+                        component, entity_type, entity_id, change_type, before_ref, after_ref,
+                        reason_code, reason, evidence_refs_json, request_id, run_id,
+                        format_version, event_seq, migration_batch
+                 FROM state_changes
+                 WHERE problem_id=?1 AND change_seq>?2
+                 ORDER BY change_seq ASC LIMIT ?3",
+            )?;
+            let rows = stmt.query_map(params![pid, after, limit], |r| {
+                let evidence_json: String = r.get(15)?;
+                Ok(StateChangeView {
+                    id: r.get(0)?,
+                    problem_id: r.get(1)?,
+                    change_seq: r.get(2)?,
+                    change_set_id: r.get(3)?,
+                    at: r.get(4)?,
+                    actor_type: r.get(5)?,
+                    actor_id: r.get(6)?,
+                    component: r.get(7)?,
+                    entity_type: r.get(8)?,
+                    entity_id: r.get(9)?,
+                    change_type: r.get(10)?,
+                    before_ref: r.get(11)?,
+                    after_ref: r.get(12)?,
+                    reason_code: r.get(13)?,
+                    reason: r.get(14)?,
+                    evidence_refs: serde_json::from_str(&evidence_json).unwrap_or_default(),
+                    request_id: r.get(16)?,
+                    run_id: r.get(17)?,
+                    format_version: r.get(18)?,
+                    event_seq: r.get(19)?,
+                    migration_batch: r.get(20)?,
+                })
+            })?;
+            let mut changes = Vec::new();
+            for row in rows {
+                changes.push(row?);
+            }
+            let returned = changes.len();
+            Ok(StateChangesResponse {
+                problem_id: pid,
+                project_revision,
+                as_of_change_seq: as_of,
+                total,
+                returned,
+                truncated: (returned as i64) < total,
+                changes,
+            })
+        })
+        .await
+    }
+
+    /// Five-question read model generated in one SQLite read transaction.
+    pub async fn problem_overview(&self, problem_id: &str) -> AppResult<ProblemOverview> {
+        let pid = problem_id.to_string();
+        self.read(move |conn| build_problem_overview_conn(conn, &pid))
+            .await
+    }
+
+    /// All immutable knowledge revisions for one knowledge identity.
+    pub async fn list_knowledge_revisions(
+        &self,
+        problem_id: &str,
+        knowledge_id: &str,
+    ) -> AppResult<Vec<KnowledgeItemView>> {
+        let pid = problem_id.to_string();
+        let kid = knowledge_id.to_string();
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT k.id, k.problem_id, r.kind, r.text, r.lifecycle, r.confidence, r.verify_by,
+                        k.created_round, r.round, r.supersedes_knowledge_id, r.created_at, r.created_at,
+                        r.revision, r.nature, r.verification, r.lifecycle, r.project_revision,
+                        r.material_scope_json, r.superseded_by_knowledge_id
+                 FROM knowledge_revisions r
+                 JOIN knowledge_items k ON k.problem_id=r.problem_id AND k.id=r.knowledge_id
+                 WHERE r.problem_id=?1 AND r.knowledge_id=?2
+                 ORDER BY r.revision ASC",
+            )?;
+            let rows = stmt.query_map(params![pid, kid], |row| {
+                let scope_json: String = row.get(17)?;
+                Ok(KnowledgeItemView {
+                    id: row.get(0)?,
+                    problem_id: row.get(1)?,
+                    kind: row.get(2)?,
+                    text: row.get(3)?,
+                    status: row.get(4)?,
+                    confidence: row.get(5)?,
+                    verify_by: row.get(6)?,
+                    evidence_refs: Vec::new(),
+                    created_round: row.get(7)?,
+                    updated_round: row.get(8)?,
+                    supersedes: row.get(9)?,
+                    superseded_by: row.get(18)?,
+                    created_at: row.get(10)?,
+                    updated_at: row.get(11)?,
+                    revision: row.get(12)?,
+                    nature: row.get(13)?,
+                    verification: row.get(14)?,
+                    lifecycle: row.get(15)?,
+                    project_revision: row.get(16)?,
+                    material_scope: serde_json::from_str(&scope_json)
+                        .unwrap_or_else(|_| json!({"kind": "unknown"})),
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Evidence rows bound to a specific knowledge revision.
+    pub async fn list_knowledge_evidence_revision(
+        &self,
+        problem_id: &str,
+        knowledge_id: &str,
+        revision: i64,
+    ) -> AppResult<Vec<Value>> {
+        let pid = problem_id.to_string();
+        let kid = knowledge_id.to_string();
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT evidence_kind, evidence_id, source_revision, relation, material_version_id, created_at
+                 FROM knowledge_evidence
+                 WHERE problem_id=?1 AND knowledge_id=?2 AND knowledge_revision=?3
+                 ORDER BY evidence_kind, evidence_id, source_revision, relation",
+            )?;
+            let rows = stmt.query_map(params![pid, kid, revision], |r| {
+                Ok(json!({
+                    "kind": r.get::<_, String>(0)?,
+                    "id": r.get::<_, String>(1)?,
+                    "source_revision": r.get::<_, String>(2)?,
+                    "relation": r.get::<_, String>(3)?,
+                    "material_version_id": r.get::<_, Option<String>>(4)?,
+                    "created_at": r.get::<_, String>(5)?,
+                }))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
+    /// Load one report belonging to a problem (for read-only evidence tools).
+    pub async fn get_report(
+        &self,
+        problem_id: &str,
+        report_id: &str,
+    ) -> AppResult<Option<ReportView>> {
+        let pid = problem_id.to_string();
+        let rid = report_id.to_string();
+        self.read(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT r.id, r.problem_id, r.task_id, r.attempt_id, r.status, r.summary,
+                        r.known_json, r.unknown_json, r.blockers_json, r.candidates_json,
+                        r.error, r.snapshot_id, r.late, r.processed_round, r.created_at,
+                        t.title, a.log_path
+                 FROM reports r
+                 LEFT JOIN tasks t ON t.id = r.task_id
+                 LEFT JOIN task_attempts a ON a.id = r.attempt_id
+                 WHERE r.id=?1 AND r.problem_id=?2",
+                    params![rid, pid],
+                    |r| {
+                        let status: String = r.get(4)?;
+                        let known: String = r.get(6)?;
+                        let unknown: String = r.get(7)?;
+                        let blockers: String = r.get(8)?;
+                        let candidates: String = r.get(9)?;
+                        Ok(ReportView {
+                            id: r.get(0)?,
+                            problem_id: r.get(1)?,
+                            task_id: r.get(2)?,
+                            task_title: r.get(15)?,
+                            attempt_id: r.get(3)?,
+                            status: parse_report_status(&status).unwrap_or(ReportStatus::Failed),
+                            summary: r.get(5)?,
+                            known: serde_json::from_str(&known).unwrap_or_default(),
+                            unknown: serde_json::from_str(&unknown).unwrap_or_default(),
+                            blockers: serde_json::from_str(&blockers).unwrap_or_default(),
+                            error: r.get(10)?,
+                            snapshot_id: r.get(11)?,
+                            log_path: r.get(16)?,
+                            late: r.get::<_, i64>(12)? != 0,
+                            processed_round: r.get(13)?,
+                            candidates: serde_json::from_str(&candidates).unwrap_or_default(),
+                            created_at: r.get(14)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    /// Load the stored digest for one report belonging to a problem.
+    pub async fn get_report_digest(
+        &self,
+        problem_id: &str,
+        report_id: &str,
+    ) -> AppResult<Option<ReportDigest>> {
+        let pid = problem_id.to_string();
+        let rid = report_id.to_string();
+        self.read(move |conn| {
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT digest_json FROM report_digests WHERE report_id=?1 AND problem_id=?2",
+                    params![rid, pid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            Ok(raw.and_then(|text| serde_json::from_str::<ReportDigest>(&text).ok()))
+        })
+        .await
+    }
+
+    /// Load the latest report for one task belonging to a problem.
+    pub async fn get_latest_report_for_task(
+        &self,
+        problem_id: &str,
+        task_id: &str,
+    ) -> AppResult<Option<ReportView>> {
+        let pid = problem_id.to_string();
+        let tid = task_id.to_string();
+        self.read(move |conn| {
+            Ok(conn
+                .query_row(
+                    "SELECT r.id, r.problem_id, r.task_id, r.attempt_id, r.status, r.summary,
+                            r.known_json, r.unknown_json, r.blockers_json, r.candidates_json,
+                            r.error, r.snapshot_id, r.late, r.processed_round, r.created_at,
+                            t.title, a.log_path
+                     FROM reports r
+                     LEFT JOIN tasks t ON t.id = r.task_id
+                     LEFT JOIN task_attempts a ON a.id = r.attempt_id
+                     WHERE r.task_id=?1 AND r.problem_id=?2
+                     ORDER BY r.created_at DESC LIMIT 1",
+                    params![tid, pid],
+                    |r| {
+                        let status: String = r.get(4)?;
+                        let known: String = r.get(6)?;
+                        let unknown: String = r.get(7)?;
+                        let blockers: String = r.get(8)?;
+                        let candidates: String = r.get(9)?;
+                        Ok(ReportView {
+                            id: r.get(0)?,
+                            problem_id: r.get(1)?,
+                            task_id: r.get(2)?,
+                            task_title: r.get(15)?,
+                            attempt_id: r.get(3)?,
+                            status: parse_report_status(&status).unwrap_or(ReportStatus::Failed),
+                            summary: r.get(5)?,
+                            known: serde_json::from_str(&known).unwrap_or_default(),
+                            unknown: serde_json::from_str(&unknown).unwrap_or_default(),
+                            blockers: serde_json::from_str(&blockers).unwrap_or_default(),
+                            error: r.get(10)?,
+                            snapshot_id: r.get(11)?,
+                            log_path: r.get(16)?,
+                            late: r.get::<_, i64>(12)? != 0,
+                            processed_round: r.get(13)?,
+                            candidates: serde_json::from_str(&candidates).unwrap_or_default(),
+                            created_at: r.get(14)?,
+                        })
+                    },
+                )
+                .optional()?)
+        })
+        .await
+    }
+
+    /// Compact task ledger for one problem: task identity/status plus the
+    /// latest report reference and summary.
+    pub async fn list_task_ledger(&self, problem_id: &str) -> AppResult<Vec<Value>> {
+        let pid = problem_id.to_string();
+        self.read(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT t.id, t.kind, t.title, t.status, t.attempt_count, t.suppressed_count,
+                        t.dedupe_key, t.input_json,
+                        (SELECT r.id FROM reports r WHERE r.task_id=t.id ORDER BY r.created_at DESC LIMIT 1),
+                        (SELECT r.status FROM reports r WHERE r.task_id=t.id ORDER BY r.created_at DESC LIMIT 1),
+                        (SELECT r.summary FROM reports r WHERE r.task_id=t.id ORDER BY r.created_at DESC LIMIT 1)
+                 FROM tasks t WHERE t.problem_id=?1 ORDER BY t.created_at ASC, t.id ASC",
+            )?;
+            let rows = stmt.query_map(params![pid], |r| {
+                let input_json: String = r.get(7)?;
+                Ok(json!({
+                    "task_id": r.get::<_, String>(0)?,
+                    "kind": r.get::<_, String>(1)?,
+                    "title": r.get::<_, String>(2)?,
+                    "status": r.get::<_, String>(3)?,
+                    "attempt_count": r.get::<_, i64>(4)?,
+                    "suppressed_count": r.get::<_, i64>(5)?,
+                    "dedupe_key": r.get::<_, String>(6)?,
+                    "input": serde_json::from_str::<Value>(&input_json).unwrap_or(Value::Null),
+                    "latest_report_id": r.get::<_, Option<String>>(8)?,
+                    "latest_report_status": r.get::<_, Option<String>>(9)?,
+                    "latest_report_summary": r.get::<_, Option<String>>(10)?,
+                }))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// Atomically load a problem record together with its full state snapshot
     /// from one connection lock. Decision rounds use this so the captured
     /// `input_revision` always matches the reports/messages/materials in the
@@ -1097,6 +4529,7 @@ impl Store {
                 title: record.title.clone(),
                 target: record.target.clone(),
                 target_revision: record.target_revision,
+                project_revision: record.target_revision,
                 status: record.status,
                 control_version: record.control_version,
                 control_epoch: record.control_epoch,
@@ -1107,6 +4540,7 @@ impl Store {
                 created_at: record.created_at.clone(),
                 updated_at: record.updated_at.clone(),
             };
+            let knowledge = load_knowledge_items_conn(conn, &pid)?;
             let state = ProblemState {
                 problem: problem_view,
                 materials: data.materials,
@@ -1126,6 +4560,7 @@ impl Store {
                     assumptions: record.state.assumptions.clone(),
                     excluded: record.state.excluded.clone(),
                 },
+                knowledge,
                 usage: record.usage.clone(),
                 budget,
                 progress,
@@ -1689,10 +5124,36 @@ impl Store {
                 out
             };
             for (pid, version) in stopping {
+                let change_set_id = new_id("chs");
                 tx.execute(
                     "UPDATE problems SET status='stopped', control_version=?1, waiting_json=NULL, updated_at=?2 WHERE id=?3 AND status='stopping'",
                     params![version + 1, now, pid],
                 )?;
+                resolve_open_blockers_tx(
+                    tx,
+                    &pid,
+                    "engine",
+                    "engine",
+                    "engine",
+                    "stopped_after_recovery",
+                    "启动恢复完成停止状态，解除旧的等待条件",
+                    None,
+                    Some(&change_set_id),
+                    &now,
+                )?;
+                let mut status_change = StateChangeInput::new(
+                    "engine",
+                    "engine",
+                    "engine",
+                    "problem",
+                    &pid,
+                    "status_changed",
+                );
+                status_change.before_ref = Some("status:stopping".to_string());
+                status_change.after_ref = Some(format!("status:stopped@v{}", version + 1));
+                status_change.reason_code = Some("stopped_after_recovery".to_string());
+                status_change.change_set_id = Some(change_set_id.clone());
+                record_state_change_tx(tx, &pid, &status_change, &now)?;
                 Store::append_event_tx(
                     tx,
                     &pid,
@@ -2361,6 +5822,9 @@ pub fn parse_task_kind(s: &str) -> Option<TaskKind> {
         "search" => TaskKind::Search,
         "fingerprint" => TaskKind::Fingerprint,
         "dialogue" => TaskKind::Dialogue,
+        "model_probe" => TaskKind::ModelProbe,
+        "remote_probe" => TaskKind::RemoteProbe,
+        "read_evidence" => TaskKind::ReadEvidence,
         "custom" => TaskKind::Custom,
         _ => return None,
     })
@@ -3358,6 +6822,29 @@ fn finalize_attempt_tx(
             now,
         ],
     )?;
+    let log_path: Option<String> = tx
+        .query_row(
+            "SELECT log_path FROM task_attempts WHERE id=?1",
+            params![fin.attempt_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let digest = build_report_digest(
+        &report_id,
+        &fin.problem_id,
+        &fin.task_id,
+        &fin.attempt_id,
+        fin.status.as_str(),
+        &fin.summary,
+        &fin.known,
+        &fin.unknown,
+        &fin.blockers,
+        fin.error.as_deref(),
+        snapshot_id_out.as_deref(),
+        log_path.as_deref(),
+        &now,
+    );
+    insert_report_digest_tx(tx, &digest, &now)?;
     tx.execute(
         "UPDATE task_attempts SET status=?1, error=?2, finished_at=?3, report_id=?4, snapshot_id=COALESCE(?5, snapshot_id) WHERE id=?6",
         params![
@@ -3460,10 +6947,36 @@ fn finalize_attempt_tx(
                 |r| r.get(0),
             )?;
             let new_version = version + 1;
+            let change_set_id = new_id("chs");
             tx.execute(
                 "UPDATE problems SET status='stopped', control_version=?1, waiting_json=NULL, retry_granted=0, updated_at=?2 WHERE id=?3 AND status='stopping'",
                 params![new_version, now, fin.problem_id],
             )?;
+            resolve_open_blockers_tx(
+                tx,
+                &fin.problem_id,
+                "engine",
+                "engine",
+                "engine",
+                "stopping_finished",
+                "运行中的任务结束后停止生效，解除旧的等待条件",
+                None,
+                Some(&change_set_id),
+                &now,
+            )?;
+            let mut status_change = StateChangeInput::new(
+                "engine",
+                "engine",
+                "engine",
+                "problem",
+                &fin.problem_id,
+                "status_changed",
+            );
+            status_change.before_ref = Some("status:stopping".to_string());
+            status_change.after_ref = Some(format!("status:stopped@v{new_version}"));
+            status_change.reason_code = Some("stopping_finished".to_string());
+            status_change.change_set_id = Some(change_set_id.clone());
+            record_state_change_tx(tx, &fin.problem_id, &status_change, &now)?;
             Store::append_event_tx(
                 tx,
                 &fin.problem_id,
@@ -3955,6 +7468,7 @@ fn build_source_references(data: &LoadedData) -> Vec<SourceReference> {
             Some(TaskKind::Search) => "search",
             Some(TaskKind::Dialogue) => "dialogue",
             Some(TaskKind::Fingerprint) => "fingerprint",
+            Some(TaskKind::ModelProbe) | Some(TaskKind::RemoteProbe) => "probe",
             _ => "report",
         };
         let attempts = data.raw_attempts.iter().find(|a| a.id == report.attempt_id);
@@ -4395,5 +7909,1072 @@ CREATE TABLE problems (
         let ok = store.list_events("p1", 3).await.unwrap();
         assert_eq!(ok.events.len(), 2);
         assert_eq!(ok.min_seq, 4);
+    }
+}
+
+#[cfg(test)]
+mod state_v2_tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn record(id: &str, now: &str) -> ProblemRecord {
+        ProblemRecord {
+            id: id.to_string(),
+            request_id: Some(format!("req_{id}")),
+            request_hash: Some("hash".into()),
+            title: "state v2".into(),
+            target: "goal".into(),
+            target_revision: 1,
+            status: ProblemStatus::Running,
+            control_version: 1,
+            control_epoch: 0,
+            waiting: None,
+            outcome: None,
+            completion: None,
+            private_markers: vec![],
+            budget: BudgetState::initial(None, None, now),
+            usage: UsageView::default(),
+            state: FactState::default(),
+            input_revision: 1,
+            decided_revision: 0,
+            retry_granted: false,
+            created_at: now.to_string(),
+            updated_at: now.to_string(),
+            last_event_seq: 0,
+            min_event_seq: 1,
+        }
+    }
+
+    fn actor_strict() -> KnowledgeActor<'static> {
+        KnowledgeActor {
+            actor_type: "model",
+            actor_id: "workflow",
+            component: "workflow",
+            round: Some(1),
+            run_id: Some("run_test"),
+            request_id: None,
+            reason: None,
+            strict_evidence: true,
+            change_set_id: None,
+        }
+    }
+
+    fn legacy_actor() -> KnowledgeActor<'static> {
+        KnowledgeActor {
+            actor_type: "model",
+            actor_id: "workflow",
+            component: "workflow",
+            round: Some(1),
+            run_id: Some("run_test"),
+            request_id: None,
+            reason: None,
+            strict_evidence: false,
+            change_set_id: None,
+        }
+    }
+
+    fn input(text: &str, refs: &[&str]) -> KnowledgeInput {
+        KnowledgeInput {
+            text: text.to_string(),
+            evidence_refs: refs.iter().map(|s| s.to_string()).collect(),
+            confidence: Some("medium".to_string()),
+            verify_by: None,
+        }
+    }
+
+    async fn store_with_problem(id: &str) -> (Arc<Store>, TempDir, String) {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path(), None).unwrap();
+        let now = now_rfc3339();
+        store
+            .create_problem(&record(id, &now), &[])
+            .await
+            .expect("create problem");
+        (store, dir, now)
+    }
+
+    async fn add_message(store: &Store, problem_id: &str, id: &str) {
+        let now = now_rfc3339();
+        store
+            .with_tx(|tx| {
+                tx.execute(
+                    "INSERT INTO messages(id, problem_id, kind, content, created_at) VALUES (?1,?2,'note','evidence',?3)",
+                    params![id, problem_id, now],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    async fn add_material_row(
+        store: &Store,
+        problem_id: &str,
+        id: &str,
+        version_no: i64,
+        sha: &str,
+    ) {
+        let now = now_rfc3339();
+        let pid = problem_id.to_string();
+        let id = id.to_string();
+        let sha = sha.to_string();
+        store
+            .with_tx(move |tx| {
+                tx.execute(
+                    "INSERT INTO materials(id, problem_id, version_no, filename, sha256, size, kind, mime, share_allowed, probe_json, created_at)
+                     VALUES (?1,?2,?3,'same.bin',?4,10,'binary','application/octet-stream',0,'{}',?5)",
+                    params![id, pid, version_no, sha, now],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn legacy_lists_are_add_only_and_never_invalidate_missing_items() {
+        let (store, _dir, _now) = store_with_problem("p1").await;
+        add_message(&store, "p1", "msg_1").await;
+        let refs = vec!["message:msg_1".to_string()];
+        store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                sync_knowledge_from_lists_tx(
+                    tx,
+                    "p1",
+                    &["old fact".to_string()],
+                    &["old assumption".to_string()],
+                    &["old excluded".to_string()],
+                    &refs,
+                    Some(1),
+                    Some("run1"),
+                    &now,
+                )
+            })
+            .await
+            .unwrap();
+        // Second legacy round only mentions a new fact; old items must remain
+        // active (no inference of supersession from a truncated/partial list).
+        store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                sync_knowledge_from_lists_tx(
+                    tx,
+                    "p1",
+                    &["new fact".to_string()],
+                    &[],
+                    &[],
+                    &refs,
+                    Some(2),
+                    Some("run2"),
+                    &now,
+                )
+            })
+            .await
+            .unwrap();
+        let items = store.load_knowledge_items("p1").await.unwrap();
+        assert_eq!(items.len(), 4);
+        for text in ["old fact", "old assumption", "old excluded", "new fact"] {
+            let item = items.iter().find(|i| i.text == text).unwrap();
+            assert_eq!(item.lifecycle, "active", "{text} must stay active");
+            assert_eq!(item.status, "active");
+        }
+    }
+
+    #[tokio::test]
+    async fn exact_text_identity_never_uses_normalized_merge() {
+        let (store, _dir, _now) = store_with_problem("p2").await;
+        let actor = legacy_actor();
+        let texts = ["1.2", "12", "Alpha!", "alpha", "Alpha "];
+        let mut ids = BTreeSet::new();
+        store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                for text in texts {
+                    let mutation = add_knowledge_item_tx(
+                        tx,
+                        "p2",
+                        "fact",
+                        &input(text, &[]),
+                        "active",
+                        &actor,
+                        &now,
+                    )?;
+                    ids.insert(mutation.knowledge_id);
+                }
+                // Exact repeat reuses identity and writes no new revision when
+                // evidence is identical.
+                let repeat = add_knowledge_item_tx(
+                    tx,
+                    "p2",
+                    "fact",
+                    &input("1.2", &[]),
+                    "active",
+                    &actor,
+                    &now,
+                )?;
+                assert!(!repeat.created);
+                assert!(!repeat.changed);
+                assert_eq!(repeat.revision, 1);
+                Ok(())
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            ids.len(),
+            5,
+            "no punctuation/case/number normalization merge"
+        );
+        let items = store.load_knowledge_items("p2").await.unwrap();
+        assert_eq!(items.len(), 5);
+        assert!(items.iter().any(|i| i.text == "1.2"));
+        assert!(items.iter().any(|i| i.text == "12"));
+        assert!(items.iter().any(|i| i.text == "Alpha!"));
+        assert!(items.iter().any(|i| i.text == "alpha"));
+        let alpha_upper = items.iter().find(|i| i.text == "Alpha!").unwrap();
+        let history = store
+            .list_knowledge_revisions("p2", &alpha_upper.id)
+            .await
+            .unwrap();
+        assert_eq!(history.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn batch_failure_rolls_back_revisions_evidence_projection_and_changes() {
+        let (store, _dir, _now) = store_with_problem("p3").await;
+        add_message(&store, "p3", "msg_a").await;
+        let id = store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                Ok(add_knowledge_item_tx(
+                    tx,
+                    "p3",
+                    "fact",
+                    &input("initial claim", &["message:msg_a"]),
+                    "active",
+                    &actor_strict(),
+                    &now,
+                )?
+                .knowledge_id)
+            })
+            .await
+            .unwrap();
+        let before = store.list_state_changes("p3", None, 200).await.unwrap();
+        let before_items = store.load_knowledge_items("p3").await.unwrap();
+        let before_evidence = store
+            .list_knowledge_evidence_revision("p3", &id, 1)
+            .await
+            .unwrap();
+        // Inject failure after a mutation inside the same transaction.
+        let result: AppResult<()> = store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                retract_knowledge_tx(tx, "p3", &id, &actor_strict(), &now)?;
+                Err(AppError::conflict("injected_failure", "simulated failure"))
+            })
+            .await;
+        assert!(result.is_err());
+        let after = store.list_state_changes("p3", None, 200).await.unwrap();
+        assert_eq!(after.changes.len(), before.changes.len());
+        assert_eq!(after.as_of_change_seq, before.as_of_change_seq);
+        let after_items = store.load_knowledge_items("p3").await.unwrap();
+        assert_eq!(after_items.len(), before_items.len());
+        assert_eq!(after_items[0].lifecycle, "active");
+        assert_eq!(after_items[0].revision, 1);
+        assert_eq!(
+            store
+                .list_knowledge_evidence_revision("p3", &id, 1)
+                .await
+                .unwrap(),
+            before_evidence
+        );
+
+        // Successful retract then produces revision 2, keeping evidence.
+        store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                retract_knowledge_tx(tx, "p3", &id, &actor_strict(), &now)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let history = store.list_knowledge_revisions("p3", &id).await.unwrap();
+        assert_eq!(history.len(), 2);
+        assert_eq!(history[0].lifecycle, "active");
+        assert_eq!(history[1].lifecycle, "retracted");
+        assert_eq!(history[1].revision, 2);
+        let rev2_evidence = store
+            .list_knowledge_evidence_revision("p3", &id, 2)
+            .await
+            .unwrap();
+        assert_eq!(rev2_evidence.len(), 1);
+        let changes = store.list_state_changes("p3", None, 200).await.unwrap();
+        assert!(changes
+            .changes
+            .iter()
+            .any(|c| c.change_type == "knowledge_retracted"));
+    }
+
+    #[tokio::test]
+    async fn material_versions_are_isolated_in_evidence_and_scope() {
+        let (store, _dir, _now) = store_with_problem("p4").await;
+        add_material_row(&store, "p4", "mat_v1", 1, "sha_v1").await;
+        add_material_row(&store, "p4", "mat_v2", 2, "sha_v2").await;
+        let id = store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                Ok(add_knowledge_item_tx(
+                    tx,
+                    "p4",
+                    "fact",
+                    &input("same text", &["material:mat_v1"]),
+                    "active",
+                    &actor_strict(),
+                    &now,
+                )?
+                .knowledge_id)
+            })
+            .await
+            .unwrap();
+        let m2 = store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                add_knowledge_item_tx(
+                    tx,
+                    "p4",
+                    "fact",
+                    &input("same text", &["material:mat_v2"]),
+                    "active",
+                    &actor_strict(),
+                    &now,
+                )
+            })
+            .await
+            .unwrap();
+        // Different material versions are different identities even when the
+        // text is identical (§4.3 / T05).
+        assert_ne!(m2.knowledge_id, id);
+        assert!(m2.created);
+        assert_eq!(m2.revision, 1);
+        let rev1 = store
+            .list_knowledge_evidence_revision("p4", &id, 1)
+            .await
+            .unwrap();
+        assert_eq!(rev1.len(), 1);
+        assert_eq!(rev1[0]["id"], "mat_v1");
+        assert_eq!(rev1[0]["source_revision"], "v1:sha_v1");
+        let m2_evidence = store
+            .list_knowledge_evidence_revision("p4", &m2.knowledge_id, 1)
+            .await
+            .unwrap();
+        assert_eq!(m2_evidence.len(), 1);
+        assert_eq!(m2_evidence[0]["id"], "mat_v2");
+        assert_eq!(m2_evidence[0]["source_revision"], "v2:sha_v2");
+        let items = store.load_knowledge_items("p4").await.unwrap();
+        assert_eq!(items.len(), 2);
+        let first = items.iter().find(|i| i.id == id).unwrap();
+        assert_eq!(
+            first.material_scope["materials"].as_array().unwrap().len(),
+            1
+        );
+        let second = items.iter().find(|i| i.id == m2.knowledge_id).unwrap();
+        assert_eq!(
+            second.material_scope["materials"].as_array().unwrap().len(),
+            1
+        );
+        // Repeating exactly the same material reference reuses that identity.
+        let repeat = store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                add_knowledge_item_tx(
+                    tx,
+                    "p4",
+                    "fact",
+                    &input("same text", &["material:mat_v2"]),
+                    "active",
+                    &actor_strict(),
+                    &now,
+                )
+            })
+            .await
+            .unwrap();
+        assert_eq!(repeat.knowledge_id, m2.knowledge_id);
+        assert!(!repeat.changed);
+        // Another text with no evidence has unknown scope (never project_only).
+        let no_scope = store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                add_knowledge_item_tx(
+                    tx,
+                    "p4",
+                    "assumption",
+                    &input("guess", &[]),
+                    "active",
+                    &actor_strict(),
+                    &now,
+                )
+            })
+            .await
+            .unwrap();
+        let items = store.load_knowledge_items("p4").await.unwrap();
+        let guess = items
+            .iter()
+            .find(|i| i.id == no_scope.knowledge_id)
+            .unwrap();
+        assert_eq!(guess.material_scope["kind"], "unknown");
+    }
+
+    #[tokio::test]
+    async fn retract_and_supersede_never_reactivate_revoked_history() {
+        let (store, _dir, _now) = store_with_problem("p5").await;
+        let (alpha, beta) = store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                let actor = legacy_actor();
+                let a = add_knowledge_item_tx(
+                    tx,
+                    "p5",
+                    "fact",
+                    &input("alpha", &[]),
+                    "active",
+                    &actor,
+                    &now,
+                )?
+                .knowledge_id;
+                let b = add_knowledge_item_tx(
+                    tx,
+                    "p5",
+                    "fact",
+                    &input("beta", &[]),
+                    "active",
+                    &actor,
+                    &now,
+                )?
+                .knowledge_id;
+                Ok((a, b))
+            })
+            .await
+            .unwrap();
+        // Conflict: new text collides with another active record -> whole
+        // operation rejects and old record stays active.
+        let failed = store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                supersede_knowledge_tx(tx, "p5", &alpha, &input("beta", &[]), &legacy_actor(), &now)
+            })
+            .await;
+        assert!(failed.is_err());
+        let items = store.load_knowledge_items("p5").await.unwrap();
+        let alpha_item = items.iter().find(|i| i.id == alpha).unwrap();
+        assert_eq!(alpha_item.lifecycle, "active");
+        assert_eq!(alpha_item.revision, 1);
+        assert!(!items.iter().any(|i| i.text == "beta" && i.id != beta));
+
+        // Valid supersede links both directions.
+        let (new_item, old_item) = store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                supersede_knowledge_tx(
+                    tx,
+                    "p5",
+                    &alpha,
+                    &input("gamma", &[]),
+                    &legacy_actor(),
+                    &now,
+                )
+            })
+            .await
+            .unwrap();
+        assert!(new_item.created);
+        assert!(old_item.changed);
+        let old_history = store.list_knowledge_revisions("p5", &alpha).await.unwrap();
+        assert_eq!(old_history.last().unwrap().lifecycle, "superseded");
+        assert_eq!(
+            old_history.last().unwrap().superseded_by.as_deref(),
+            Some(new_item.knowledge_id.as_str())
+        );
+        let item = store.load_knowledge_items("p5").await.unwrap();
+        let new_view = item.iter().find(|i| i.id == new_item.knowledge_id).unwrap();
+        assert_eq!(new_view.supersedes.as_deref(), Some(alpha.as_str()));
+        assert_eq!(new_view.lifecycle, "active");
+
+        // Ordinary re-add of superseded text is rejected.
+        let err = store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                add_knowledge_item_tx(
+                    tx,
+                    "p5",
+                    "fact",
+                    &input("alpha", &[]),
+                    "active",
+                    &legacy_actor(),
+                    &now,
+                )
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "knowledge_reactivation_required");
+        // Explicit retract, then legacy list still containing the text conflicts.
+        store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                retract_knowledge_tx(tx, "p5", &new_item.knowledge_id, &legacy_actor(), &now)?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let err = store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                sync_knowledge_from_lists_tx(
+                    tx,
+                    "p5",
+                    &["gamma".to_string()],
+                    &[],
+                    &[],
+                    &[],
+                    Some(2),
+                    Some("run2"),
+                    &now,
+                )
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "knowledge_reactivation_required");
+        let items = store.load_knowledge_items("p5").await.unwrap();
+        let gamma = items
+            .iter()
+            .find(|i| i.id == new_item.knowledge_id)
+            .unwrap();
+        assert_eq!(gamma.lifecycle, "retracted");
+    }
+
+    #[tokio::test]
+    async fn cross_problem_and_missing_evidence_refs_reject_without_partial_writes() {
+        let dir = TempDir::new().unwrap();
+        let store = Store::open(dir.path(), None).unwrap();
+        let now = now_rfc3339();
+        store
+            .create_problem(&record("pa", &now), &[])
+            .await
+            .unwrap();
+        store
+            .create_problem(&record("pb", &now), &[])
+            .await
+            .unwrap();
+        add_message(&store, "pb", "msg_b").await;
+        let before = store.load_knowledge_items("pa").await.unwrap();
+        let err = store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                add_knowledge_item_tx(
+                    tx,
+                    "pa",
+                    "fact",
+                    &input("cross", &["message:msg_b"]),
+                    "active",
+                    &actor_strict(),
+                    &now,
+                )
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_evidence_ref");
+        let err = store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                add_knowledge_item_tx(
+                    tx,
+                    "pa",
+                    "fact",
+                    &input("missing", &["message:no_such"]),
+                    "active",
+                    &actor_strict(),
+                    &now,
+                )
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_evidence_ref");
+        assert_eq!(
+            store.load_knowledge_items("pa").await.unwrap().len(),
+            before.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn project_revisions_are_immutable_and_copy_previous_definition() {
+        let (store, _dir, now) = store_with_problem("p6").await;
+        let rev1 = store.load_project_revision("p6").await.unwrap().unwrap();
+        assert_eq!(rev1.revision, 1);
+        assert_eq!(rev1.objective, "goal");
+        store
+            .with_tx(|tx| {
+                tx.execute(
+                    "UPDATE problems SET target='new goal', target_revision=2 WHERE id='p6'",
+                    [],
+                )?;
+                insert_project_revision_tx(
+                    tx,
+                    "p6",
+                    2,
+                    "state v2",
+                    "new goal",
+                    Some(1),
+                    "user",
+                    "local",
+                    Some("target updated"),
+                    &now,
+                )
+            })
+            .await
+            .unwrap();
+        let revisions = store.list_project_revisions("p6").await.unwrap();
+        assert_eq!(revisions.len(), 2);
+        assert_eq!(revisions[0].objective, "goal");
+        assert_eq!(revisions[1].objective, "new goal");
+        assert_eq!(revisions[1].previous_revision, Some(1));
+        let current = store.load_project_revision("p6").await.unwrap().unwrap();
+        assert_eq!(current.revision, 2);
+        assert_eq!(current.objective, "new goal");
+
+        // Re-proposing the same text under a new project revision creates a
+        // new identity; old knowledge stays bound to the old revision.
+        let (old_id, new_id) = store
+            .with_tx(|tx| {
+                let actor = legacy_actor();
+                let now = now_rfc3339();
+                // Simulate the pre-update item.
+                tx.execute("UPDATE problems SET target_revision=1 WHERE id='p6'", [])?;
+                let old = add_knowledge_item_tx(
+                    tx,
+                    "p6",
+                    "fact",
+                    &input("carried fact", &[]),
+                    "active",
+                    &actor,
+                    &now,
+                )?;
+                tx.execute("UPDATE problems SET target_revision=2 WHERE id='p6'", [])?;
+                let new = add_knowledge_item_tx(
+                    tx,
+                    "p6",
+                    "fact",
+                    &input("carried fact", &[]),
+                    "active",
+                    &actor,
+                    &now,
+                )?;
+                Ok((old.knowledge_id, new.knowledge_id))
+            })
+            .await
+            .unwrap();
+        assert_ne!(old_id, new_id);
+        let items = store.load_knowledge_items("p6").await.unwrap();
+        let old = items.iter().find(|i| i.id == old_id).unwrap();
+        let new = items.iter().find(|i| i.id == new_id).unwrap();
+        assert_eq!(old.project_revision, 1);
+        assert_eq!(new.project_revision, 2);
+        assert_eq!(old.lifecycle, "active");
+        assert_eq!(new.lifecycle, "active");
+    }
+
+    fn create_legacy_db(dir: &Path) {
+        let conn = Connection::open(dir.join("baton.db")).unwrap();
+        conn.execute_batch(
+            r#"
+CREATE TABLE problems (
+  id TEXT PRIMARY KEY,
+  request_id TEXT UNIQUE,
+  request_hash TEXT,
+  title TEXT NOT NULL,
+  target TEXT NOT NULL,
+  target_revision INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL,
+  control_version INTEGER NOT NULL DEFAULT 1,
+  control_epoch INTEGER NOT NULL DEFAULT 0,
+  waiting_json TEXT,
+  outcome TEXT,
+  completion_json TEXT,
+  private_markers_json TEXT NOT NULL DEFAULT '[]',
+  budget_json TEXT NOT NULL DEFAULT '{}',
+  usage_json TEXT NOT NULL DEFAULT '{}',
+  cost_spent_usd REAL NOT NULL DEFAULT 0,
+  workflow_calls INTEGER NOT NULL DEFAULT 0,
+  external_calls INTEGER NOT NULL DEFAULT 0,
+  state_json TEXT NOT NULL DEFAULT '{"facts":[],"assumptions":[],"excluded":[]}',
+  input_revision INTEGER NOT NULL DEFAULT 1,
+  decided_revision INTEGER NOT NULL DEFAULT 0,
+  retry_granted INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  last_event_seq INTEGER NOT NULL DEFAULT 0,
+  min_event_seq INTEGER NOT NULL DEFAULT 1
+);
+CREATE TABLE knowledge_items (
+  id TEXT PRIMARY KEY,
+  problem_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  text TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  confidence TEXT NOT NULL DEFAULT 'medium',
+  verify_by TEXT,
+  created_round INTEGER,
+  updated_round INTEGER,
+  supersedes TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+CREATE TABLE knowledge_evidence (
+  knowledge_id TEXT NOT NULL,
+  evidence_kind TEXT NOT NULL,
+  evidence_id TEXT NOT NULL,
+  material_version_id TEXT,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (knowledge_id, evidence_kind, evidence_id)
+);
+"#,
+        )
+        .unwrap();
+        let ts = "2026-01-01T00:00:00Z";
+        conn.execute(
+            "INSERT INTO problems(id, title, target, target_revision, status, state_json, created_at, updated_at)
+             VALUES ('p1', '旧题', '旧目标', 3, 'waiting_user', '{\"facts\":[\"迁移事实\"],\"assumptions\":[],\"excluded\":[]}', ?1, ?1)",
+            params![ts],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO problems(id, title, target, target_revision, status, state_json, created_at, updated_at)
+             VALUES ('p2', '旧题二', '目标二', 1, 'running', '{\"facts\":[\"旧事实\",\"仅 JSON 事实\"],\"assumptions\":[],\"excluded\":[]}', ?1, ?1)",
+            params![ts],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_items(id, problem_id, kind, text, status, confidence, created_round, updated_round, created_at, updated_at)
+             VALUES ('kn_old', 'p2', 'fact', '旧事实', 'superseded', 'high', 2, 3, ?1, ?1)",
+            params![ts],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO knowledge_evidence(knowledge_id, evidence_kind, evidence_id, created_at)
+             VALUES ('kn_old', 'report', 'rep_old', ?1)",
+            params![ts],
+        )
+        .unwrap();
+        // Pre-FK orphan reference: must be preserved in a restricted list.
+        conn.execute(
+            "INSERT INTO knowledge_evidence(knowledge_id, evidence_kind, evidence_id, created_at)
+             VALUES ('missing_kn', 'report', 'rep_orphan', ?1)",
+            params![ts],
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn migration_baselines_versions_revisions_evidence_and_history() {
+        let dir = TempDir::new().unwrap();
+        create_legacy_db(dir.path());
+        let store = Store::open(dir.path(), None).unwrap();
+        let raw = Connection::open(dir.path().join("baton.db")).unwrap();
+        let version: i64 = raw
+            .pragma_query_value(None, "user_version", |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        drop(raw);
+
+        // Project baseline is the observed target_revision (3), never fake 1..2.
+        let revs = store.list_project_revisions("p1").await.unwrap();
+        assert_eq!(revs.len(), 1);
+        assert_eq!(revs[0].revision, 3);
+        assert_eq!(revs[0].actor_type, "migration");
+        assert_eq!(revs[0].scope["kind"], "unknown");
+
+        // JSON-only fact imported as unverified claim bound to project rev 3.
+        let p1_items = store.load_knowledge_items("p1").await.unwrap();
+        assert_eq!(p1_items.len(), 1);
+        assert_eq!(p1_items[0].text, "迁移事实");
+        assert_eq!(p1_items[0].nature, "claim");
+        assert_eq!(p1_items[0].verification, "unverified");
+        assert_eq!(p1_items[0].lifecycle, "active");
+        assert_eq!(p1_items[0].project_revision, 3);
+        assert_eq!(p1_items[0].material_scope["kind"], "unknown");
+
+        // Existing knowledge row preserved with its status and legacy evidence
+        // bound to revision 1 as unresolved provenance.
+        let p2_items = store.load_knowledge_items("p2").await.unwrap();
+        assert_eq!(p2_items.len(), 2, "partial backfill keeps JSON-only rows");
+        let old_item = p2_items.iter().find(|item| item.id == "kn_old").unwrap();
+        assert_eq!(old_item.lifecycle, "superseded");
+        assert_eq!(old_item.verification, "unverified");
+        let json_only = p2_items
+            .iter()
+            .find(|item| item.text == "仅 JSON 事实")
+            .expect("JSON-only fact imported");
+        assert_eq!(json_only.lifecycle, "active");
+        assert_eq!(json_only.verification, "unverified");
+        let evidence = store
+            .list_knowledge_evidence_revision("p2", "kn_old", 1)
+            .await
+            .unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0]["source_revision"], "unknown");
+        assert_eq!(evidence[0]["relation"], "provenance");
+        let anomalies: (String, String) = {
+            let conn = Connection::open(dir.path().join("baton.db")).unwrap();
+            conn.query_row(
+                "SELECT anomaly_type, detail_json FROM migration_anomalies",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(anomalies.0, "orphan_knowledge_evidence");
+        assert!(anomalies.1.contains("rep_orphan"), "{}", anomalies.1);
+
+        // Migration audit baseline recorded; reopening does not duplicate it.
+        let changes = store.list_state_changes("p2", None, 200).await.unwrap();
+        assert!(changes
+            .changes
+            .iter()
+            .any(|c| c.change_type == "schema_migrated" && c.migration_batch.is_some()));
+        let before_changes = changes.changes.len();
+        drop(store);
+        let reopened = Store::open(dir.path(), None).unwrap();
+        let again = reopened.list_state_changes("p2", None, 200).await.unwrap();
+        assert_eq!(again.changes.len(), before_changes);
+        assert_eq!(
+            reopened
+                .list_knowledge_revisions("p2", "kn_old")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn migration_failure_rolls_back_and_retry_is_clean() {
+        let dir = TempDir::new().unwrap();
+        create_legacy_db(dir.path());
+        {
+            let conn = Connection::open(dir.path().join("baton.db")).unwrap();
+            // A conflicting view makes CREATE TABLE knowledge_revisions fail
+            // mid-migration, after earlier DDL statements inside the tx.
+            conn.execute_batch("CREATE VIEW knowledge_revisions AS SELECT 1 AS revision;")
+                .unwrap();
+        }
+        assert!(Store::open(dir.path(), None).is_err());
+        {
+            let conn = Connection::open(dir.path().join("baton.db")).unwrap();
+            let version: i64 = conn
+                .pragma_query_value(None, "user_version", |r| r.get(0))
+                .unwrap();
+            assert_eq!(version, 0, "failed migration must not advance user_version");
+            let state_changes_exists: i64 = conn
+                .query_row(
+                    "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='state_changes'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(state_changes_exists, 0, "DDL inside tx must roll back");
+            conn.execute_batch("DROP VIEW knowledge_revisions;")
+                .unwrap();
+        }
+        let store = Store::open(dir.path(), None).unwrap();
+        assert_eq!(store.list_project_revisions("p1").await.unwrap().len(), 1);
+        let changes = store.list_state_changes("p1", None, 200).await.unwrap();
+        let migrated = changes
+            .changes
+            .iter()
+            .filter(|c| c.change_type == "schema_migrated")
+            .count();
+        assert_eq!(migrated, 1, "retry after rollback migrates exactly once");
+    }
+
+    #[tokio::test]
+    async fn human_verification_requires_evidence_and_blocks_model_override() {
+        let (store, _dir, _now) = store_with_problem("pv").await;
+        add_message(&store, "pv", "msg_v").await;
+        let id = store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                Ok(add_knowledge_item_tx(
+                    tx,
+                    "pv",
+                    "fact",
+                    &input("verified claim", &["message:msg_v"]),
+                    "active",
+                    &actor_strict(),
+                    &now,
+                )?
+                .knowledge_id)
+            })
+            .await
+            .unwrap();
+        let user_actor = KnowledgeActor {
+            actor_type: "user",
+            actor_id: "local",
+            component: "engine",
+            round: None,
+            run_id: None,
+            request_id: Some("req_v"),
+            reason: Some("human check"),
+            strict_evidence: true,
+            change_set_id: None,
+        };
+        // Missing expected_revision -> 428.
+        let err = store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                verify_knowledge_tx(
+                    tx,
+                    "pv",
+                    &id,
+                    "verified",
+                    "check",
+                    &["message:msg_v".to_string()],
+                    None,
+                    &user_actor,
+                    &now,
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.status, 428);
+        // No resolvable evidence -> conflict, no revision written.
+        let err = store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                verify_knowledge_tx(
+                    tx,
+                    "pv",
+                    &id,
+                    "verified",
+                    "check",
+                    &["source:freeform".to_string()],
+                    Some(1),
+                    &user_actor,
+                    &now,
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "verification_evidence_required");
+        // A judgment/derived object (conclusion) is provenance only and cannot
+        // independently justify human verification.
+        store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                tx.execute(
+                    "INSERT INTO conclusions(id, problem_id, content, created_at) VALUES ('con_v','pv','claim conclusion',?1)",
+                    params![now],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let err = store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                verify_knowledge_tx(
+                    tx,
+                    "pv",
+                    &id,
+                    "verified",
+                    "self-referential",
+                    &["conclusion:con_v".to_string()],
+                    Some(1),
+                    &user_actor,
+                    &now,
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "verification_evidence_required");
+        // Valid verification -> revision 2, verified.
+        store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                verify_knowledge_tx(
+                    tx,
+                    "pv",
+                    &id,
+                    "verified",
+                    "confirmed by human",
+                    &["message:msg_v".to_string()],
+                    Some(1),
+                    &user_actor,
+                    &now,
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let items = store.load_knowledge_items("pv").await.unwrap();
+        assert_eq!(items[0].verification, "verified");
+        assert_eq!(items[0].revision, 2);
+        // Model cannot retract or supersede human verification.
+        let err = store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                retract_knowledge_tx(tx, "pv", &id, &actor_strict(), &now)?;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "human_verification_protected");
+        let err = store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                supersede_knowledge_tx(
+                    tx,
+                    "pv",
+                    &id,
+                    &input("model replacement", &[]),
+                    &actor_strict(),
+                    &now,
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "human_verification_protected");
+        let changes = store.list_state_changes("pv", None, 200).await.unwrap();
+        assert!(changes
+            .changes
+            .iter()
+            .any(|c| { c.change_type == "knowledge_verified" && c.actor_type == "user" }));
+    }
+
+    #[tokio::test]
+    async fn future_schema_version_is_opened_read_only_and_rejects_writes() {
+        let (store, dir, _now) = store_with_problem("p7").await;
+        drop(store);
+        {
+            let conn = Connection::open(dir.path().join("baton.db")).unwrap();
+            conn.execute_batch("PRAGMA user_version = 99;").unwrap();
+        }
+        let store = Store::open(dir.path(), None).unwrap();
+        assert!(store.is_read_only());
+        let rec = store
+            .get_problem_record("p7")
+            .await
+            .unwrap()
+            .expect("read still allowed");
+        assert_eq!(rec.id, "p7");
+        let err = store
+            .with_tx(|tx| {
+                tx.execute("UPDATE problems SET title='x' WHERE id='p7'", [])?;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "schema_version_unsupported");
+        assert_eq!(err.status, 409);
     }
 }

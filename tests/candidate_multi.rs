@@ -70,6 +70,7 @@ async fn one_report_with_two_distinct_flags_creates_two_pending_candidates() {
                 && st.tasks[0].status == TaskStatus::Completed
                 && st.reports.len() == 1
                 && st.candidates.len() == 2
+                && st.problem.status == ProblemStatus::WaitingUser
                 && st
                     .candidates
                     .iter()

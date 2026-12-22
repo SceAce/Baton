@@ -39,6 +39,10 @@ impl AppError {
         Self::new(403, code, message)
     }
 
+    pub fn precondition_required(code: impl Into<String>, message: impl Into<String>) -> Self {
+        Self::new(428, code, message)
+    }
+
     pub fn not_found(code: impl Into<String>, message: impl Into<String>) -> Self {
         Self::new(404, code, message)
     }

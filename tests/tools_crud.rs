@@ -90,7 +90,7 @@ async fn tools_crud_api_lifecycle_persistence_and_hot_reload() {
     // ---- initial built-in catalog ----
     let (status, body) = app.get_raw("/api/tools").await;
     assert_eq!(status, 200, "GET /api/tools failed: {body}");
-    assert_eq!(body["count"], 6);
+    assert_eq!(body["count"], 9);
     assert_eq!(body["settings"]["disabled_builtins"], json!([]));
     assert_eq!(body["settings"]["disabled_mcp_tools"], json!([]));
     assert_eq!(body["settings"]["local_sudo_password_configured"], false);
@@ -181,7 +181,7 @@ async fn tools_crud_api_lifecycle_persistence_and_hot_reload() {
     // GET reflects the new tool and state.tools hot update.
     let (status, body) = app.get_raw("/api/tools").await;
     assert_eq!(status, 200);
-    assert_eq!(body["count"], 7);
+    assert_eq!(body["count"], 10);
     let checksec = tool_by_name(&body, "checksec");
     assert_eq!(checksec["source"], "cli");
     assert!(app.state.tools.find_by_name("checksec").is_some());
@@ -362,7 +362,7 @@ async fn tools_crud_api_lifecycle_persistence_and_hot_reload() {
     assert_eq!(body["ok"], true);
     let (status, body) = app.get_raw("/api/tools").await;
     assert_eq!(status, 200);
-    assert_eq!(body["count"], 7);
+    assert_eq!(body["count"], 10);
     assert_eq!(tool_by_name(&body, "checksec")["title"], "Checksec v2");
     assert_eq!(tool_by_name(&body, "dialogue")["enabled"], false);
     let config_text = std::fs::read_to_string(&config_path).expect("config file written");
@@ -394,7 +394,7 @@ async fn tools_crud_api_lifecycle_persistence_and_hot_reload() {
     assert_eq!(body["deleted"], "checksec");
     let (status, body) = app.get_raw("/api/tools").await;
     assert_eq!(status, 200);
-    assert_eq!(body["count"], 6);
+    assert_eq!(body["count"], 9);
     assert!(body["tools"]
         .as_array()
         .unwrap()
@@ -489,4 +489,77 @@ async fn custom_tool_created_via_api_executes_through_workflow_and_executor() {
         .join("workspace")
         .join("notes.txt")
         .exists());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn custom_tool_without_materials_skips_workspace_copy() {
+    let planner = ScriptedPlanner::new();
+    planner.push_plan(plan_with_tasks(vec![TaskSpec {
+        kind: TaskKind::Custom,
+        title: "列出工作区".to_string(),
+        input: json!({"_tool": "list_ws"}),
+        requirements: Vec::new(),
+    }]));
+
+    let app = TestApp::with_scripted(planner, |_| {}).await;
+    let (status, body) = app
+        .post_json_raw(
+            "/api/tools",
+            &json!({
+                "name": "list_ws",
+                "title": "列出工作区",
+                "description": "列出工作区文件，不读取题目材料",
+                "scope": "local",
+                "path": "/bin/sh",
+                "args_template": "-c 'ls -A'",
+                "timeout_secs": 20,
+                "requires_materials": false
+            }),
+        )
+        .await;
+    assert_eq!(status, 201, "create tool failed: {body}");
+    assert_eq!(body["tool"]["requires_materials"], false);
+
+    let created = app
+        .create(
+            CreateReq::new("运行无材料工具")
+                .title("无材料工具不复制附件")
+                .text("notes.txt", "alpha\nbeta\n"),
+        )
+        .await;
+    let pid = created.problem_id.clone();
+
+    let st = app
+        .wait_state(
+            &pid,
+            "无材料自定义工具完成",
+            Duration::from_secs(30),
+            |st| {
+                st.tasks.len() == 1
+                    && st.tasks[0].status == TaskStatus::Completed
+                    && st.reports.len() == 1
+                    && st.reports[0].processed_round.is_some()
+            },
+        )
+        .await;
+    let task = &st.tasks[0];
+    let report = &st.reports[0];
+    assert_eq!(report.status, ReportStatus::Completed);
+    let known_text = report.known.join("\n");
+    assert!(
+        !known_text.contains("notes.txt"),
+        "material must not be copied: {known_text}"
+    );
+    let workspace = app
+        .data_dir()
+        .join("problems")
+        .join(&pid)
+        .join("attempts")
+        .join(task.current_attempt_id.clone().expect("attempt id"))
+        .join("workspace");
+    assert!(
+        !workspace.join("notes.txt").exists(),
+        "workspace should not contain material copy: {}",
+        workspace.display()
+    );
 }

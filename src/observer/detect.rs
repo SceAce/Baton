@@ -158,6 +158,98 @@ fn is_code_type_numeric_constructor(value: &str) -> bool {
     }
 }
 
+/// True for common source-code constructs that happen to look like
+/// `identifier{...}` (for example JavaScript `try{...}` or C++ `struct{...}`).
+/// These are not flag candidates and would otherwise flood the candidate list.
+fn is_code_construct(value: &str) -> bool {
+    let Some(open) = value.find('{') else {
+        return false;
+    };
+    if !value.ends_with('}') || open == 0 {
+        return false;
+    }
+    let prefix = value[..open].to_ascii_lowercase();
+    const CODE_KEYWORDS: &[&str] = &[
+        "try",
+        "catch",
+        "if",
+        "else",
+        "for",
+        "while",
+        "switch",
+        "function",
+        "var",
+        "let",
+        "const",
+        "return",
+        "class",
+        "new",
+        "typeof",
+        "throw",
+        "do",
+        "with",
+        "case",
+        "default",
+        "import",
+        "export",
+        "async",
+        "await",
+        "yield",
+        "struct",
+        "enum",
+        "union",
+        "namespace",
+        "using",
+        "std",
+        "auto",
+        "void",
+        "int",
+        "char",
+        "bool",
+        "float",
+        "double",
+        "long",
+        "short",
+        "unsigned",
+        "signed",
+        "static",
+        "constexpr",
+        "template",
+        "typename",
+        "operator",
+        "sizeof",
+        "alignof",
+        "decltype",
+        "noexcept",
+        "override",
+        "final",
+        "public",
+        "private",
+        "protected",
+        "virtual",
+        "inline",
+        "extern",
+        "volatile",
+        "mutable",
+        "friend",
+        "explicit",
+        "register",
+        "thread_local",
+        "goto",
+        "break",
+        "continue",
+    ];
+    if CODE_KEYWORDS.contains(&prefix.as_str()) {
+        return true;
+    }
+    let inner = &value[open + 1..value.len() - 1];
+    // Quotes, parentheses, semicolons and backslashes inside braces are strong
+    // indicators of source code rather than a flag body.
+    inner
+        .chars()
+        .any(|ch| matches!(ch, '"' | '\'' | '(' | ')' | ';' | '\\'))
+}
+
 fn scan_text_limited(text: &str, max_lines: Option<usize>) -> Vec<TextCandidate> {
     let mut out = Vec::new();
     for (idx, line) in text.lines().enumerate() {
@@ -170,7 +262,7 @@ fn scan_text_limited(text: &str, max_lines: Option<usize>) -> Vec<TextCandidate>
             if value.is_empty() {
                 continue;
             }
-            if is_code_type_numeric_constructor(&value) {
+            if is_code_type_numeric_constructor(&value) || is_code_construct(&value) {
                 continue;
             }
             let excerpt = excerpt_for_match(line, found.start(), found.end());
@@ -358,5 +450,22 @@ mixed line: uintptr_t{0} flag{after_construct}";
                 "{kept} must be kept"
             );
         }
+    }
+
+    #[test]
+    fn ignores_javascript_and_cpp_code_constructs() {
+        let text = r#"
+try{print(read("flag"))}
+try{var s=read("flag");print("len="+s.length)}
+if(x){y()}
+struct Foo{int x;}
+flag{real_candidate_123}
+CTF{another_real}
+"#;
+        let values: Vec<String> = detect_candidate_values(text);
+        assert_eq!(
+            values,
+            vec!["flag{real_candidate_123}", "CTF{another_real}"]
+        );
     }
 }

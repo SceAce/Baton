@@ -574,6 +574,14 @@ pub enum TaskKind {
     Fingerprint,
     /// Ask the dialogue module for suggestions (never directly modifies facts).
     Dialogue,
+    /// Analyze material(s) with the optional Probe model (read-only reference).
+    ModelProbe,
+    /// Probe a user-provided remote HTTP/TCP endpoint and optionally analyze
+    /// the captured response with the Probe model.
+    RemoteProbe,
+    /// Read bounded background evidence (report / task log / snapshot file /
+    /// task ledger) by stable id without re-running tasks.
+    ReadEvidence,
     /// Execute a user-defined custom tool (`shell_template`) selected by `input._tool`.
     Custom,
 }
@@ -587,6 +595,9 @@ impl TaskKind {
             Self::Search => "search",
             Self::Fingerprint => "fingerprint",
             Self::Dialogue => "dialogue",
+            Self::ModelProbe => "model_probe",
+            Self::RemoteProbe => "remote_probe",
+            Self::ReadEvidence => "read_evidence",
             Self::Custom => "custom",
         }
     }
@@ -600,6 +611,7 @@ impl TaskKind {
                 | Self::Shell
                 | Self::Fingerprint
                 | Self::Dialogue
+                | Self::ModelProbe
                 | Self::Custom
         )
     }
@@ -971,10 +983,234 @@ pub struct WaitingHint {
     pub message: String,
 }
 
+/// One evidence reference attached to a structured knowledge item.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct KnowledgeEvidenceRef {
+    /// report | task | fingerprint | material | message | candidate | conclusion | source | probe
+    pub kind: String,
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub material_version_id: Option<String>,
+}
+
+/// Normalized knowledge item (fact / assumption / excluded) with provenance
+/// and lifecycle status. Stored in `knowledge_items` + `knowledge_evidence`.
+pub fn default_knowledge_revision() -> i64 {
+    1
+}
+
+pub fn default_knowledge_nature() -> String {
+    "claim".to_string()
+}
+
+pub fn default_knowledge_verification() -> String {
+    "unverified".to_string()
+}
+
+pub fn default_knowledge_lifecycle() -> String {
+    "active".to_string()
+}
+
+fn default_project_revision() -> i64 {
+    1
+}
+
+/// Current projection of a normalized knowledge item. The authoritative body
+/// is the immutable row in `knowledge_revisions` referenced by `revision`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KnowledgeItemView {
+    pub id: String,
+    pub problem_id: String,
+    /// Legacy compatibility kind: fact | assumption | excluded
+    pub kind: String,
+    /// Legacy compatibility lifecycle: active | superseded | retracted
+    pub status: String,
+    pub text: String,
+    pub confidence: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub verify_by: Option<String>,
+    #[serde(default)]
+    pub evidence_refs: Vec<KnowledgeEvidenceRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_round: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_round: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+    /// Current revision number of this knowledge identity.
+    #[serde(default = "default_knowledge_revision")]
+    pub revision: i64,
+    /// observation | claim | assumption | conclusion | exclusion
+    #[serde(default = "default_knowledge_nature")]
+    pub nature: String,
+    /// unverified | verified | disputed | refuted
+    #[serde(default = "default_knowledge_verification")]
+    pub verification: String,
+    /// active | superseded | retracted
+    #[serde(default = "default_knowledge_lifecycle")]
+    pub lifecycle: String,
+    /// Project revision this knowledge version was recorded against.
+    #[serde(default = "default_project_revision")]
+    pub project_revision: i64,
+    /// Explicit material scope: {"kind":"material_set","materials":[{"id","version_no","sha256"}]},
+    /// {"kind":"project_only"} or {"kind":"unknown"}.
+    #[serde(default)]
+    pub material_scope: Value,
+}
+
+/// One immutable project definition revision.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProjectRevisionView {
+    pub problem_id: String,
+    pub revision: i64,
+    pub title: String,
+    pub objective: String,
+    #[serde(default)]
+    pub scope: Value,
+    #[serde(default)]
+    pub constraints: Vec<String>,
+    #[serde(default)]
+    pub acceptance_criteria: Vec<String>,
+    #[serde(default)]
+    pub stop_conditions: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flag_format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub previous_revision: Option<i64>,
+    pub created_at: String,
+    #[serde(default)]
+    pub actor_type: String,
+    #[serde(default)]
+    pub actor_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+/// One durable state change record, independent of prunable `events`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StateChangeView {
+    pub id: String,
+    pub problem_id: String,
+    pub change_seq: i64,
+    pub change_set_id: String,
+    pub at: String,
+    pub actor_type: String,
+    pub actor_id: String,
+    pub component: String,
+    pub entity_type: String,
+    pub entity_id: String,
+    pub change_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub after_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub evidence_refs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    #[serde(default)]
+    pub format_version: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_seq: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub migration_batch: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct StateChangesResponse {
+    pub problem_id: String,
+    pub project_revision: i64,
+    pub as_of_change_seq: i64,
+    pub total: i64,
+    pub returned: usize,
+    pub truncated: bool,
+    #[serde(default)]
+    pub changes: Vec<StateChangeView>,
+}
+
+/// Coverage-tagged section in the five-question read view.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CoverageView {
+    /// complete | partial | not_recorded | restricted
+    pub status: String,
+    #[serde(default)]
+    pub data: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// Single-transaction read model answering the five questions in the State V2
+/// design: what to do, what was done, why, why stopped here, what is open.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProblemOverview {
+    pub problem_id: String,
+    pub project_revision: i64,
+    pub as_of_change_seq: i64,
+    pub what_to_do: CoverageView,
+    pub what_done: CoverageView,
+    pub why: CoverageView,
+    pub why_stopped_here: CoverageView,
+    pub open_questions: CoverageView,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProjectRevisionsResponse {
+    pub problem_id: String,
+    pub project_revision: i64,
+    pub revisions: Vec<ProjectRevisionView>,
+}
+
+/// Structured knowledge input used by Plan Schema v2 `state_updates`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct KnowledgeInput {
+    pub text: String,
+    #[serde(default)]
+    pub evidence_refs: Vec<String>,
+    #[serde(default)]
+    pub confidence: Option<String>,
+    #[serde(default)]
+    pub verify_by: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SupersedeInput {
+    pub old: String,
+    pub new: KnowledgeInput,
+}
+
+/// Optional structured state updates emitted by the planner. When present the
+/// engine applies these operations to normalized knowledge items; the legacy
+/// `facts` / `assumptions` / `excluded` fields remain accepted for backward
+/// compatibility.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct StateUpdates {
+    #[serde(default)]
+    pub add_facts: Vec<KnowledgeInput>,
+    #[serde(default)]
+    pub add_assumptions: Vec<KnowledgeInput>,
+    #[serde(default)]
+    pub add_excluded: Vec<KnowledgeInput>,
+    #[serde(default)]
+    pub retract: Vec<String>,
+    #[serde(default)]
+    pub supersede: Vec<SupersedeInput>,
+}
+
 /// Strict schema expected from the main decision model.
 ///
 /// `facts`, `assumptions`, `excluded`, `tasks` and `conclusion` are required
 /// fields. Missing any of them makes the reply invalid and prevents a commit.
+/// `state_updates` is optional structured state (Plan Schema v2).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PlanOutput {
     pub facts: Vec<String>,
@@ -984,6 +1220,8 @@ pub struct PlanOutput {
     pub conclusion: Option<String>,
     #[serde(default)]
     pub waiting: Option<WaitingHint>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state_updates: Option<StateUpdates>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1151,6 +1389,10 @@ pub struct DecisionContext {
     pub new_messages: Vec<MessageView>,
     pub candidates: Vec<CandidateContext>,
     pub state: FactState,
+    /// Normalized active knowledge items with evidence references (read-only
+    /// reference data; never auto-confirmed facts).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub knowledge: Vec<KnowledgeItemView>,
     pub recent_conclusions: Vec<ConclusionView>,
     /// Bounded fingerprint summaries (initial + recent task runs), read-only
     /// reference data that never becomes a confirmed fact automatically.
@@ -1217,6 +1459,9 @@ pub struct ProblemView {
     pub title: String,
     pub target: String,
     pub target_revision: i64,
+    /// Logical alias of `target_revision` (always the same value).
+    #[serde(default)]
+    pub project_revision: i64,
     pub status: ProblemStatus,
     pub control_version: i64,
     pub control_epoch: i64,
@@ -1276,6 +1521,31 @@ pub struct FingerprintView {
     pub candidates: Vec<FingerprintCandidate>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    pub created_at: String,
+}
+
+/// Structured, bounded digest of one report stored in `report_digests` so
+/// context/read tools do not need to re-derive it from raw report rows.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ReportDigest {
+    pub report_id: String,
+    pub problem_id: String,
+    pub task_id: String,
+    pub attempt_id: String,
+    pub status: String,
+    pub summary: String,
+    #[serde(default)]
+    pub key_findings: Vec<String>,
+    #[serde(default)]
+    pub unknown: Vec<String>,
+    #[serde(default)]
+    pub blockers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snapshot_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub log_path: Option<String>,
     pub created_at: String,
 }
 
@@ -1529,6 +1799,9 @@ pub struct ProblemState {
     #[serde(default)]
     pub sources: Vec<SourceReference>,
     pub state: FactStateView,
+    /// Normalized knowledge items with evidence references and lifecycle status.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub knowledge: Vec<KnowledgeItemView>,
     pub usage: UsageView,
     pub budget: BudgetView,
     pub progress: ProgressView,
@@ -1791,6 +2064,10 @@ pub struct TargetUpdateRequest {
     pub target: String,
     #[serde(default)]
     pub force_redo: bool,
+    /// Required precondition for changing the project definition. Clients
+    /// that omit it are rejected with 428 instead of silently overwriting.
+    #[serde(default)]
+    pub expected_project_revision: Option<i64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1837,12 +2114,31 @@ pub struct RestoreRequest {
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KnowledgeVerificationRequest {
+    #[serde(default)]
+    pub request_id: Option<String>,
+    /// verify | dispute | refute
+    pub action: String,
+    pub reason: String,
+    /// Parsed fixed evidence refs supporting the verification decision.
+    #[serde(default)]
+    pub evidence_refs: Vec<String>,
+    /// Required precondition: current knowledge head revision.
+    #[serde(default)]
+    pub expected_revision: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CandidateDecisionRequest {
     #[serde(default)]
     pub request_id: Option<String>,
     pub action: String,
     #[serde(default)]
     pub note: Option<String>,
+    /// Optional optimistic concurrency check against the candidate's previous
+    /// decision status. Stale pages are rejected with 409.
+    #[serde(default)]
+    pub expected_status: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

@@ -274,6 +274,12 @@ pub(crate) async fn run_with_stdin(
     cmd.env("TMPDIR", tmp_dir);
     cmd.env("LANG", "C.UTF-8");
     cmd.env("LC_ALL", "C.UTF-8");
+    // Preserve an explicitly configured Docker endpoint (non-secret) so
+    // containerized analysis tools work when the host uses Colima or another
+    // non-default socket. Never inherit arbitrary parent environment.
+    if let Some(docker_host) = std::env::var_os("DOCKER_HOST").filter(|value| !value.is_empty()) {
+        cmd.env("DOCKER_HOST", docker_host);
+    }
     for (key, value) in extra_env {
         cmd.env(key, value);
     }

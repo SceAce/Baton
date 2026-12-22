@@ -296,6 +296,7 @@ fn initial_plan(ctx: &DecisionContext, inherit_state: bool) -> PlanOutput {
 
     if let Some(material) = select_text_material(&ctx.materials, inherit_state) {
         return PlanOutput {
+            state_updates: None,
             facts,
             assumptions,
             excluded,
@@ -311,6 +312,7 @@ fn initial_plan(ctx: &DecisionContext, inherit_state: bool) -> PlanOutput {
             .map(inspect_task)
             .collect();
         return PlanOutput {
+            state_updates: None,
             facts,
             assumptions,
             excluded,
@@ -321,6 +323,7 @@ fn initial_plan(ctx: &DecisionContext, inherit_state: bool) -> PlanOutput {
     }
 
     PlanOutput {
+        state_updates: None,
         facts,
         assumptions,
         excluded,
@@ -673,6 +676,7 @@ fn report_plan(ctx: &DecisionContext, reports: &[&ReportView]) -> PlanOutput {
     };
 
     PlanOutput {
+        state_updates: None,
         facts,
         assumptions,
         excluded,
@@ -709,6 +713,7 @@ impl PlanParts {
         waiting: Option<WaitingHint>,
     ) -> PlanOutput {
         PlanOutput {
+            state_updates: None,
             facts: merge_facts(&self.base_facts, extra_facts),
             assumptions: self.assumptions,
             excluded: self.excluded,
@@ -1120,6 +1125,7 @@ mod tests {
         new_messages: Vec<MessageView>,
     ) -> DecisionContext {
         DecisionContext {
+            knowledge: Vec::new(),
             problem_id: "p1".to_string(),
             title: "测试题目".to_string(),
             target: "请分析附件".to_string(),

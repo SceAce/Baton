@@ -11,7 +11,8 @@
 //! * HTTP redirects are disabled by the service's client so outbound content
 //!   is never forwarded to a different host.
 
-use super::local::{load_kb, KbEntry};
+use super::fusion::pool_limit;
+use super::local::KbEntry;
 use crate::config::FingerprintConfig;
 use crate::privacy::sanitize_text;
 use crate::types::{
@@ -75,10 +76,25 @@ fn unknown_or<T: ToString>(value: Option<T>) -> String {
 /// metadata (plus `unknown_fields`/`notes`). Raw attachment text is appended
 /// only when `input.share_allowed` is true; it is sanitized *before* truncation
 /// so a secret cannot survive by being cut at the truncation boundary.
+fn filename_tokens(filename: &str) -> Vec<String> {
+    let mut tokens: Vec<String> = Vec::new();
+    for piece in filename.split(|ch: char| !ch.is_alphanumeric()) {
+        let lowered = piece.to_lowercase();
+        if lowered.chars().count() >= 2 && !tokens.contains(&lowered) {
+            tokens.push(lowered);
+        }
+    }
+    tokens
+}
+
 pub(super) fn build_query_text(input: &FingerprintInput, policy: &SharePolicy) -> String {
     let probe = &input.probe;
     let mut parts: Vec<String> = Vec::new();
     parts.push(format!("filename: {}", input.filename));
+    let tokens = filename_tokens(&input.filename);
+    if !tokens.is_empty() {
+        parts.push(format!("filename_tokens: {}", tokens.join(" ")));
+    }
     parts.push(format!("kind: {}", input.kind.as_str()));
     if let Some(extension) = &probe.extension {
         parts.push(format!("extension: {extension}"));
@@ -378,6 +394,7 @@ pub(super) fn sanitize_query_text(policy: &SharePolicy, text: &str) -> String {
 pub(super) async fn match_embedding(
     config: &FingerprintConfig,
     client: &reqwest::Client,
+    entries: &[KbEntry],
     input: &FingerprintInput,
     policy: &SharePolicy,
     input_cost_per_1k: f64,
@@ -387,6 +404,7 @@ pub(super) async fn match_embedding(
     match_embedding_query(
         config,
         client,
+        entries,
         query_text,
         Some(input.material_id.as_str()),
         policy,
@@ -400,6 +418,7 @@ pub(super) async fn match_embedding(
 pub(super) async fn match_embedding_text(
     config: &FingerprintConfig,
     client: &reqwest::Client,
+    entries: &[KbEntry],
     text: &str,
     policy: &SharePolicy,
     input_cost_per_1k: f64,
@@ -409,6 +428,7 @@ pub(super) async fn match_embedding_text(
     match_embedding_query(
         config,
         client,
+        entries,
         query_text,
         None,
         policy,
@@ -418,9 +438,11 @@ pub(super) async fn match_embedding_text(
     .await
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn match_embedding_query(
     config: &FingerprintConfig,
     client: &reqwest::Client,
+    entries: &[KbEntry],
     query_text: String,
     material_version_id: Option<&str>,
     policy: &SharePolicy,
@@ -463,21 +485,10 @@ async fn match_embedding_query(
             );
         }
     };
-    let entries = match load_kb(config) {
-        Ok(entries) => entries,
-        Err(error) => {
-            return FingerprintResult::failure(
-                ModuleStatus::Error,
-                &backend,
-                format!("无法加载指纹知识库：{error}"),
-            );
-        }
-    };
-
     // Batch: query first, then one text per KB entry in file order.
     let mut inputs: Vec<String> = Vec::with_capacity(entries.len() + 1);
     inputs.push(query_text);
-    for entry in &entries {
+    for entry in entries {
         inputs.push(kb_embedding_text(entry, policy));
     }
     let expected = inputs.len();
@@ -577,7 +588,7 @@ async fn match_embedding_query(
             matched_fields: vec!["embedding".to_string()],
         });
     }
-    let candidates = sort_and_truncate(candidates, config.max_candidates);
+    let candidates = sort_and_truncate(candidates, pool_limit(config));
     let status = if candidates.is_empty() {
         ModuleStatus::NoMatch
     } else {

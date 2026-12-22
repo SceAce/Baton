@@ -322,12 +322,13 @@ pub(crate) fn prepare_materials(
     task: &ExecutionTask,
     materials: &[MaterialView],
     workspace_abs: &Path,
+    requires_materials: bool,
 ) -> PreparedMaterials {
     let mut out = PreparedMaterials::default();
 
     let (selected, missing, conflict) = if !task.requirements.is_empty() {
         resolve_requirements(&task.requirements, materials)
-    } else if task.kind.uses_materials() {
+    } else if requires_materials {
         (latest_per_filename(materials), Vec::new(), None)
     } else {
         (Vec::new(), Vec::new(), None)
@@ -360,7 +361,7 @@ pub(crate) fn prepare_materials(
                     .join("；")
             ));
         }
-    } else if task.kind.uses_materials() {
+    } else if requires_materials {
         out.log_lines.push(format!(
             "[prepare] 无显式附件需求，使用每个文件名的最新版本（共 {} 项）。",
             selected.len()
@@ -368,6 +369,9 @@ pub(crate) fn prepare_materials(
     } else if task.kind == TaskKind::Search {
         out.log_lines
             .push("[prepare] 搜索任务不需要工作区材料。".to_string());
+    } else {
+        out.log_lines
+            .push("[prepare] 工具声明不需要材料副本，工作区不复制材料。".to_string());
     }
 
     if let Some(conflict) = conflict {

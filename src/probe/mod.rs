@@ -7,7 +7,13 @@
 //! determined reliably are reported in [`ProbeResult::unknown_fields`] instead
 //! of being guessed.
 
+pub mod model;
 mod parsers;
+
+pub use model::{
+    analyze_material, analyze_remote, parse_probe_analysis, MaterialProbeRequest, ModelProbeResult,
+    ProbeAnalysis, ProbeObservation, RemoteProbeRequest,
+};
 
 use crate::types::{
     ArchiveProbe, FileReject, InteractionProbe, MaterialKind, ProbeResult, TextProbe,

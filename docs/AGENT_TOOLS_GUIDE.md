@@ -69,7 +69,7 @@ python3 -c 'import pwn; print(pwn.__file__)' 2>/dev/null
 
 为每个真实存在的 CLI 工具记录并填写：
 
-- `name`：唯一工具 ID，必须匹配 `^[a-z][a-z0-9_-]{0,47}$`（小写字母开头，可含数字、下划线和连字符，最多 48 字符）。不能使用内置工具名（`text_analysis`、`inspect`、`shell`、`search`、`fingerprint`、`dialogue`），也不能以 `mcp__` 开头。
+- `name`：唯一工具 ID，必须匹配 `^[a-z][a-z0-9_-]{0,47}$`（小写字母开头，可含数字、下划线和连字符，最多 48 字符）。不能使用内置工具名（`text_analysis`、`inspect`、`shell`、`search`、`fingerprint`、`dialogue`、`model_probe`、`remote_probe`、`read_evidence`），也不能以 `mcp__` 开头。
 - `title`：显示名称（必填，≤100 字符）。
 - `description`：用途与适用场景（必填，≤1000 字符）。
 - `scope`：`"local"`（本机执行）或 `"remote"`（通过 SSH 在远程主机执行；此时必须提供 `ssh_host`）。
@@ -183,7 +183,7 @@ curl -sS -X PUT "$BASE/api/tools/checksec" \
 curl -sS -X DELETE "$BASE/api/tools/checksec"
 ```
 
-- 内置工具（`text_analysis`、`inspect`、`shell`、`search`、`fingerprint`、`dialogue`）和 MCP 工具不能通过 `DELETE` 删除；它们只支持 `PUT /api/tools/{name}` 且请求体只能包含 `{"enabled": true|false}`。
+- 内置工具（`text_analysis`、`inspect`、`shell`、`search`、`fingerprint`、`dialogue`、`model_probe`、`remote_probe`、`read_evidence`）和 MCP 工具不能通过 `DELETE` 删除；它们只支持 `PUT /api/tools/{name}` 且请求体只能包含 `{"enabled": true|false}`。
 - 内置工具删除返回 `400 builtin_tool`；MCP 工具单独删除返回 `400 tool_readonly`，请通过禁用或删除对应 MCP server 处理。
 
 ### 3.2 SSH 主机管理

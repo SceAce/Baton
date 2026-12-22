@@ -489,6 +489,7 @@ async fn ec14_fingerprint_search_and_dialogue_share_one_source() {
 
     let planner = ScriptedPlanner::new();
     planner.push_plan(PlanOutput {
+        state_updates: None,
         facts: vec![PLANNER_FACT.to_string()],
         assumptions: Vec::new(),
         excluded: Vec::new(),

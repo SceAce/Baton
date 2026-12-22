@@ -114,7 +114,7 @@ tags = ["preset"]
     // Tool list reflects both file-loaded and runtime-created tools; no secret.
     let (status, body) = app.get_raw("/api/tools").await;
     assert_eq!(status, 200);
-    assert_eq!(body["count"], 8);
+    assert_eq!(body["count"], 11);
     assert!(!body.to_string().contains("secret-pass"));
     let (status, body) = app.get_raw("/api/ssh-hosts").await;
     assert_eq!(status, 200);

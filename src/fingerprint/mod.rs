@@ -19,6 +19,7 @@
 //! backend.
 
 mod embedding;
+mod fusion;
 mod local;
 mod local_model;
 
@@ -33,7 +34,8 @@ struct FingerprintInner {
     config: FingerprintConfig,
     router: Option<Arc<ModelRouter>>,
     client: Option<reqwest::Client>,
-    index_cache: Arc<Mutex<Option<local_model::CachedIndex>>>,
+    index_cache: Arc<Mutex<Option<Arc<local_model::CachedIndex>>>>,
+    kb_cache: Arc<local::KbCache>,
 }
 
 fn non_empty(value: Option<&str>) -> Option<&str> {
@@ -54,6 +56,7 @@ fn build_inner(config: &FingerprintConfig, router: Option<Arc<ModelRouter>>) -> 
         router,
         client,
         index_cache: Arc::new(Mutex::new(None)),
+        kb_cache: Arc::new(Mutex::new(None)),
     }
 }
 
@@ -141,7 +144,8 @@ type FingerprintSnapshot = (
     FingerprintConfig,
     Option<Arc<ModelRouter>>,
     Option<reqwest::Client>,
-    Arc<Mutex<Option<local_model::CachedIndex>>>,
+    Arc<Mutex<Option<Arc<local_model::CachedIndex>>>>,
+    Arc<local::KbCache>,
 );
 
 /// Fingerprint service with hot-reconfigurable configuration and an in-memory
@@ -191,12 +195,13 @@ impl FingerprintService {
             guard.router.clone(),
             guard.client.clone(),
             guard.index_cache.clone(),
+            guard.kb_cache.clone(),
         )
     }
 
     /// Identifier of the active backend, included in every result.
     pub fn backend_name(&self) -> String {
-        let (config, _router, _client, _cache) = self.snapshot();
+        let (config, _router, _client, _cache, _kb_cache) = self.snapshot();
         match config.mode {
             FingerprintMode::Local => "local-keyword".to_string(),
             FingerprintMode::Embedding => match non_empty(config.model.as_deref()) {
@@ -218,7 +223,7 @@ impl FingerprintService {
     /// and local-model modes require `base_url` and `model`; an API key is
     /// optional.
     pub fn is_configured(&self) -> bool {
-        let (config, _router, _client, _cache) = self.snapshot();
+        let (config, _router, _client, _cache, _kb_cache) = self.snapshot();
         match config.mode {
             FingerprintMode::Local => true,
             FingerprintMode::Embedding | FingerprintMode::LocalModel => {
@@ -233,14 +238,14 @@ impl FingerprintService {
     /// `POST /api/config/test` (`target = "fingerprint"`). It never mutates state
     /// and never falls back to a different backend.
     pub async fn test_connection(&self) -> Result<String, (ModuleStatus, String)> {
-        let (config, _router, _client, cache) = self.snapshot();
+        let (config, _router, _client, cache, kb_cache) = self.snapshot();
         match config.mode {
             FingerprintMode::Unconfigured => Err((
                 ModuleStatus::Unconfigured,
                 "指纹服务未配置（mode=unconfigured）".to_string(),
             )),
             FingerprintMode::Local => {
-                let entries = local::load_kb(&config).map_err(|error| {
+                let entries = local::load_kb_cached(&config, &kb_cache).map_err(|error| {
                     (ModuleStatus::Error, format!("无法加载指纹知识库：{error}"))
                 })?;
                 Ok(format!("本地指纹知识库可用（{} 条）", entries.len()))
@@ -259,7 +264,7 @@ impl FingerprintService {
                             format!("无法加载本地模型指纹索引：{error}"),
                         )
                     })?;
-                    let entries = local::load_kb(&config).map_err(|error| {
+                    let entries = local::load_kb_cached(&config, &kb_cache).map_err(|error| {
                         (ModuleStatus::Error, format!("无法加载指纹知识库：{error}"))
                     })?;
                     let ids: std::collections::HashSet<&str> =
@@ -346,9 +351,26 @@ impl FingerprintService {
     ) -> FingerprintResult {
         let started = Instant::now();
         let backend = self.backend_name();
-        let (config, router, client, cache) = self.snapshot();
+        let (config, router, client, cache, kb_cache) = self.snapshot();
+        let loaded_kb: Option<Result<Arc<Vec<local::KbEntry>>, String>> = match config.mode {
+            FingerprintMode::Local | FingerprintMode::Embedding | FingerprintMode::LocalModel => {
+                Some(local::load_kb_cached(&config, &kb_cache))
+            }
+            FingerprintMode::Unconfigured => None,
+        };
+        let kb_error = |error: &str| {
+            FingerprintResult::failure(
+                ModuleStatus::Error,
+                &backend,
+                format!("无法加载指纹知识库：{error}"),
+            )
+        };
         let mut result = match config.mode {
-            FingerprintMode::Local => local::match_local(&config, input),
+            FingerprintMode::Local => match loaded_kb.as_ref() {
+                Some(Ok(entries)) => local::match_local(&config, entries, input),
+                Some(Err(error)) => kb_error(error),
+                None => kb_error("知识库未加载"),
+            },
             FingerprintMode::Embedding => {
                 if !self.is_configured() {
                     FingerprintResult::failure(
@@ -358,18 +380,23 @@ impl FingerprintService {
                     )
                 } else {
                     match &client {
-                        Some(client) => {
-                            let (input_cost, output_cost) = embedding_costs(&router, &config);
-                            embedding::match_embedding(
-                                &config,
-                                client,
-                                input,
-                                policy,
-                                input_cost,
-                                output_cost,
-                            )
-                            .await
-                        }
+                        Some(client) => match loaded_kb.as_ref() {
+                            Some(Ok(entries)) => {
+                                let (input_cost, output_cost) = embedding_costs(&router, &config);
+                                embedding::match_embedding(
+                                    &config,
+                                    client,
+                                    entries,
+                                    input,
+                                    policy,
+                                    input_cost,
+                                    output_cost,
+                                )
+                                .await
+                            }
+                            Some(Err(error)) => kb_error(error),
+                            None => kb_error("知识库未加载"),
+                        },
                         None => FingerprintResult::failure(
                             ModuleStatus::Error,
                             &backend,
@@ -386,14 +413,21 @@ impl FingerprintService {
                         "本地模型指纹未配置：local_model 模式需要同时配置 base_url 与 model",
                     )
                 } else {
-                    local_model::match_local_model(
-                        &config,
-                        router.as_deref(),
-                        input,
-                        policy,
-                        &cache,
-                    )
-                    .await
+                    match loaded_kb.as_ref() {
+                        Some(Ok(entries)) => {
+                            local_model::match_local_model(
+                                &config,
+                                router.as_deref(),
+                                entries,
+                                input,
+                                policy,
+                                &cache,
+                            )
+                            .await
+                        }
+                        Some(Err(error)) => kb_error(error),
+                        None => kb_error("知识库未加载"),
+                    }
                 }
             }
             FingerprintMode::Unconfigured => FingerprintResult::failure(
@@ -403,6 +437,9 @@ impl FingerprintService {
             ),
         };
         result.backend = backend;
+        if let Some(Ok(entries)) = loaded_kb.as_ref() {
+            apply_material_fusion(&config, entries, input, &mut result);
+        }
         result.duration_ms = started.elapsed().as_millis() as u64;
         result
     }
@@ -415,9 +452,26 @@ impl FingerprintService {
     pub async fn match_text(&self, text: &str, policy: &SharePolicy) -> FingerprintResult {
         let started = Instant::now();
         let backend = self.backend_name();
-        let (config, router, client, cache) = self.snapshot();
+        let (config, router, client, cache, kb_cache) = self.snapshot();
+        let loaded_kb: Option<Result<Arc<Vec<local::KbEntry>>, String>> = match config.mode {
+            FingerprintMode::Local | FingerprintMode::Embedding | FingerprintMode::LocalModel => {
+                Some(local::load_kb_cached(&config, &kb_cache))
+            }
+            FingerprintMode::Unconfigured => None,
+        };
+        let kb_error = |error: &str| {
+            FingerprintResult::failure(
+                ModuleStatus::Error,
+                &backend,
+                format!("无法加载指纹知识库：{error}"),
+            )
+        };
         let mut result = match config.mode {
-            FingerprintMode::Local => local::match_text_local(&config, text),
+            FingerprintMode::Local => match loaded_kb.as_ref() {
+                Some(Ok(entries)) => local::match_text_local(&config, entries, text),
+                Some(Err(error)) => kb_error(error),
+                None => kb_error("知识库未加载"),
+            },
             FingerprintMode::Embedding => {
                 if !self.is_configured() {
                     FingerprintResult::failure(
@@ -427,18 +481,23 @@ impl FingerprintService {
                     )
                 } else {
                     match &client {
-                        Some(client) => {
-                            let (input_cost, output_cost) = embedding_costs(&router, &config);
-                            embedding::match_embedding_text(
-                                &config,
-                                client,
-                                text,
-                                policy,
-                                input_cost,
-                                output_cost,
-                            )
-                            .await
-                        }
+                        Some(client) => match loaded_kb.as_ref() {
+                            Some(Ok(entries)) => {
+                                let (input_cost, output_cost) = embedding_costs(&router, &config);
+                                embedding::match_embedding_text(
+                                    &config,
+                                    client,
+                                    entries,
+                                    text,
+                                    policy,
+                                    input_cost,
+                                    output_cost,
+                                )
+                                .await
+                            }
+                            Some(Err(error)) => kb_error(error),
+                            None => kb_error("知识库未加载"),
+                        },
                         None => FingerprintResult::failure(
                             ModuleStatus::Error,
                             &backend,
@@ -455,14 +514,21 @@ impl FingerprintService {
                         "本地模型指纹未配置：local_model 模式需要同时配置 base_url 与 model",
                     )
                 } else {
-                    local_model::match_local_model_text(
-                        &config,
-                        router.as_deref(),
-                        text,
-                        policy,
-                        &cache,
-                    )
-                    .await
+                    match loaded_kb.as_ref() {
+                        Some(Ok(entries)) => {
+                            local_model::match_local_model_text(
+                                &config,
+                                router.as_deref(),
+                                entries,
+                                text,
+                                policy,
+                                &cache,
+                            )
+                            .await
+                        }
+                        Some(Err(error)) => kb_error(error),
+                        None => kb_error("知识库未加载"),
+                    }
                 }
             }
             FingerprintMode::Unconfigured => FingerprintResult::failure(
@@ -472,9 +538,72 @@ impl FingerprintService {
             ),
         };
         result.backend = backend;
+        if let Some(Ok(entries)) = loaded_kb.as_ref() {
+            apply_text_fusion(&config, entries, text, &mut result);
+        }
         result.duration_ms = started.elapsed().as_millis() as u64;
         result
     }
+}
+
+/// Merge the local keyword channel into a semantic material result when
+/// fusion is enabled. Failures are preserved unchanged: fusion is a quality
+/// improvement on successful semantic calls, not a fallback for broken ones.
+fn apply_material_fusion(
+    config: &FingerprintConfig,
+    entries: &[local::KbEntry],
+    input: &FingerprintInput,
+    result: &mut FingerprintResult,
+) {
+    if !config.fusion
+        || !matches!(
+            config.mode,
+            FingerprintMode::Embedding | FingerprintMode::LocalModel
+        )
+        || result.status.is_failure()
+    {
+        return;
+    }
+    let limit = fusion::pool_limit(config);
+    let keyword = local::score_candidates(entries, input, fusion::FUSION_KEYWORD_MIN_SCORE, limit);
+    let semantic = std::mem::take(&mut result.candidates);
+    result.candidates = fusion::fuse_candidates(semantic, keyword, config.max_candidates);
+    result.status = if result.candidates.is_empty() {
+        ModuleStatus::NoMatch
+    } else {
+        ModuleStatus::Ok
+    };
+    result.backend = format!("hybrid:{}", result.backend);
+}
+
+/// Merge the local keyword channel into a semantic free-text result when
+/// fusion is enabled.
+fn apply_text_fusion(
+    config: &FingerprintConfig,
+    entries: &[local::KbEntry],
+    text: &str,
+    result: &mut FingerprintResult,
+) {
+    if !config.fusion
+        || !matches!(
+            config.mode,
+            FingerprintMode::Embedding | FingerprintMode::LocalModel
+        )
+        || result.status.is_failure()
+    {
+        return;
+    }
+    let limit = fusion::pool_limit(config);
+    let keyword =
+        local::score_text_candidates(entries, text, fusion::FUSION_KEYWORD_MIN_SCORE, limit);
+    let semantic = std::mem::take(&mut result.candidates);
+    result.candidates = fusion::fuse_candidates(semantic, keyword, config.max_candidates);
+    result.status = if result.candidates.is_empty() {
+        ModuleStatus::NoMatch
+    } else {
+        ModuleStatus::Ok
+    };
+    result.backend = format!("hybrid:{}", result.backend);
 }
 
 #[cfg(test)]

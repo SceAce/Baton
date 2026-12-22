@@ -197,6 +197,7 @@ async fn ec09_text_only_target_waits_for_attachment_and_requeues_only_affected_t
     // `needed.txt` (both a text_analysis and a shell task), plus a conclusion
     // and facts that must stay readable while the two tasks wait.
     planner.push_plan(PlanOutput {
+        state_updates: None,
         facts: vec![FACT.to_string()],
         assumptions: vec!["需要 needed.txt 才能继续分析".to_string()],
         excluded: Vec::new(),

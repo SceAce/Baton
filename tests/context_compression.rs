@@ -21,6 +21,7 @@ async fn decision_context_bounds_reports_facts_conclusions_and_inputs() {
     initial_plan.facts = big_facts;
     planner.push_plan(initial_plan);
     planner.push_plan(PlanOutput {
+        state_updates: None,
         facts: (0..5)
             .map(|i| format!("报告事实 {i:02} {}", "G".repeat(900)))
             .collect(),
