@@ -3095,6 +3095,82 @@ pub(crate) fn insert_kb_reference_tx(
             "ref_id 过长（最多 200 字符）",
         ));
     }
+    for (value, name, max_chars) in [
+        (&input.catalog_id, "catalog_id", 300usize),
+        (&input.kb_id, "kb_id", 500),
+        (&input.content_sha256, "content_sha256", 200),
+        (&input.release_id, "release_id", 200),
+    ] {
+        if value.chars().count() > max_chars {
+            return Err(AppError::bad_request(
+                "invalid_kb_reference",
+                format!("KB 引用字段 {name} 过长"),
+            ));
+        }
+    }
+    if input
+        .reason
+        .as_deref()
+        .is_some_and(|reason| reason.chars().count() > 2000)
+    {
+        return Err(AppError::bad_request(
+            "invalid_kb_reference",
+            "KB 引用 reason 过长（最多 2000 字符）",
+        ));
+    }
+    let problem_exists: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM problems WHERE id=?1",
+            params![problem_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if problem_exists.is_none() {
+        return Err(AppError::not_found("problem_not_found", "题目不存在"));
+    }
+    if let Some(fingerprint_id) = input.fingerprint_id.as_deref() {
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM fingerprints WHERE id=?1 AND problem_id=?2",
+                params![fingerprint_id, problem_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(AppError::bad_request(
+                "invalid_kb_reference",
+                "KB 引用的 fingerprint_id 不属于当前题目",
+            ));
+        }
+    }
+    if let Some(run_id) = input.run_id.as_deref() {
+        let exists: Option<i64> = tx
+            .query_row(
+                "SELECT 1 FROM decision_runs WHERE id=?1 AND problem_id=?2",
+                params![run_id, problem_id],
+                |r| r.get(0),
+            )
+            .optional()?;
+        if exists.is_none() {
+            return Err(AppError::bad_request(
+                "invalid_kb_reference",
+                "KB 引用的 run_id 不属于当前题目",
+            ));
+        }
+    }
+    let mut display_excerpt = input.display_excerpt.clone();
+    let mut truncated = input.truncated;
+    if let Some(excerpt) = display_excerpt.as_mut() {
+        if excerpt.chars().count() > 4000 {
+            *excerpt = excerpt.chars().take(4000).collect();
+            truncated = true;
+        }
+    }
+    let display_excerpt_sha256 = input.display_excerpt_sha256.clone().or_else(|| {
+        display_excerpt
+            .as_deref()
+            .map(|excerpt| sha256_hex(excerpt.as_bytes()))
+    });
     let duplicate: Option<i64> = tx
         .query_row(
             "SELECT 1 FROM kb_references WHERE problem_id=?1 AND ref_id=?2",
@@ -3127,10 +3203,10 @@ pub(crate) fn insert_kb_reference_tx(
             input.fingerprint_id,
             input.run_id,
             input.record_type,
-            input.display_excerpt_sha256,
-            if input.truncated { 1 } else { 0 },
+            display_excerpt_sha256,
+            if truncated { 1 } else { 0 },
             if input.legacy_unresolved { 1 } else { 0 },
-            input.display_excerpt,
+            display_excerpt,
             now,
         ],
     )?;
@@ -3149,10 +3225,10 @@ pub(crate) fn insert_kb_reference_tx(
         fingerprint_id: input.fingerprint_id.clone(),
         run_id: input.run_id.clone(),
         record_type: input.record_type.clone(),
-        display_excerpt_sha256: input.display_excerpt_sha256.clone(),
-        truncated: input.truncated,
+        display_excerpt_sha256,
+        truncated,
         legacy_unresolved: input.legacy_unresolved,
-        display_excerpt: input.display_excerpt.clone(),
+        display_excerpt,
         created_at: now.to_string(),
     })
 }
@@ -4917,11 +4993,9 @@ impl Store {
         let pid = problem_id.to_string();
         self.read(move |conn| {
             let exists: Option<i64> = conn
-                .query_row(
-                    "SELECT 1 FROM problems WHERE id=?1",
-                    params![pid],
-                    |r| r.get(0),
-                )
+                .query_row("SELECT 1 FROM problems WHERE id=?1", params![pid], |r| {
+                    r.get(0)
+                })
                 .optional()?;
             if exists.is_none() {
                 return Err(AppError::not_found("problem_not_found", "题目不存在"));
@@ -4929,9 +5003,8 @@ impl Store {
             let mut returned: i64 = 0;
             let mut pinned_returned: i64 = 0;
             {
-                let mut stmt = conn.prepare(
-                    "SELECT candidates_json FROM fingerprints WHERE problem_id=?1",
-                )?;
+                let mut stmt =
+                    conn.prepare("SELECT candidates_json FROM fingerprints WHERE problem_id=?1")?;
                 let rows = stmt.query_map(params![pid], |r| r.get::<_, String>(0))?;
                 for row in rows {
                     let raw = row?;
@@ -4953,27 +5026,44 @@ impl Store {
             };
             let prepared = count_type("prepared")?;
             let presented = count_type("presented")?;
-            let cited: i64 = conn.query_row(
-                "SELECT COUNT(DISTINCT e.evidence_id)
-                 FROM knowledge_evidence e
-                 WHERE e.problem_id=?1 AND e.evidence_kind='kb_ref'
-                   AND EXists (SELECT 1 FROM kb_references k WHERE k.problem_id=e.problem_id AND k.ref_id=e.evidence_id)",
-                params![pid],
-                |r| r.get(0),
-            )?;
-            // Conclusions may also cite kb_ref:<ref_id> in evidence_json.
-            let mut conclusion_refs: BTreeSet<String> = BTreeSet::new();
+            // Cited = distinct existing kb_references cited by knowledge
+            // evidence or conclusion evidence_json (union, not max).
+            let existing_refs: BTreeSet<String> = {
+                let mut stmt =
+                    conn.prepare("SELECT ref_id FROM kb_references WHERE problem_id=?1")?;
+                let rows = stmt.query_map(params![pid], |r| r.get::<_, String>(0))?;
+                let mut out = BTreeSet::new();
+                for row in rows {
+                    out.insert(row?);
+                }
+                out
+            };
+            let mut cited_refs: BTreeSet<String> = BTreeSet::new();
             {
                 let mut stmt = conn.prepare(
-                    "SELECT evidence_json FROM conclusions WHERE problem_id=?1",
+                    "SELECT DISTINCT evidence_id FROM knowledge_evidence
+                     WHERE problem_id=?1 AND evidence_kind='kb_ref'",
                 )?;
+                let rows = stmt.query_map(params![pid], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    let id = row?;
+                    if existing_refs.contains(&id) {
+                        cited_refs.insert(id);
+                    }
+                }
+            }
+            {
+                let mut stmt =
+                    conn.prepare("SELECT evidence_json FROM conclusions WHERE problem_id=?1")?;
                 let rows = stmt.query_map(params![pid], |r| r.get::<_, String>(0))?;
                 for row in rows {
                     let raw = row?;
                     if let Ok(items) = serde_json::from_str::<Vec<String>>(&raw) {
                         for item in items {
                             if let Some(id) = item.strip_prefix("kb_ref:") {
-                                conclusion_refs.insert(id.to_string());
+                                if existing_refs.contains(id) {
+                                    cited_refs.insert(id.to_string());
+                                }
                             }
                         }
                     }
@@ -4984,7 +5074,7 @@ impl Store {
                 "pinned_returned": pinned_returned,
                 "prepared": prepared,
                 "presented": presented,
-                "cited": cited.max(conclusion_refs.len() as i64),
+                "cited": cited_refs.len(),
                 "coverage": "provided_records_only",
                 "note": "缺日志不代表零；returned 仅统计已持久化候选快照",
             }))

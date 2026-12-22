@@ -1014,3 +1014,11 @@ BATON_SEARCH_PROVIDER=searxng BATON_SEARCH_BASE_URL=https://searxng.world \
 - **旧客户端提示**：WebUI 在 facts 为空且有 claims 时显示语义迁移提示；多用户身份继续按决定延期。
 - **测试数量更新**：630 passed（463 lib + 167 集成）+ Python 发布工具 8 passed。
 - **仍待完成**：旧历史摘录 `legacy_unresolved` 映射与归档、`removed/presented` 自动记录、完整发布失败回滚/策略同步中断恢复、多用户身份与受限审核者字段、`state.facts` 旧客户端提示页文案、历史 `T03/T08/T12` 完整演练。指纹返回批次（release_id）尚未写入 `fingerprints.candidates_json`。
+
+
+### 30.6 整体自审修复（2026-12-22）
+
+- `kb_references` 写入增加字段长度限制、`fingerprint_id`/`run_id` 同题归属校验，`display_excerpt` 保存时截断到 4000 字符并自动计算/固定 `display_excerpt_sha256`；历史解析读取摘录时核对摘要，篡改摘录不再返回正文。
+- `kb_reference_audit.cited` 改为 knowledge_evidence 与结论引用中、且存在于本题目 `kb_references` 的 ref_id 去重并集，不再用 `max` 低估或计入无效引用。
+- `release_tool.py` 每次 `activate`（含回退）都追加审计动作，修正回退到旧 release 时不记录新激活动作的问题。
+- 复核确认：全量 630 Rust 测试、8 项 Python 发布工具测试、fmt/clippy/demo/JS 检查均通过。

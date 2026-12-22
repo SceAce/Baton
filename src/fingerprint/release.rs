@@ -685,17 +685,20 @@ pub fn resolve_reference(
         source: Some(entry.source.clone()),
         keywords: entry.keywords.clone(),
     };
+    let verified_excerpt = reference.display_excerpt.as_ref().and_then(|excerpt| {
+        match reference.display_excerpt_sha256.as_deref() {
+            Some(want) if sha256_hex(excerpt.as_bytes()) != want => None,
+            _ => Some(excerpt.clone()),
+        }
+    });
     let excerpt_content = || -> Option<KbReferenceContent> {
-        reference
-            .display_excerpt
-            .clone()
-            .map(|excerpt| KbReferenceContent {
-                title: None,
-                summary: None,
-                excerpt: Some(excerpt),
-                source: None,
-                keywords: Vec::new(),
-            })
+        verified_excerpt.clone().map(|excerpt| KbReferenceContent {
+            title: None,
+            summary: None,
+            excerpt: Some(excerpt),
+            source: None,
+            keywords: Vec::new(),
+        })
     };
     let revoked = current_policy_revoked_ids(config);
     let reference_revoked = if reference.legacy_unresolved || reference.kb_revision <= 0 {
@@ -751,7 +754,7 @@ pub fn resolve_reference(
             note: None,
         },
         Ok(None) => {
-            if reference.display_excerpt.is_some() {
+            if verified_excerpt.is_some() {
                 KbReferenceResolution {
                     ref_id: reference.ref_id.clone(),
                     status: "excerpt_only".to_string(),
@@ -776,7 +779,7 @@ pub fn resolve_reference(
             }
         }
         Err(error) => {
-            if reference.display_excerpt.is_some() {
+            if verified_excerpt.is_some() {
                 KbReferenceResolution {
                     ref_id: reference.ref_id.clone(),
                     status: "excerpt_only".to_string(),

@@ -169,26 +169,21 @@ def activate_impl(out: Path, release_id: str, actor: str, reason: str) -> dict[s
             + "\n",
         )
         now = now_utc()
-        action_id = f"{release_id}:activate:{now}"
-        has_action = conn.execute(
-            "SELECT 1 FROM kb_actions WHERE target_ref=? AND action='activate' LIMIT 1",
-            (release_id,),
-        ).fetchone()
-        if has_action is None:
-            conn.execute(
-                "INSERT INTO kb_actions(action_id, target_kind, target_ref, action, actor, at, reason, scope_json) VALUES (?,?,?,?,?,?,?,?)",
-                (
-                    action_id,
-                    "release",
-                    release_id,
-                    "activate",
-                    actor,
-                    now,
-                    reason,
-                    canonical_json({"release_id": release_id, "manifest_sha256": mh}),
-                ),
-            )
-            conn.commit()
+        action_id = f"{release_id}:activate:{now}:{os.getpid()}"
+        conn.execute(
+            "INSERT INTO kb_actions(action_id, target_kind, target_ref, action, actor, at, reason, scope_json) VALUES (?,?,?,?,?,?,?,?)",
+            (
+                action_id,
+                "release",
+                release_id,
+                "activate",
+                actor,
+                now,
+                reason,
+                canonical_json({"release_id": release_id, "manifest_sha256": mh}),
+            ),
+        )
+        conn.commit()
     finally:
         conn.close()
     return {"activated": release_id, "manifest_sha256": mh}

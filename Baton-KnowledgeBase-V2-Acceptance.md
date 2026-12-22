@@ -185,3 +185,12 @@
 | 完整历史全文本地归档管理界面 | **NOT TESTED / 延期** | 当前提供 excerpt/archived release 解析与状态接口；管理端编辑/导出 UI 不在本期 |
 | 纯转述 KB 报告的循环采信检测 | **NOT TESTED / 延期** | 需要报告记录 KB 派生来源关系字段；当前以来源类别和人工核验边界兜底 |
 | 旧客户端升级提示页完整 UI 说明 | **PASS（基础提示）/ 未做浏览器验证** | 已加 WebUI 提示文本；未做 Playwright 视觉回归 |
+
+
+## 4. 自审补记（2026-12-22）
+
+- KB 引用写入做输入边界校验（长度、同题归属、摘录截断到 4000 字符并自动计算摘要）。
+- 历史摘录解析核对 `display_excerpt_sha256`，摘要不匹配时不再展示摘录。
+- `kb_reference_audit.cited` 改为有效 ref_id 并集统计（knowledge_evidence ∪ 结论引用 ∩ 本题目 kb_references）。
+- 发布工具每次激活/回退均追加 `activate` 审计记录。
+- 重新验证：`cargo test --no-fail-fast -- --test-threads=1` 630 passed；Python release tool 8 passed；fmt/clippy/demo/node check 通过。
