@@ -1929,6 +1929,10 @@ impl AppState {
                     status_change.change_set_id = Some(change_set_id.clone());
                     crate::store::record_state_change_tx(tx, &pid, &status_change, &now)?;
                 }
+                // Target revision changed: rebuild immediately so facts from
+                // the old project definition cannot be read even before the
+                // next model round commits.
+                crate::store::rebuild_state_projection_tx(tx, &pid, &now)?;
                 crate::store::Store::append_event_tx(
                     tx,
                     &pid,

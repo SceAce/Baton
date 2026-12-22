@@ -150,6 +150,7 @@ pub struct FingerprintView {
     pub max_candidates: usize,
     pub timeout_secs: u64,
     pub fusion: bool,
+    pub kb_share_allowed: bool,
     pub base_url: Option<String>,
     pub model: Option<String>,
     pub api_key_env: Option<String>,
@@ -327,6 +328,7 @@ fn fingerprint_view(cfg: &AppConfig, router: &ModelRouter) -> FingerprintView {
         max_candidates: cfg.fingerprint.max_candidates,
         timeout_secs: cfg.fingerprint.timeout_secs,
         fusion: cfg.fingerprint.fusion,
+        kb_share_allowed: cfg.fingerprint.kb_share_allowed,
         base_url,
         model,
         api_key_env,
@@ -454,6 +456,7 @@ pub struct FingerprintInput {
     max_candidates: Option<usize>,
     timeout_secs: Option<u64>,
     fusion: Option<bool>,
+    kb_share_allowed: Option<bool>,
     #[serde(default, deserialize_with = "double_option")]
     base_url: Option<Option<String>>,
     #[serde(default, deserialize_with = "double_option")]
@@ -883,6 +886,9 @@ pub(crate) fn build_updated_config(
         }
         if let Some(fusion) = fp.fusion {
             next.fingerprint.fusion = fusion;
+        }
+        if let Some(allowed) = fp.kb_share_allowed {
+            next.fingerprint.kb_share_allowed = allowed;
         }
         if let Some(value) = fp.base_url {
             next.fingerprint.base_url = value.and_then(trim_to_option);
@@ -1331,6 +1337,10 @@ fn serialize_config_toml(existing: Option<&str>, cfg: &AppConfig) -> Result<Stri
         section.insert(
             "fusion".to_string(),
             toml::Value::Boolean(cfg.fingerprint.fusion),
+        );
+        section.insert(
+            "kb_share_allowed".to_string(),
+            toml::Value::Boolean(cfg.fingerprint.kb_share_allowed),
         );
         insert_opt_string(
             &mut section,

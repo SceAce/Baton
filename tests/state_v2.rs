@@ -96,6 +96,14 @@ async fn state_updates_boundary_and_five_questions_overview() {
         .evidence_refs
         .iter()
         .any(|e| e.kind == "material" && e.id == material_id));
+    assert!(
+        st.state.claims.iter().any(|c| c == "显式事实"),
+        "unverified model statements stay in claims, not facts"
+    );
+    assert!(
+        !st.state.facts.iter().any(|f| f == "显式事实"),
+        "unverified statements never enter strict facts"
+    );
     // Exact repeat with identical evidence does not create a new revision.
     let mut repeat = plan_conclusion("重复证据结论", &[]);
     repeat.state_updates = Some(StateUpdates {
@@ -489,6 +497,16 @@ async fn local_http_guard_permissions_and_no_implicit_share_promotion() {
         .unwrap();
     assert_eq!(resp.status().as_u16(), 200);
 
+    // KB load status endpoint reports the safe default before any load and
+    // the actual loaded legacy source without fabricating a release.
+    let (status, kb_status) = app.get_raw("/api/knowledge-base/status").await;
+    assert_eq!(status, 200, "{kb_status}");
+    let state = kb_status["state"].as_str().unwrap_or("");
+    assert!(
+        matches!(state, "not_loaded" | "legacy_file" | "legacy_embedded"),
+        "{kb_status}"
+    );
+
     // Data directory / database permissions are restricted on Unix.
     #[cfg(unix)]
     {
@@ -652,7 +670,11 @@ async fn human_knowledge_verification_revisions_and_overview() {
     planner.push_plan(plan_waiting("awaiting_user", "等待"));
     let app = TestApp::with_scripted(planner.clone(), |_| {}).await;
     let created = app
-        .create(CreateReq::new("核验测试").text("notes.txt", "alpha\n"))
+        .create(
+            CreateReq::new("核验测试")
+                .text("notes.txt", "alpha\n")
+                .text("other.txt", "beta\n"),
+        )
         .await;
     let pid = created.problem_id.clone();
     let st = app
@@ -660,7 +682,20 @@ async fn human_knowledge_verification_revisions_and_overview() {
             st.problem.status == ProblemStatus::WaitingUser
         })
         .await;
-    let material_id = st.materials[0].id.clone();
+    let material_id = st
+        .materials
+        .iter()
+        .find(|m| m.filename == "notes.txt")
+        .expect("notes material")
+        .id
+        .clone();
+    let other_material_id = st
+        .materials
+        .iter()
+        .find(|m| m.filename == "other.txt")
+        .expect("other material")
+        .id
+        .clone();
 
     let mut add = plan_conclusion("记录事实", &[]);
     add.state_updates = Some(StateUpdates {
@@ -704,6 +739,21 @@ async fn human_knowledge_verification_revisions_and_overview() {
         .await;
     assert_eq!(status, 409, "{body}");
     assert_eq!(err_code(&body), "verification_evidence_required");
+    // Supporting evidence from a different material is outside the declared
+    // scope and must be rejected (T02).
+    let (status, body) = app
+        .post_json_raw(
+            &url,
+            &json!({
+                "action": "verify",
+                "reason": "用另一份材料核验",
+                "expected_revision": 1,
+                "evidence_refs": [format!("material:{other_material_id}")]
+            }),
+        )
+        .await;
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(err_code(&body), "verification_scope_mismatch");
 
     // Valid verify -> revision 2; replay is idempotent.
     let verify_body = json!({
@@ -727,7 +777,11 @@ async fn human_knowledge_verification_revisions_and_overview() {
     assert_eq!(fact.revision, 2);
     assert!(
         st.state.facts.iter().any(|f| f == "可核验事实"),
-        "verified current-project knowledge stays in the compatibility view"
+        "verified current-project knowledge enters strict facts"
+    );
+    assert!(
+        !st.state.claims.iter().any(|c| c == "可核验事实"),
+        "verified fact leaves the claims list"
     );
     let history = app
         .state
@@ -783,8 +837,9 @@ async fn human_knowledge_verification_revisions_and_overview() {
     assert_eq!(fact.revision, 3);
     assert!(fact.evidence_refs.iter().any(|e| e.kind == "material"));
     assert!(
-        !st.state.facts.iter().any(|f| f == "可核验事实"),
-        "disputed knowledge must be removed from the compat state projection immediately"
+        !st.state.facts.iter().any(|f| f == "可核验事实")
+            && !st.state.claims.iter().any(|c| c == "可核验事实"),
+        "disputed knowledge must be removed from both facts and claims immediately"
     );
     let (_, raw) = app.get_raw(&format!("/api/problems/{pid}/overview")).await;
     let overview: ProblemOverview = serde_json::from_value(raw).unwrap();
@@ -864,4 +919,145 @@ async fn message_while_waiting_records_status_change_and_resolves_matching_block
     assert_ne!(open[0]["blocker_id"], Value::String(blocker_id));
 
     app.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn projection_invalidates_immediately_on_target_and_material_version_changes() {
+    let planner = ScriptedPlanner::new();
+    planner.push_plan(plan_waiting("awaiting_user", "等待"));
+    let app = TestApp::with_scripted(planner.clone(), |_| {}).await;
+    let created = app
+        .create(CreateReq::new("投影失效测试").text("notes.txt", "alpha\n"))
+        .await;
+    let pid = created.problem_id.clone();
+    let st = app
+        .wait_state(&pid, "初始等待", Duration::from_secs(15), |st| {
+            st.problem.status == ProblemStatus::WaitingUser
+        })
+        .await;
+    let material_id = st.materials[0].id.clone();
+
+    let mut add = plan_conclusion("记录可核验事实", &[]);
+    add.state_updates = Some(StateUpdates {
+        add_facts: vec![knowledge_input(
+            "材料中的事实",
+            &[&format!("material:{material_id}")],
+        )],
+        ..StateUpdates::default()
+    });
+    planner.push_plan(add);
+    app.message(&pid, "添加事实", false, false).await;
+    let st = app
+        .wait_state(&pid, "事实写入", Duration::from_secs(15), |st| {
+            st.knowledge.iter().any(|k| k.text == "材料中的事实")
+        })
+        .await;
+    let fact_id = st
+        .knowledge
+        .iter()
+        .find(|k| k.text == "材料中的事实")
+        .unwrap()
+        .id
+        .clone();
+    let (status, body) = app
+        .post_json_raw(
+            &format!("/api/problems/{pid}/knowledge/{fact_id}/verification"),
+            &json!({
+                "action": "verify",
+                "reason": "材料核对",
+                "expected_revision": 1,
+                "evidence_refs": [format!("material:{material_id}")]
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    let verified = app.get_state(&pid).await;
+    assert!(verified.state.facts.iter().any(|f| f == "材料中的事实"));
+
+    // Target update invalidates old-project facts immediately, even though no
+    // new model round has committed yet (gate the next round deterministically).
+    planner.push_gated_plan(empty_plan());
+    let updated = app.set_target(&pid, "新目标").await;
+    assert_eq!(updated.problem.target_revision, 2);
+    assert!(
+        !updated.state.facts.iter().any(|f| f == "材料中的事实"),
+        "old project facts must disappear immediately after target change"
+    );
+    let st = app.get_state(&pid).await;
+    assert!(st.state.claims.is_empty());
+    let old_item = st
+        .knowledge
+        .iter()
+        .find(|k| k.id == fact_id)
+        .expect("old knowledge history remains");
+    assert_eq!(old_item.project_revision, 1);
+    planner.release_one();
+    app.shutdown().await;
+
+    // Material version change invalidates a verified fact whose fixed scope
+    // points at the older version.
+    let planner2 = ScriptedPlanner::new();
+    planner2.push_plan(plan_waiting("awaiting_user", "等待"));
+    let app2 = TestApp::with_scripted(planner2.clone(), |_| {}).await;
+    let created2 = app2
+        .create(CreateReq::new("材料版本投影").text("notes.txt", "alpha\n"))
+        .await;
+    let pid2 = created2.problem_id.clone();
+    let st2 = app2
+        .wait_state(&pid2, "初始等待", Duration::from_secs(15), |st| {
+            st.problem.status == ProblemStatus::WaitingUser
+        })
+        .await;
+    let mat2 = st2.materials[0].id.clone();
+    let mut add2 = plan_conclusion("记录事实", &[]);
+    add2.state_updates = Some(StateUpdates {
+        add_facts: vec![knowledge_input(
+            "旧版本事实",
+            &[&format!("material:{mat2}")],
+        )],
+        ..StateUpdates::default()
+    });
+    planner2.push_plan(add2);
+    app2.message(&pid2, "添加事实", false, false).await;
+    let st2 = app2
+        .wait_state(&pid2, "事实写入", Duration::from_secs(15), |st| {
+            st.knowledge.iter().any(|k| k.text == "旧版本事实")
+        })
+        .await;
+    let fid2 = st2
+        .knowledge
+        .iter()
+        .find(|k| k.text == "旧版本事实")
+        .unwrap()
+        .id
+        .clone();
+    let (status, body) = app2
+        .post_json_raw(
+            &format!("/api/problems/{pid2}/knowledge/{fid2}/verification"),
+            &json!({
+                "action": "verify",
+                "reason": "材料核对",
+                "expected_revision": 1,
+                "evidence_refs": [format!("material:{mat2}")]
+            }),
+        )
+        .await;
+    assert_eq!(status, 200, "{body}");
+    assert!(app2
+        .get_state(&pid2)
+        .await
+        .state
+        .facts
+        .iter()
+        .any(|f| f == "旧版本事实"));
+    planner2.push_gated_plan(empty_plan());
+    let uploaded = app2
+        .upload(&pid2, UploadReq::new().text("notes.txt", "alpha v2\n"))
+        .await;
+    assert!(
+        !uploaded.state.facts.iter().any(|f| f == "旧版本事实"),
+        "new material version must invalidate facts scoped to the old version"
+    );
+    planner2.release_one();
+    app2.shutdown().await;
 }

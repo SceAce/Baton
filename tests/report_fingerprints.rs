@@ -302,6 +302,7 @@ async fn report_fingerprint_embedding_sanitizes_outbound_and_counts_usage() {
     let kb_for_cfg = kb_path.clone();
     let app = TestApp::with_scripted(planner.clone(), move |cfg| {
         cfg.fingerprint.mode = baton::config::FingerprintMode::Embedding;
+        cfg.fingerprint.kb_share_allowed = true;
         cfg.fingerprint.base_url = Some(base);
         cfg.fingerprint.api_key = Some("sk-test-fingerprint".to_string());
         cfg.fingerprint.model = Some("report-embed".to_string());
@@ -524,6 +525,7 @@ async fn report_fingerprint_cost_exhausting_budget_stops_before_planner() {
         );
         cfg.roles.embedding = Some("embed-model".to_string());
         cfg.fingerprint.mode = FingerprintMode::Embedding;
+        cfg.fingerprint.kb_share_allowed = true;
         cfg.fingerprint.base_url = Some(base_for_cfg);
         cfg.fingerprint.model = Some("report-embed".to_string());
         cfg.fingerprint.kb_path = kb_for_cfg;
@@ -626,6 +628,7 @@ async fn backfill_respects_budget_and_skips_external_calls() {
     let kb_for_cfg = kb_path.clone();
     let app = TestApp::with_scripted(planner.clone(), move |cfg| {
         cfg.fingerprint.mode = baton::config::FingerprintMode::Embedding;
+        cfg.fingerprint.kb_share_allowed = true;
         cfg.fingerprint.base_url = Some(base);
         cfg.fingerprint.model = Some("report-embed".to_string());
         cfg.fingerprint.kb_path = kb_for_cfg;
@@ -786,6 +789,7 @@ async fn concurrent_report_fingerprints_match_in_parallel_and_persist_all() {
     let kb_for_cfg = kb_path.clone();
     let app = TestApp::with_scripted(planner.clone(), move |cfg| {
         cfg.fingerprint.mode = FingerprintMode::Embedding;
+        cfg.fingerprint.kb_share_allowed = true;
         cfg.fingerprint.base_url = Some(base);
         cfg.fingerprint.api_key = Some("sk-test-concurrent-embed".to_string());
         cfg.fingerprint.model = Some("report-embed".to_string());

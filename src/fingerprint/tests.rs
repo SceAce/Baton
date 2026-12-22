@@ -193,6 +193,7 @@ fn embedding_config(
         kb_path,
         min_score: 0.28,
         max_candidates: 3,
+        kb_share_allowed: true,
         ..FingerprintConfig::default()
     }
 }
@@ -3256,4 +3257,215 @@ async fn fusion_disabled_keeps_single_backend_semantics() {
     assert!(result.candidates.iter().all(|candidate| !candidate
         .matched_fields
         .contains(&"hybrid:both".to_string())));
+}
+
+// ---------------------------------------------------------------------------
+// KB release / load provenance / outbound permission tests
+// ---------------------------------------------------------------------------
+
+fn write_release_package(
+    dir: &TempDir,
+    release_id: &str,
+    entries: &[String],
+    external_share_allowed: bool,
+    revoked: &[&str],
+) -> (PathBuf, String) {
+    let root = dir.path().join("kb-pack");
+    let release_dir = root.join("releases").join(release_id);
+    std::fs::create_dir_all(&release_dir).expect("create release dir");
+    let kb_path = release_dir.join("kb.jsonl");
+    let mut content = entries.join("\n");
+    content.push('\n');
+    std::fs::write(&kb_path, &content).expect("write release kb");
+    let kb_sha = crate::util::sha256_hex(content.as_bytes());
+    let mut manifest = serde_json::json!({
+        "release_id": release_id,
+        "catalog_id": "test-catalog",
+        "kb_file": "kb.jsonl",
+        "kb_sha256": kb_sha,
+        "entries_count": entries.len(),
+        "policy_version": "p1",
+        "created_at": "2026-12-22T00:00:00Z",
+        "external_share_allowed": external_share_allowed,
+        "files": [{
+            "path": "kb.jsonl",
+            "sha256": kb_sha,
+            "bytes": content.len(),
+        }],
+    });
+    let hash = crate::util::sha256_hex(crate::util::canonical_json(&manifest).as_bytes());
+    manifest["manifest_sha256"] = serde_json::Value::String(hash.clone());
+    std::fs::write(
+        release_dir.join("manifest.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .expect("write manifest");
+    std::fs::write(
+        root.join("CURRENT"),
+        serde_json::json!({"release_id": release_id, "manifest_sha256": hash}).to_string(),
+    )
+    .expect("write current");
+    if !revoked.is_empty() {
+        std::fs::write(
+            root.join("policy.json"),
+            serde_json::json!({
+                "policy_version": "p2",
+                "revoked_ids": revoked,
+                "external_share_allowed": true,
+            })
+            .to_string(),
+        )
+        .expect("write policy");
+    }
+    (root, kb_sha)
+}
+
+#[tokio::test]
+async fn kb_load_status_reports_not_loaded_then_legacy_source() {
+    let dir = TempDir::new().expect("tempdir");
+    let kb_path = single_entry_kb(&dir);
+    let config = local_config(kb_path.clone());
+    let service = FingerprintService::new(&config);
+    let before = service.kb_load_status();
+    assert_eq!(before.state, release::KB_STATE_NOT_LOADED);
+    assert_eq!(before.configured_path, kb_path.display().to_string());
+    assert!(before.entries.is_none());
+
+    let result = service
+        .match_text("summary: alpha", &SharePolicy::default())
+        .await;
+    let after = service.kb_load_status();
+    assert_eq!(after.state, release::KB_STATE_LEGACY_FILE);
+    assert_eq!(after.entries, Some(1));
+    assert!(after.kb_sha256.is_some());
+    assert!(after.loaded_at.is_some());
+    assert!(
+        !after.external_share_allowed,
+        "legacy JSONL is local-only by default"
+    );
+    // Ensure the call actually exercised the local backend.
+    let _ = result;
+}
+
+#[tokio::test]
+async fn kb_release_loader_validates_hashes_and_applies_policy() {
+    let dir = TempDir::new().expect("tempdir");
+    let entries = vec![
+        kb_json(
+            "kb-a",
+            "A",
+            "alpha",
+            "https://example.invalid/a",
+            &["alpha"],
+            "a",
+        ),
+        kb_json(
+            "kb-b",
+            "B",
+            "beta",
+            "https://example.invalid/b",
+            &["beta"],
+            "b",
+        ),
+    ];
+    let (root, sha) = write_release_package(&dir, "r1", &entries, true, &["kb-b"]);
+    let mut config = local_config(root.clone());
+    config.kb_share_allowed = true;
+    let service = FingerprintService::new(&config);
+    let result = service
+        .match_text("summary: alpha beta", &SharePolicy::default())
+        .await;
+    assert!(
+        matches!(result.status, ModuleStatus::Ok | ModuleStatus::NoMatch),
+        "{result:?}"
+    );
+    let status = service.kb_load_status();
+    assert_eq!(status.state, release::KB_STATE_RELEASE);
+    assert_eq!(status.release_id.as_deref(), Some("r1"));
+    assert_eq!(status.catalog_id.as_deref(), Some("test-catalog"));
+    assert_eq!(status.policy_version.as_deref(), Some("p2"));
+    assert_eq!(status.entries, Some(1), "revoked kb-b filtered out");
+    assert_eq!(status.revoked_count, 1);
+    assert_eq!(status.kb_sha256.as_deref(), Some(sha.as_str()));
+    assert!(status.external_share_allowed);
+    assert!(result.candidates.iter().all(|c| c.kb_id != "kb-b"));
+
+    // Corrupting the KB bytes must fail closed with an error status.
+    let kb_path = root.join("releases").join("r1").join("kb.jsonl");
+    std::fs::write(&kb_path, "{}").expect("corrupt kb");
+    let broken = FingerprintService::new(&config);
+    let err = broken
+        .test_connection()
+        .await
+        .expect_err("hash mismatch must fail");
+    assert_eq!(err.0, ModuleStatus::Error);
+    let status = broken.kb_load_status();
+    assert_eq!(status.state, release::KB_STATE_ERROR);
+    assert!(status.error.as_deref().unwrap_or("").contains("哈希不一致"));
+}
+
+#[tokio::test]
+async fn embedding_kb_outbound_requires_explicit_permission() {
+    let dir = TempDir::new().expect("tempdir");
+    let kb_path = single_entry_kb(&dir);
+    let server = MockServer::start(normal_handler).await;
+    let input = text_input("mat_outbound", "notes.txt", b"alpha", Some("alpha"));
+    let policy = SharePolicy::default();
+
+    let mut denied = embedding_config(server.base_url(), kb_path.clone(), "embed-out", None);
+    denied.kb_share_allowed = false;
+    let result = FingerprintService::new(&denied)
+        .match_material(&input, &policy)
+        .await;
+    assert_eq!(result.status, ModuleStatus::Unconfigured);
+    assert!(result
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("知识库外发未授权"));
+    assert_eq!(
+        server.captured().len(),
+        0,
+        "denied KB must not leave machine"
+    );
+
+    let allowed = embedding_config(server.base_url(), kb_path, "embed-out", None);
+    let result = FingerprintService::new(&allowed)
+        .match_material(&input, &policy)
+        .await;
+    assert!(matches!(
+        result.status,
+        ModuleStatus::Ok | ModuleStatus::NoMatch
+    ));
+    assert!(!server.captured().is_empty());
+}
+
+#[tokio::test]
+async fn local_model_rejects_index_meta_mismatch_before_network() {
+    let dir = TempDir::new().expect("tempdir");
+    let kb_path = single_entry_kb(&dir);
+    let index_path = write_index(&dir, &[index_line("kb-a", "mock-model", &[1.0, 0.0, 0.0])]);
+    std::fs::write(
+        index_path.with_extension("meta.json"),
+        serde_json::json!({
+            "index_sha256": "0000000000000000000000000000000000000000000000000000000000000000",
+            "count": 1
+        })
+        .to_string(),
+    )
+    .expect("write meta");
+    let server = MockServer::start(normal_handler).await;
+    let config = local_model_config(server.base_url(), kb_path, Some(index_path), "mock-model");
+    let service = FingerprintService::new(&config);
+    let result = service.match_text("alpha", &SharePolicy::default()).await;
+    assert_eq!(result.status, ModuleStatus::Error);
+    assert!(result
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("索引文件哈希与元数据不一致"));
+    assert!(
+        server.captured().is_empty(),
+        "index validation must fail before calling embedding service"
+    );
 }

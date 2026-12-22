@@ -3832,10 +3832,19 @@ async fn dialogue_task(tc: &mut TaskExec<'_>) -> TaskOutcome {
         }
     }
 
+    let dialogue_facts: Vec<String> = tc
+        .ctx
+        .problem
+        .state
+        .facts
+        .iter()
+        .chain(tc.ctx.problem.state.claims.iter())
+        .cloned()
+        .collect();
     let context = build_dialogue_context(&DialogueContextParts {
         policy: &policy,
         target: &tc.ctx.problem.target,
-        facts: &tc.ctx.problem.state.facts,
+        facts: &dialogue_facts,
         materials: &materials,
         reports: &reports,
     });

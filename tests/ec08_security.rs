@@ -450,6 +450,7 @@ fn configure_ec08(cfg: &mut AppConfig, base: &str) {
     cfg.workflow.timeout_secs = 10;
 
     cfg.fingerprint.mode = FingerprintMode::Embedding;
+    cfg.fingerprint.kb_share_allowed = true;
     cfg.fingerprint.base_url = Some(format!("{base}/v1"));
     cfg.fingerprint.api_key = Some(FP_KEY.to_string());
     cfg.fingerprint.model = Some(EMBED_MODEL.to_string());

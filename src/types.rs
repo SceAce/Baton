@@ -1062,6 +1062,72 @@ pub struct KnowledgeItemView {
     pub material_scope: Value,
 }
 
+fn default_kb_relation() -> String {
+    "context".to_string()
+}
+
+fn default_kb_applicability() -> String {
+    "unknown".to_string()
+}
+
+fn default_kb_record_type() -> String {
+    "cited".to_string()
+}
+
+/// Input for recording a fixed reference to one KB revision/release from a
+/// problem. KB references are background/provenance, never `supports` evidence.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KbReferenceInput {
+    #[serde(default)]
+    pub ref_id: Option<String>,
+    pub catalog_id: String,
+    pub kb_id: String,
+    pub kb_revision: i64,
+    pub content_sha256: String,
+    pub release_id: String,
+    #[serde(default = "default_kb_relation")]
+    pub relation: String,
+    #[serde(default = "default_kb_applicability")]
+    pub applicability: String,
+    #[serde(default)]
+    pub reason: Option<String>,
+    #[serde(default)]
+    pub fingerprint_id: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<String>,
+    #[serde(default = "default_kb_record_type")]
+    pub record_type: String,
+    #[serde(default)]
+    pub display_excerpt_sha256: Option<String>,
+    #[serde(default)]
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KbReferenceView {
+    pub problem_id: String,
+    pub ref_id: String,
+    pub catalog_id: String,
+    pub kb_id: String,
+    pub kb_revision: i64,
+    pub content_sha256: String,
+    pub release_id: String,
+    pub relation: String,
+    pub applicability: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    pub project_revision: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<String>,
+    pub record_type: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_excerpt_sha256: Option<String>,
+    pub truncated: bool,
+    pub created_at: String,
+}
+
 /// One immutable project definition revision.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct ProjectRevisionView {
@@ -1233,8 +1299,13 @@ pub struct PlanResult {
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct FactState {
+    /// Verified facts in the current project range (strict projection).
     #[serde(default)]
     pub facts: Vec<String>,
+    /// Unverified statements (model claims, legacy facts proposals, or
+    /// verified statements whose scope cannot yet be confirmed).
+    #[serde(default)]
+    pub claims: Vec<String>,
     #[serde(default)]
     pub assumptions: Vec<String>,
     #[serde(default)]
@@ -1415,8 +1486,12 @@ pub struct DecisionContext {
 
 #[derive(Clone, Debug, Serialize, Deserialize, Default)]
 pub struct FactStateView {
+    /// Strictly verified, current-project, scope-matched facts.
     #[serde(default)]
     pub facts: Vec<String>,
+    /// Unverified or scope-pending statements kept separately from facts.
+    #[serde(default)]
+    pub claims: Vec<String>,
     #[serde(default)]
     pub assumptions: Vec<String>,
     #[serde(default)]

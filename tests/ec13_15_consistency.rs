@@ -143,7 +143,7 @@ async fn ec13_contradictory_reports_are_kept_pending_side_by_side() {
             "左侧报告的事实已提交",
             Duration::from_secs(20),
             |st| {
-                st.state.facts.iter().any(|f| f.contains("answer=left"))
+                st.state.claims.iter().any(|f| f.contains("answer=left"))
                     && st.reports.len() == 1
                     && st.reports[0].processed_round.is_some()
             },
@@ -309,7 +309,7 @@ async fn ec13_contradictory_reports_are_kept_pending_side_by_side() {
 
     // --- Facts/conclusions: the later arrival did not wipe the earlier one. ---
     assert_eq!(
-        st.state.facts,
+        st.state.claims,
         vec![
             "左侧报告结论：answer=left".to_string(),
             "右侧报告结论：answer=right".to_string(),
@@ -350,7 +350,7 @@ async fn ec13_contradictory_reports_are_kept_pending_side_by_side() {
     assert!(
         contexts[2]
             .state
-            .facts
+            .claims
             .iter()
             .any(|f| f.contains("answer=left")),
         "第 3 轮上下文应能看到上一轮保留的左侧事实"
@@ -437,7 +437,7 @@ const PLANNER_FACT: &str = "planner 事实：样例文本含 base64/hex/编码/�
 /// task all cite the KB source URL. `state.sources` must merge them into one
 /// shared source whose independent evidence count is the number of distinct
 /// module kinds (not the number of retellings), and the dialogue suggestion /
-/// search summary must never be auto-promoted into `state.facts`.
+/// search summary must never be auto-promoted into `state.claims`.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ec14_fingerprint_search_and_dialogue_share_one_source() {
     let mock = MockHttp::start(|req| {
@@ -716,19 +716,19 @@ async fn ec14_fingerprint_search_and_dialogue_share_one_source() {
 
     // --- Facts only come from the planner; suggestions/summaries do not. ---
     assert_eq!(
-        st.state.facts,
+        st.state.claims,
         vec![PLANNER_FACT.to_string()],
         "facts 只能包含 planner 返回的事实，不能因对话/搜索自动新增"
     );
     assert!(
-        !st.state.facts.iter().any(|f| f.contains(DIALOGUE_MARKER)),
+        !st.state.claims.iter().any(|f| f.contains(DIALOGUE_MARKER)),
         "对话建议不得自动升级为事实：{:?}",
-        st.state.facts
+        st.state.claims
     );
     assert!(
-        !st.state.facts.iter().any(|f| f.contains(SEARCH_MARKER)),
+        !st.state.claims.iter().any(|f| f.contains(SEARCH_MARKER)),
         "搜索摘要不得自动升级为事实：{:?}",
-        st.state.facts
+        st.state.claims
     );
     assert!(
         st.state.assumptions.is_empty(),

@@ -140,7 +140,7 @@ async fn decision_context_bounds_reports_facts_conclusions_and_inputs() {
     assert!(task_latest.unknown.is_empty());
     assert!(task_latest.blockers.is_empty());
 
-    let facts = &report_ctx.state.facts;
+    let facts = &report_ctx.state.claims;
     assert!(facts.len() <= 40, "facts len {}", facts.len());
     assert!(facts.iter().all(|fact| fact.chars().count() <= 600));
     let total_fact_chars: usize = facts.iter().map(|f| f.chars().count()).sum();
@@ -208,7 +208,7 @@ async fn decision_context_bounds_reports_facts_conclusions_and_inputs() {
     );
 
     // Follow-up state reflects the merged facts but stays bounded as well.
-    let follow_facts = &followup_ctx.state.facts;
+    let follow_facts = &followup_ctx.state.claims;
     assert!(follow_facts.len() <= 40);
     assert!(follow_facts.iter().all(|fact| fact.chars().count() <= 600));
     assert!(follow_facts.iter().any(|f| f.starts_with("报告事实 04 ")));

@@ -203,11 +203,11 @@ async fn ec03_target_update_during_round_discards_stale_reply() {
     assert!(
         !after_stale
             .state
-            .facts
+            .claims
             .iter()
             .any(|f| f.contains("旧目标事实")),
         "stale plan facts must not be applied: {:?}",
-        after_stale.state.facts
+        after_stale.state.claims
     );
     assert!(
         !after_stale
@@ -309,8 +309,12 @@ async fn ec03_target_update_during_round_discards_stale_reply() {
     // New state is in effect; old state never was.
     assert_eq!(final_state.problem.target, NEW_TARGET);
     assert_eq!(final_state.problem.target_revision, 2);
-    assert!(final_state.state.facts.iter().any(|f| f == "新目标事实"));
-    assert!(!final_state.state.facts.iter().any(|f| f.contains("旧目标")));
+    assert!(final_state.state.claims.iter().any(|f| f == "新目标事实"));
+    assert!(!final_state
+        .state
+        .claims
+        .iter()
+        .any(|f| f.contains("旧目标")));
     assert_eq!(
         final_state.conclusions.last().map(|c| c.content.as_str()),
         Some("新目标完成")
@@ -492,7 +496,7 @@ async fn ec03_candidate_added_during_round_does_not_cancel_or_rerun() {
     );
     assert_eq!(event_count(&events, "candidate_detected"), 1);
     assert_eq!(final_state.reports[0].processed_round, Some(2));
-    assert_eq!(final_state.state.facts, vec!["进度事实".to_string()]);
+    assert_eq!(final_state.state.claims, vec!["进度事实".to_string()]);
     assert_eq!(final_state.conclusions.len(), 1);
     assert_eq!(final_state.candidates.len(), 1);
     assert_eq!(final_state.candidates[0].status, CandidateStatus::Pending);

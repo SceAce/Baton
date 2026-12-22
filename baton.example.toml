@@ -146,6 +146,10 @@ timeout_secs = 30
 # 时 test Top-1/Top-3/MRR 为 77.5%/92.7%/0.854（单模型 55.6%/70.5%/0.643）；
 # 希望更高召回可降低 min_score（0.298 时 Top-1 68.2%、正例有候选率 96.8%，但负例接受率更高）。
 # fusion = true
+# 显式允许把 KB 文本发送到外部 embedding 端点（embedding 模式必需；本地加载/发布策略不自动授予外发）
+# kb_share_allowed = false
+# KB V2 不可变发布包：可指向发布目录（含 CURRENT）或 manifest.json；发布目录内 kb.jsonl 与哈希必须匹配
+# kb_path = "kb-releases/latest"
 
 # 本地嵌入服务自动拉起（fingerprint.mode = "local_model" 且 base_url 指向 loopback 时）：
 # 启动时若 /health 不可达，会自动运行 scripts/fingerprint/serve_embeddings.py，

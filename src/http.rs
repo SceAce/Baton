@@ -67,6 +67,7 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route("/favicon.ico", get(serve_favicon))
         .route("/api/health", get(health))
         .route("/api/capabilities", get(capabilities))
+        .route("/api/knowledge-base/status", get(knowledge_base_status))
         .route(
             "/api/tools",
             get(crate::tools_api::list_tools).post(crate::tools_api::create_tool),
@@ -170,6 +171,10 @@ pub fn router(state: Arc<AppState>) -> Router {
         .route(
             "/api/problems/{id}/project-revisions",
             get(get_project_revisions),
+        )
+        .route(
+            "/api/problems/{id}/kb-references",
+            get(list_kb_references).post(create_kb_reference),
         )
         .fallback(fallback);
     let router = if state.config.max_upload_bytes == 0 {
@@ -398,6 +403,12 @@ async fn health() -> Json<HealthResponse> {
 
 async fn capabilities(State(state): State<Arc<AppState>>) -> Json<CapabilitiesView> {
     Json(state.current_capabilities())
+}
+
+async fn knowledge_base_status(
+    State(state): State<Arc<AppState>>,
+) -> Json<crate::fingerprint::KbLoadStatus> {
+    Json(state.fingerprint.kb_load_status())
 }
 
 async fn list_problems(State(state): State<Arc<AppState>>) -> AppResult<Json<ProblemListResponse>> {
@@ -808,6 +819,22 @@ async fn get_overview(
     Path(id): Path<String>,
 ) -> AppResult<Json<ProblemOverview>> {
     Ok(Json(state.store.problem_overview(&id).await?))
+}
+
+async fn list_kb_references(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> AppResult<Json<Vec<KbReferenceView>>> {
+    Ok(Json(state.store.list_kb_references(&id).await?))
+}
+
+async fn create_kb_reference(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+    payload: Result<Json<KbReferenceInput>, JsonRejection>,
+) -> AppResult<Json<KbReferenceView>> {
+    let input = json_body(payload)?;
+    Ok(Json(state.store.record_kb_reference(&id, input).await?))
 }
 
 async fn get_project_revisions(

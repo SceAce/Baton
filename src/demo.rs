@@ -122,7 +122,11 @@ impl DemoEnv {
 }
 
 fn facts_contain(st: &ProblemState, needle: &str) -> bool {
-    st.state.facts.iter().any(|f| f.contains(needle))
+    st.state
+        .facts
+        .iter()
+        .chain(st.state.claims.iter())
+        .any(|f| f.contains(needle))
 }
 
 fn report_known(st: &ProblemState, needle: &str) -> bool {

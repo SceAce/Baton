@@ -311,6 +311,28 @@ CREATE TABLE IF NOT EXISTS migration_anomalies (
   created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS kb_references (
+  problem_id TEXT NOT NULL REFERENCES problems(id) ON DELETE CASCADE,
+  ref_id TEXT NOT NULL,
+  catalog_id TEXT NOT NULL,
+  kb_id TEXT NOT NULL,
+  kb_revision INTEGER NOT NULL,
+  content_sha256 TEXT NOT NULL,
+  release_id TEXT NOT NULL,
+  relation TEXT NOT NULL DEFAULT 'context' CHECK(relation IN ('context','provenance')),
+  applicability TEXT NOT NULL DEFAULT 'unknown' CHECK(applicability IN ('unknown','applicable','not_applicable')),
+  reason TEXT,
+  project_revision INTEGER NOT NULL DEFAULT 1,
+  fingerprint_id TEXT,
+  run_id TEXT,
+  record_type TEXT NOT NULL DEFAULT 'cited' CHECK(record_type IN ('returned','prepared','presented','cited','direct')),
+  display_excerpt_sha256 TEXT,
+  truncated INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (problem_id, ref_id)
+);
+CREATE INDEX IF NOT EXISTS idx_kb_references_kb ON kb_references(problem_id, catalog_id, kb_id, kb_revision);
+
 CREATE TABLE IF NOT EXISTS decision_runs (
   id TEXT PRIMARY KEY,
   problem_id TEXT NOT NULL REFERENCES problems(id) ON DELETE CASCADE,
@@ -562,7 +584,7 @@ fn problem_limit_reached_tx(tx: &Transaction<'_>, problem_id: &str) -> AppResult
 /// tables). Version 1 introduces immutable project/knowledge revisions,
 /// durable `state_changes`, version-bound evidence and transactional
 /// migration. A database with a newer version is opened read-only.
-pub const SCHEMA_VERSION: i64 = 1;
+pub const SCHEMA_VERSION: i64 = 2;
 const MIGRATION_BATCH_V1: &str = "schema-v1";
 
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> AppResult<bool> {
@@ -701,6 +723,34 @@ fn migrate_to_v1(conn: &Connection) -> AppResult<()> {
     )?;
     backfill_report_digests(conn)?;
     record_migration_changes(conn)?;
+    Ok(())
+}
+
+/// Version 2 migration: normalize every problem's compatibility projection to
+/// the strict facts/claims split and create any newly added tables. Existing
+/// knowledge rows are unverified by default, so legacy `facts` move to
+/// `claims`; verified rows with qualified supports may enter strict `facts`.
+fn migrate_to_v2(conn: &Connection) -> AppResult<()> {
+    conn.execute_batch(SCHEMA)?;
+    let problem_ids: Vec<String> = {
+        let mut stmt = conn.prepare("SELECT id FROM problems ORDER BY id")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out
+    };
+    for pid in problem_ids {
+        let projected = project_fact_state_conn(conn, &pid)?;
+        let state_json = serde_json::to_string(&projected).unwrap_or_else(|_| {
+            "{\"facts\":[],\"claims\":[],\"assumptions\":[],\"excluded\":[]}".into()
+        });
+        conn.execute(
+            "UPDATE problems SET state_json=?1 WHERE id=?2",
+            params![state_json, pid],
+        )?;
+    }
     Ok(())
 }
 
@@ -1060,6 +1110,7 @@ fn parse_evidence_ref(raw: &str) -> (String, String) {
                     | "probe"
                     | "run"
                     | "snapshot"
+                    | "kb_ref"
             )
         {
             return (kind, id.to_string());
@@ -1157,6 +1208,47 @@ fn resolve_evidence_ref_conn(
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?,
+        "kb_ref" => {
+            let row: Option<(String, String, String, i64, String, String)> = conn
+                .query_row(
+                    "SELECT release_id, catalog_id, kb_id, kb_revision, content_sha256, relation
+                     FROM kb_references WHERE problem_id=?1 AND ref_id=?2",
+                    params![problem_id, id],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            match row {
+                Some((release_id, catalog_id, kb_id, kb_revision, sha, relation)) => {
+                    return Ok(Some(ResolvedEvidence {
+                        kind,
+                        id,
+                        source_revision: format!(
+                            "{release_id}:{catalog_id}:{kb_id}@r{kb_revision}:{sha}"
+                        ),
+                        relation,
+                        material_version_id: None,
+                    }));
+                }
+                None => {
+                    if strict {
+                        return Err(AppError::conflict(
+                            "invalid_evidence_ref",
+                            format!("KB 引用不存在或不属于该题目：{raw}"),
+                        ));
+                    }
+                    return Ok(None);
+                }
+            }
+        }
         _ => {
             return Ok(Some(ResolvedEvidence {
                 kind,
@@ -1722,6 +1814,7 @@ fn create_knowledge_record_conn(
         input.evidence_refs.clone(),
     );
     record_state_change_conn(conn, problem_id, &change, now)?;
+    rebuild_state_projection_conn(conn, problem_id, now)?;
     Ok(KnowledgeMutation {
         knowledge_id: id,
         revision: 1,
@@ -1866,6 +1959,7 @@ pub(crate) fn add_knowledge_item_tx(
             input.evidence_refs.clone(),
         );
         record_state_change_conn(tx, problem_id, &change, now)?;
+        rebuild_state_projection_conn(tx, problem_id, now)?;
         return Ok(KnowledgeMutation {
             knowledge_id: existing_id,
             revision: next,
@@ -1964,6 +2058,7 @@ pub(crate) fn retract_knowledge_tx(
         Vec::new(),
     );
     record_state_change_conn(tx, problem_id, &change, now)?;
+    rebuild_state_projection_conn(tx, problem_id, now)?;
     Ok(KnowledgeMutation {
         knowledge_id: head.id,
         revision: next,
@@ -2030,17 +2125,74 @@ pub(crate) fn verify_knowledge_tx(
         .with_details(json!({"knowledge_revision": head.head_revision})));
     }
     let mut resolved = resolve_evidence_refs_conn(tx, problem_id, evidence_refs, true)?;
-    let valid_support = resolved
-        .iter()
-        .any(|ev| ev.source_revision != "unresolved" && ev.relation != "provenance");
-    if !valid_support {
+    let eligible_support =
+        |ev: &ResolvedEvidence| ev.source_revision != "unresolved" && ev.relation == "supports";
+    if !resolved.iter().any(eligible_support) {
         return Err(AppError::conflict(
             "verification_evidence_required",
-            "核验、争议或证伪必须引用至少一条可解析的同题证据",
+            "核验、争议或证伪必须引用至少一条可解析的同题观察/材料证据",
         ));
     }
+    let existing_scope: Value = serde_json::from_str(&head.material_scope_json)
+        .unwrap_or_else(|_| json!({"kind": "unknown"}));
+    let mut effective_scope = head.material_scope_json.clone();
+    if verification == "verified" {
+        match existing_scope.get("kind").and_then(Value::as_str) {
+            Some("material_set") => {
+                let scope_ids: BTreeSet<String> = existing_scope
+                    .get("materials")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items
+                            .iter()
+                            .filter_map(|m| m.get("id").and_then(Value::as_str).map(String::from))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                for ev in resolved
+                    .iter()
+                    .filter(|ev| eligible_support(ev) && ev.kind == "material")
+                {
+                    if !scope_ids.contains(&ev.id) {
+                        return Err(AppError::conflict(
+                            "verification_scope_mismatch",
+                            "核验支持证据的材料范围与陈述声明的材料范围不一致",
+                        ));
+                    }
+                }
+            }
+            None | Some("unknown") => {
+                let supporting: Vec<ResolvedEvidence> = resolved
+                    .iter()
+                    .filter(|ev| eligible_support(ev))
+                    .cloned()
+                    .collect();
+                effective_scope =
+                    material_scope_json_from_resolved_conn(tx, problem_id, &supporting)?;
+            }
+            Some("project_only") => {
+                if resolved
+                    .iter()
+                    .any(|ev| eligible_support(ev) && ev.kind == "material")
+                {
+                    return Err(AppError::conflict(
+                        "verification_scope_mismatch",
+                        "project_only 陈述不能通过材料证据扩大适用范围",
+                    ));
+                }
+            }
+            _ => {
+                return Err(AppError::conflict(
+                    "verification_scope_mismatch",
+                    "知识条目的材料范围未知或无效，不能自动完成核验",
+                ));
+            }
+        }
+    }
+    // Only observation/material references count as support or contradiction;
+    // derived metadata and judgments remain provenance.
     for ev in &mut resolved {
-        if ev.source_revision != "unresolved" && ev.relation != "provenance" {
+        if eligible_support(ev) {
             ev.relation = match verification {
                 "verified" => "supports",
                 _ => "contradicts",
@@ -2077,6 +2229,28 @@ pub(crate) fn verify_knowledge_tx(
          FROM knowledge_evidence WHERE problem_id=?2 AND knowledge_id=?3 AND knowledge_revision=?4",
         params![next, problem_id, head.id, head.head_revision],
     )?;
+    // A new revision cannot hold both supports and contradicts for the same
+    // source version: replacing the relation replaces the old row.
+    for ev in &resolved {
+        if ev.source_revision == "unresolved" {
+            continue;
+        }
+        tx.execute(
+            "DELETE FROM knowledge_evidence
+             WHERE problem_id=?1 AND knowledge_id=?2 AND knowledge_revision=?3
+               AND evidence_kind=?4 AND evidence_id=?5 AND source_revision=?6
+               AND relation != ?7",
+            params![
+                problem_id,
+                head.id,
+                next,
+                ev.kind,
+                ev.id,
+                ev.source_revision,
+                ev.relation
+            ],
+        )?;
+    }
     insert_evidence_rows_conn(tx, problem_id, &head.id, next, &resolved, now)?;
     update_revision_scope_and_projection_conn(
         tx,
@@ -2090,6 +2264,13 @@ pub(crate) fn verify_knowledge_tx(
         head.supersedes_knowledge_id.as_deref(),
         actor,
         now,
+    )?;
+    // Contradicting evidence never widens material scope; verification uses
+    // the scope checked/derived above.
+    tx.execute(
+        "UPDATE knowledge_revisions SET material_scope_json=?1
+         WHERE problem_id=?2 AND knowledge_id=?3 AND revision=?4",
+        params![effective_scope, problem_id, head.id, next],
     )?;
     let change_type = match verification {
         "verified" => "knowledge_verified",
@@ -2295,6 +2476,7 @@ pub(crate) fn supersede_knowledge_tx(
         vec![format!("knowledge:{id}@r1")],
     );
     record_state_change_conn(tx, problem_id, &old_change, now)?;
+    rebuild_state_projection_conn(tx, problem_id, now)?;
     Ok((
         KnowledgeMutation {
             knowledge_id: id,
@@ -2424,6 +2606,7 @@ fn load_knowledge_items_conn(
     Ok(items)
 }
 
+#[allow(dead_code)]
 pub(crate) fn load_knowledge_items_tx(
     tx: &Transaction<'_>,
     problem_id: &str,
@@ -2431,46 +2614,179 @@ pub(crate) fn load_knowledge_items_tx(
     load_knowledge_items_conn(tx, problem_id)
 }
 
-/// Rebuild the compatibility `problems.state_json` from the current effective
-/// knowledge rows. Only current-project active items that are not disputed or
-/// refuted are projected; truncation never writes back to knowledge tables.
-pub(crate) fn rebuild_state_projection_tx(
-    tx: &Transaction<'_>,
+/// Whether one active knowledge head qualifies for the strict `facts`
+/// projection: verified, current project/material scope and backed by at least
+/// one resolvable observation/material `supports` evidence row.
+fn strict_fact_scope_ok_conn(
+    conn: &Connection,
     problem_id: &str,
-    now: &str,
-) -> AppResult<()> {
-    let project_revision = current_project_revision_conn(tx, problem_id)?;
-    let items = load_knowledge_items_conn(tx, problem_id)?;
-    let mut facts: Vec<String> = Vec::new();
-    let mut assumptions: Vec<String> = Vec::new();
-    let mut excluded: Vec<String> = Vec::new();
+    item: &KnowledgeItemView,
+) -> AppResult<bool> {
+    if item.verification != "verified"
+        || !matches!(item.nature.as_str(), "observation" | "claim" | "conclusion")
+    {
+        return Ok(false);
+    }
+    let material_ids: Option<BTreeSet<String>> = match item
+        .material_scope
+        .get("kind")
+        .and_then(Value::as_str)
+    {
+        Some("material_set") => {
+            let Some(materials) = item
+                .material_scope
+                .get("materials")
+                .and_then(Value::as_array)
+            else {
+                return Ok(false);
+            };
+            if materials.is_empty() {
+                return Ok(false);
+            }
+            let mut ids = BTreeSet::new();
+            for material in materials {
+                let Some(id) = material.get("id").and_then(Value::as_str) else {
+                    return Ok(false);
+                };
+                let row: Option<(String, i64, String)> = conn
+                    .query_row(
+                        "SELECT filename, version_no, sha256 FROM materials WHERE id=?1 AND problem_id=?2",
+                        params![id, problem_id],
+                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    )
+                    .optional()?;
+                let Some((filename, version_no, sha256)) = row else {
+                    return Ok(false);
+                };
+                if material
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .is_some_and(|want| want != sha256)
+                {
+                    return Ok(false);
+                }
+                if material
+                    .get("version_no")
+                    .and_then(Value::as_i64)
+                    .is_some_and(|want| want != version_no)
+                {
+                    return Ok(false);
+                }
+                let latest: i64 = conn.query_row(
+                    "SELECT COALESCE(MAX(version_no),0) FROM materials WHERE problem_id=?1 AND filename=?2",
+                    params![problem_id, filename],
+                    |r| r.get(0),
+                )?;
+                if latest > version_no {
+                    // A newer material version exists; old-version statements
+                    // need re-verification before counting as current facts.
+                    return Ok(false);
+                }
+                ids.insert(id.to_string());
+            }
+            Some(ids)
+        }
+        Some("project_only") => None,
+        // Unknown scope cannot automatically match the current project.
+        _ => return Ok(false),
+    };
+    let supports: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM knowledge_evidence e
+         WHERE e.problem_id=?1 AND e.knowledge_id=?2 AND e.knowledge_revision=?3
+           AND e.relation='supports' AND e.source_revision != 'unresolved'
+           AND (
+             (e.evidence_kind='material' AND EXISTS (SELECT 1 FROM materials m WHERE m.id=e.evidence_id AND m.problem_id=e.problem_id))
+             OR (e.evidence_kind='report' AND EXISTS (SELECT 1 FROM reports r WHERE r.id=e.evidence_id AND r.problem_id=e.problem_id))
+             OR (e.evidence_kind='message' AND EXISTS (SELECT 1 FROM messages msg WHERE msg.id=e.evidence_id AND msg.problem_id=e.problem_id))
+             OR (e.evidence_kind='snapshot' AND EXISTS (SELECT 1 FROM snapshots s WHERE s.id=e.evidence_id AND s.problem_id=e.problem_id))
+           )",
+        params![problem_id, item.id, item.revision],
+        |r| r.get(0),
+    )?;
+    if supports == 0 {
+        return Ok(false);
+    }
+    if let Some(ids) = material_ids {
+        // Supporting material evidence must stay within the declared scope.
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT evidence_id FROM knowledge_evidence
+             WHERE problem_id=?1 AND knowledge_id=?2 AND knowledge_revision=?3
+               AND relation='supports' AND evidence_kind='material' AND source_revision != 'unresolved'",
+        )?;
+        let rows = stmt.query_map(params![problem_id, item.id, item.revision], |r| {
+            r.get::<_, String>(0)
+        })?;
+        for row in rows {
+            if !ids.contains(&row?) {
+                return Ok(false);
+            }
+        }
+    }
+    Ok(true)
+}
+
+pub(crate) fn project_fact_state_conn(conn: &Connection, problem_id: &str) -> AppResult<FactState> {
+    let project_revision = current_project_revision_conn(conn, problem_id)?;
+    let items = load_knowledge_items_conn(conn, problem_id)?;
+    let mut state = FactState::default();
     for item in items.into_iter().filter(|item| {
         item.lifecycle == "active"
             && item.project_revision == project_revision
             && !matches!(item.verification.as_str(), "disputed" | "refuted")
     }) {
         match item.kind.as_str() {
-            "fact" if facts.len() < 300 && !facts.contains(&item.text) => {
-                facts.push(item.text);
+            "fact" => {
+                let strict = strict_fact_scope_ok_conn(conn, problem_id, &item)?;
+                if strict {
+                    if state.facts.len() < 300 && !state.facts.contains(&item.text) {
+                        state.facts.push(item.text);
+                    }
+                } else if state.claims.len() < 300 && !state.claims.contains(&item.text) {
+                    state.claims.push(item.text);
+                }
             }
-            "assumption" if assumptions.len() < 300 && !assumptions.contains(&item.text) => {
-                assumptions.push(item.text);
+            "assumption"
+                if state.assumptions.len() < 300 && !state.assumptions.contains(&item.text) =>
+            {
+                state.assumptions.push(item.text);
             }
-            "excluded" if excluded.len() < 300 && !excluded.contains(&item.text) => {
-                excluded.push(item.text);
+            "excluded" if state.excluded.len() < 300 && !state.excluded.contains(&item.text) => {
+                state.excluded.push(item.text);
             }
             _ => {}
         }
     }
-    let state = serde_json::to_string(&FactState {
-        facts,
-        assumptions,
-        excluded,
-    })
-    .unwrap_or_else(|_| "{\"facts\":[],\"assumptions\":[],\"excluded\":[]}".into());
+    Ok(state)
+}
+
+/// Rebuild the compatibility `problems.state_json` from the unified strict
+/// projection. Truncation only affects the derived view, never knowledge rows.
+pub(crate) fn rebuild_state_projection_conn(
+    conn: &Connection,
+    problem_id: &str,
+    now: &str,
+) -> AppResult<()> {
+    let projected = project_fact_state_conn(conn, problem_id)?;
+    let state = serde_json::to_string(&projected).unwrap_or_else(|_| {
+        "{\"facts\":[],\"claims\":[],\"assumptions\":[],\"excluded\":[]}".into()
+    });
+    let _ = now;
+    conn.execute(
+        "UPDATE problems SET state_json=?1 WHERE id=?2",
+        params![state, problem_id],
+    )?;
+    Ok(())
+}
+
+pub(crate) fn rebuild_state_projection_tx(
+    tx: &Transaction<'_>,
+    problem_id: &str,
+    now: &str,
+) -> AppResult<()> {
+    rebuild_state_projection_conn(tx, problem_id, now)?;
     tx.execute(
-        "UPDATE problems SET state_json=?1, updated_at=?2 WHERE id=?3",
-        params![state, now, problem_id],
+        "UPDATE problems SET updated_at=?1 WHERE id=?2",
+        params![now, problem_id],
     )?;
     Ok(())
 }
@@ -2696,6 +3012,126 @@ pub(crate) fn resolve_open_blockers_for_reason_tx(
         count += 1;
     }
     Ok(count)
+}
+
+pub(crate) fn insert_kb_reference_tx(
+    tx: &Transaction<'_>,
+    problem_id: &str,
+    input: &KbReferenceInput,
+    now: &str,
+) -> AppResult<KbReferenceView> {
+    if !matches!(input.relation.as_str(), "context" | "provenance") {
+        return Err(AppError::bad_request(
+            "invalid_kb_relation",
+            "KB 引用关系只能是 context 或 provenance",
+        ));
+    }
+    if !matches!(
+        input.applicability.as_str(),
+        "unknown" | "applicable" | "not_applicable"
+    ) {
+        return Err(AppError::bad_request(
+            "invalid_kb_applicability",
+            "KB 适用性只能是 unknown、applicable 或 not_applicable",
+        ));
+    }
+    if !matches!(
+        input.record_type.as_str(),
+        "returned" | "prepared" | "presented" | "cited" | "direct"
+    ) {
+        return Err(AppError::bad_request(
+            "invalid_kb_record_type",
+            "KB 引用记录类型非法",
+        ));
+    }
+    for (value, name) in [
+        (&input.catalog_id, "catalog_id"),
+        (&input.kb_id, "kb_id"),
+        (&input.content_sha256, "content_sha256"),
+        (&input.release_id, "release_id"),
+    ] {
+        if value.trim().is_empty() {
+            return Err(AppError::bad_request(
+                "invalid_kb_reference",
+                format!("KB 引用缺少字段：{name}"),
+            ));
+        }
+    }
+    if input.kb_revision < 1 {
+        return Err(AppError::bad_request(
+            "invalid_kb_reference",
+            "kb_revision 必须大于 0",
+        ));
+    }
+    let ref_id = input
+        .ref_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| new_id("kbr"));
+    if ref_id.chars().count() > 200 {
+        return Err(AppError::bad_request(
+            "invalid_kb_reference",
+            "ref_id 过长（最多 200 字符）",
+        ));
+    }
+    let duplicate: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM kb_references WHERE problem_id=?1 AND ref_id=?2",
+            params![problem_id, ref_id],
+            |r| r.get(0),
+        )
+        .optional()?;
+    if duplicate.is_some() {
+        return Err(AppError::conflict(
+            "duplicate_kb_reference",
+            "相同 ref_id 的 KB 引用已存在",
+        ));
+    }
+    let project_revision = current_project_revision_conn(tx, problem_id)?;
+    tx.execute(
+        "INSERT INTO kb_references(problem_id, ref_id, catalog_id, kb_id, kb_revision, content_sha256, release_id, relation, applicability, reason, project_revision, fingerprint_id, run_id, record_type, display_excerpt_sha256, truncated, created_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+        params![
+            problem_id,
+            ref_id,
+            input.catalog_id,
+            input.kb_id,
+            input.kb_revision,
+            input.content_sha256,
+            input.release_id,
+            input.relation,
+            input.applicability,
+            input.reason,
+            project_revision,
+            input.fingerprint_id,
+            input.run_id,
+            input.record_type,
+            input.display_excerpt_sha256,
+            if input.truncated { 1 } else { 0 },
+            now,
+        ],
+    )?;
+    Ok(KbReferenceView {
+        problem_id: problem_id.to_string(),
+        ref_id,
+        catalog_id: input.catalog_id.clone(),
+        kb_id: input.kb_id.clone(),
+        kb_revision: input.kb_revision,
+        content_sha256: input.content_sha256.clone(),
+        release_id: input.release_id.clone(),
+        relation: input.relation.clone(),
+        applicability: input.applicability.clone(),
+        reason: input.reason.clone(),
+        project_revision,
+        fingerprint_id: input.fingerprint_id.clone(),
+        run_id: input.run_id.clone(),
+        record_type: input.record_type.clone(),
+        display_excerpt_sha256: input.display_excerpt_sha256.clone(),
+        truncated: input.truncated,
+        created_at: now.to_string(),
+    })
 }
 
 pub(crate) fn load_project_revision_conn(
@@ -3290,10 +3726,16 @@ impl Store {
         conn.pragma_update(None, "synchronous", "NORMAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         if version < SCHEMA_VERSION {
-            // One transaction for schema, baseline copies, evidence binding and
-            // user_version. Any failure rolls the whole migration back.
+            // One transaction for schema, baseline copies, evidence binding,
+            // strict projection rebuild and user_version. Any failure rolls the
+            // whole migration back.
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            migrate_to_v1(&tx)?;
+            if version < 1 {
+                migrate_to_v1(&tx)?;
+            }
+            if version < 2 {
+                migrate_to_v2(&tx)?;
+            }
             let fk_violations: i64 =
                 tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
                     r.get(0)
@@ -3872,6 +4314,9 @@ impl Store {
                 ids.push(mat.id.clone());
                 new_ids.push(mat.id.clone());
             }
+            // Material version changes can invalidate verified facts whose
+            // fixed material scope points at an older version.
+            rebuild_state_projection_tx(tx, &pid, &now)?;
             tx.execute(
                 "INSERT INTO material_uploads(request_id, problem_id, payload_hash, created_at) VALUES (?1,?2,?3,?4)",
                 params![rid, pid, hash, now],
@@ -4241,6 +4686,88 @@ impl Store {
             .await
     }
 
+    /// Record a fixed KB reference for one problem. The reference pins the
+    /// catalog, entry, revision, content hash and release; it is background
+    /// context/provenance only.
+    pub async fn record_kb_reference(
+        &self,
+        problem_id: &str,
+        input: KbReferenceInput,
+    ) -> AppResult<KbReferenceView> {
+        let pid = problem_id.to_string();
+        self.with_tx(move |tx| {
+            let now = now_rfc3339();
+            let view = insert_kb_reference_tx(tx, &pid, &input, &now)?;
+            let mut change = StateChangeInput::new(
+                "user",
+                "local",
+                "engine",
+                "kb_reference",
+                &view.ref_id,
+                "kb_reference_recorded",
+            );
+            change.after_ref = Some(format!(
+                "kb:{}:{}@r{}",
+                view.catalog_id, view.kb_id, view.kb_revision
+            ));
+            change.reason_code = Some(view.record_type.clone());
+            change.reason = view.reason.clone();
+            change.run_id = view.run_id.clone();
+            record_state_change_tx(tx, &pid, &change, &now)?;
+            Ok(view)
+        })
+        .await
+    }
+
+    pub async fn list_kb_references(&self, problem_id: &str) -> AppResult<Vec<KbReferenceView>> {
+        let pid = problem_id.to_string();
+        self.read(move |conn| {
+            let exists: Option<i64> = conn
+                .query_row("SELECT 1 FROM problems WHERE id=?1", params![pid], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            if exists.is_none() {
+                return Err(AppError::not_found("problem_not_found", "题目不存在"));
+            }
+            let mut stmt = conn.prepare(
+                "SELECT problem_id, ref_id, catalog_id, kb_id, kb_revision, content_sha256,
+                        release_id, relation, applicability, reason, project_revision,
+                        fingerprint_id, run_id, record_type, display_excerpt_sha256,
+                        truncated, created_at
+                 FROM kb_references WHERE problem_id=?1
+                 ORDER BY created_at ASC, ref_id ASC",
+            )?;
+            let rows = stmt.query_map(params![pid], |r| {
+                Ok(KbReferenceView {
+                    problem_id: r.get(0)?,
+                    ref_id: r.get(1)?,
+                    catalog_id: r.get(2)?,
+                    kb_id: r.get(3)?,
+                    kb_revision: r.get(4)?,
+                    content_sha256: r.get(5)?,
+                    release_id: r.get(6)?,
+                    relation: r.get(7)?,
+                    applicability: r.get(8)?,
+                    reason: r.get(9)?,
+                    project_revision: r.get(10)?,
+                    fingerprint_id: r.get(11)?,
+                    run_id: r.get(12)?,
+                    record_type: r.get(13)?,
+                    display_excerpt_sha256: r.get(14)?,
+                    truncated: r.get::<_, i64>(15)? != 0,
+                    created_at: r.get(16)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
+        })
+        .await
+    }
+
     /// All immutable knowledge revisions for one knowledge identity.
     pub async fn list_knowledge_revisions(
         &self,
@@ -4557,6 +5084,7 @@ impl Store {
                 sources,
                 state: FactStateView {
                     facts: record.state.facts.clone(),
+                    claims: record.state.claims.clone(),
                     assumptions: record.state.assumptions.clone(),
                     excluded: record.state.excluded.clone(),
                 },
@@ -8691,6 +9219,9 @@ CREATE TABLE knowledge_evidence (
         assert_eq!(revs[0].scope["kind"], "unknown");
 
         // JSON-only fact imported as unverified claim bound to project rev 3.
+        let p1_record = store.get_problem_record("p1").await.unwrap().unwrap();
+        assert!(p1_record.state.facts.is_empty());
+        assert!(p1_record.state.claims.iter().any(|c| c == "迁移事实"));
         let p1_items = store.load_knowledge_items("p1").await.unwrap();
         assert_eq!(p1_items.len(), 1);
         assert_eq!(p1_items[0].text, "迁移事实");
@@ -8949,6 +9480,174 @@ CREATE TABLE knowledge_evidence (
             .changes
             .iter()
             .any(|c| { c.change_type == "knowledge_verified" && c.actor_type == "user" }));
+
+        // Same source cannot be both supports and contradicts in one revision:
+        // changing the relation replaces the old row in the new revision.
+        store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                verify_knowledge_tx(
+                    tx,
+                    "pv",
+                    &id,
+                    "disputed",
+                    "later doubt",
+                    &["message:msg_v".to_string()],
+                    Some(2),
+                    &user_actor,
+                    &now,
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap();
+        let rev3 = store
+            .list_knowledge_evidence_revision("pv", &id, 3)
+            .await
+            .unwrap();
+        assert_eq!(rev3.len(), 1);
+        assert_eq!(rev3[0]["relation"], "contradicts");
+        let history = store.list_knowledge_revisions("pv", &id).await.unwrap();
+        assert_eq!(history.last().unwrap().verification, "disputed");
+        assert_eq!(history.last().unwrap().material_scope["kind"], "unknown");
+    }
+
+    #[tokio::test]
+    async fn kb_reference_is_context_only_and_cannot_verify_or_become_fact() {
+        let (store, _dir, _now) = store_with_problem("pkb").await;
+        let reference = store
+            .record_kb_reference(
+                "pkb",
+                KbReferenceInput {
+                    ref_id: Some("kbr1".to_string()),
+                    catalog_id: "cat".to_string(),
+                    kb_id: "ctfwiki:rsa".to_string(),
+                    kb_revision: 3,
+                    content_sha256: "abc123".to_string(),
+                    release_id: "r17".to_string(),
+                    relation: "context".to_string(),
+                    applicability: "unknown".to_string(),
+                    reason: Some("background".to_string()),
+                    fingerprint_id: None,
+                    run_id: None,
+                    record_type: "cited".to_string(),
+                    display_excerpt_sha256: None,
+                    truncated: false,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(reference.ref_id, "kbr1");
+        // A KB reference may be recorded but is context-only.
+        let id = store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                Ok(add_knowledge_item_tx(
+                    tx,
+                    "pkb",
+                    "fact",
+                    &input("rsa idea", &["kb_ref:kbr1"]),
+                    "active",
+                    &actor_strict(),
+                    &now,
+                )?
+                .knowledge_id)
+            })
+            .await
+            .unwrap();
+        let evidence = store
+            .list_knowledge_evidence_revision("pkb", &id, 1)
+            .await
+            .unwrap();
+        assert_eq!(evidence.len(), 1);
+        assert_eq!(evidence[0]["relation"], "context");
+        // KB background alone cannot satisfy human verification.
+        let user_actor = KnowledgeActor {
+            actor_type: "user",
+            actor_id: "local",
+            component: "engine",
+            round: None,
+            run_id: None,
+            request_id: Some("req_kb"),
+            reason: Some("kb only"),
+            strict_evidence: true,
+            change_set_id: None,
+        };
+        let err = store
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                verify_knowledge_tx(
+                    tx,
+                    "pkb",
+                    &id,
+                    "verified",
+                    "kb only",
+                    &["kb_ref:kbr1".to_string()],
+                    Some(1),
+                    &user_actor,
+                    &now,
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "verification_evidence_required");
+        let problem_record = store.get_problem_record("pkb").await.unwrap().unwrap();
+        assert!(problem_record.state.facts.is_empty());
+        assert!(problem_record.state.claims.iter().any(|c| c == "rsa idea"));
+        let changes = store.list_state_changes("pkb", None, 200).await.unwrap();
+        assert!(changes
+            .changes
+            .iter()
+            .any(|c| c.change_type == "kb_reference_recorded"));
+        // Invalid relation is rejected.
+        let err = store
+            .record_kb_reference(
+                "pkb",
+                KbReferenceInput {
+                    ref_id: Some("kbr2".to_string()),
+                    catalog_id: "cat".to_string(),
+                    kb_id: "ctfwiki:rsa".to_string(),
+                    kb_revision: 3,
+                    content_sha256: "abc123".to_string(),
+                    release_id: "r17".to_string(),
+                    relation: "supports".to_string(),
+                    applicability: "unknown".to_string(),
+                    reason: None,
+                    fingerprint_id: None,
+                    run_id: None,
+                    record_type: "cited".to_string(),
+                    display_excerpt_sha256: None,
+                    truncated: false,
+                },
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_kb_relation");
+        // A reference from another problem cannot be borrowed across problems.
+        let dir2 = TempDir::new().unwrap();
+        let other = Store::open(dir2.path(), None).unwrap();
+        let now2 = now_rfc3339();
+        other
+            .create_problem(&record("pother", &now2), &[])
+            .await
+            .unwrap();
+        let err = other
+            .with_tx(|tx| {
+                let now = now_rfc3339();
+                add_knowledge_item_tx(
+                    tx,
+                    "pother",
+                    "fact",
+                    &input("cross kb", &["kb_ref:kbr1"]),
+                    "active",
+                    &actor_strict(),
+                    &now,
+                )
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, "invalid_evidence_ref");
     }
 
     #[tokio::test]

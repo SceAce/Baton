@@ -5,9 +5,9 @@ use super::{context_digest_tx, AppState};
 use crate::error::{AppError, AppResult};
 use crate::privacy::sanitize_text;
 use crate::store::{
-    add_knowledge_item_tx, load_knowledge_items_tx, record_blocker_opened_tx,
-    record_state_change_tx, retract_knowledge_tx, supersede_knowledge_tx,
-    sync_knowledge_from_lists_tx, task_dedupe_key, KnowledgeActor, ProblemRecord, StateChangeInput,
+    add_knowledge_item_tx, record_blocker_opened_tx, record_state_change_tx, retract_knowledge_tx,
+    supersede_knowledge_tx, sync_knowledge_from_lists_tx, task_dedupe_key, KnowledgeActor,
+    ProblemRecord, StateChangeInput,
 };
 use crate::types::*;
 use crate::util::{new_id, now_rfc3339, truncate_chars};
@@ -1629,6 +1629,7 @@ async fn build_decision_context(
 
     let state_view = FactState {
         facts: bounded_state_list(policy, &record.state.facts),
+        claims: bounded_state_list(policy, &record.state.claims),
         assumptions: bounded_state_list(policy, &record.state.assumptions),
         excluded: bounded_state_list(policy, &record.state.excluded),
     };
@@ -2141,30 +2142,13 @@ fn commit_round_tx(
             &now,
         )?;
     }
-    // Compatibility projection is always derived from the current effective
-    // knowledge rows; truncation only affects this output, never the tables.
-    let items = load_knowledge_items_tx(tx, problem_id)?;
-    let mut facts: Vec<String> = Vec::new();
-    let mut assumptions: Vec<String> = Vec::new();
-    let mut excluded: Vec<String> = Vec::new();
-    for item in items.into_iter().filter(|item| {
-        item.lifecycle == "active"
-            && item.project_revision == round.target_revision
-            && !matches!(item.verification.as_str(), "disputed" | "refuted")
-    }) {
-        match item.kind.as_str() {
-            "fact" if facts.len() < 300 && !facts.contains(&item.text) => {
-                facts.push(item.text);
-            }
-            "assumption" if assumptions.len() < 300 && !assumptions.contains(&item.text) => {
-                assumptions.push(item.text);
-            }
-            "excluded" if excluded.len() < 300 && !excluded.contains(&item.text) => {
-                excluded.push(item.text);
-            }
-            _ => {}
-        }
-    }
+    // Compatibility projection uses the single strict qualification function:
+    // `facts` holds verified/current-scope statements, unverified statements
+    // stay in `claims`. Truncation only affects this derived output.
+    let projected = crate::store::project_fact_state_conn(tx, problem_id)?;
+    let facts = projected.facts.clone();
+    let _assumptions = projected.assumptions.clone();
+    let _excluded = projected.excluded.clone();
 
     // Confirmed candidates are evidence for conclusions (not raw values).
     let confirmed_ids: Vec<String> = {
@@ -2226,12 +2210,7 @@ fn commit_round_tx(
         )?;
     }
 
-    let new_state = serde_json::to_string(&FactState {
-        facts,
-        assumptions,
-        excluded,
-    })
-    .unwrap_or_else(|_| "{}".into());
+    let new_state = serde_json::to_string(&projected).unwrap_or_else(|_| "{}".into());
     tx.execute(
         "UPDATE problems SET state_json=?1, decided_revision=?2,
             retry_granted=CASE

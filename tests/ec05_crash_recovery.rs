@@ -571,7 +571,7 @@ async fn ec05_crash_before_round_commit_keeps_report_pending_and_reprocesses_onc
         "only the committed task exists"
     );
     assert!(
-        recovered_paused.state.facts.is_empty(),
+        recovered_paused.state.claims.is_empty(),
         "uncommitted plan facts must not exist"
     );
     assert!(
@@ -680,7 +680,7 @@ async fn ec05_crash_before_round_commit_keeps_report_pending_and_reprocesses_onc
     );
     assert_eq!(recovered.tasks.len(), 1, "only the committed task exists");
     assert!(
-        recovered.state.facts.is_empty(),
+        recovered.state.claims.is_empty(),
         "uncommitted plan facts must not exist"
     );
     assert!(
@@ -800,7 +800,7 @@ async fn ec05_crash_before_round_commit_keeps_report_pending_and_reprocesses_onc
         final_state.conclusions.last().map(|c| c.content.as_str()),
         Some("崩溃恢复后处理报告")
     );
-    assert!(final_state.state.facts.iter().any(|f| f == "恢复事实"));
+    assert!(final_state.state.claims.iter().any(|f| f == "恢复事实"));
     assert_eq!(final_state.usage.workflow_calls, 3);
     assert_eq!(planner1.calls(), 2);
     assert_eq!(planner2.calls(), 1, "no second recovery round");
@@ -1096,7 +1096,7 @@ async fn ec05_crash_after_round_commit_keeps_committed_task_without_duplicate_ro
     );
     assert!(final_state
         .state
-        .facts
+        .claims
         .iter()
         .any(|f| f == "提交后恢复事实"));
     assert_eq!(final_state.runs.len(), 2);
@@ -1468,7 +1468,7 @@ async fn ec05_startup_interrupts_running_attempt_then_restore_keeps_snapshot_and
     );
     assert!(after_interrupt
         .state
-        .facts
+        .claims
         .iter()
         .any(|f| f == "中断已处理"));
     assert_eq!(after_interrupt.tasks[0].status, TaskStatus::Interrupted);
@@ -1647,9 +1647,9 @@ async fn ec05_startup_interrupts_running_attempt_then_restore_keeps_snapshot_and
     }
     for expected in ["第一轮事实", "中断已处理", "新运行事实"] {
         assert!(
-            final_state.state.facts.iter().any(|f| f == expected),
+            final_state.state.claims.iter().any(|f| f == expected),
             "missing fact {expected:?}: {:?}",
-            final_state.state.facts
+            final_state.state.claims
         );
     }
 

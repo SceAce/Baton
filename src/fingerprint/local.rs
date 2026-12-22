@@ -73,7 +73,20 @@ struct RawKbEntry {
 /// * Malformed JSONL (bad JSON, missing/empty required fields, duplicate ids):
 ///   `Err` naming the line; no silent skipping.
 pub(super) fn load_kb(config: &FingerprintConfig) -> Result<Vec<KbEntry>, String> {
-    load_kb_from_path(&config.kb_path, allows_embedded_fallback(&config.kb_path))
+    let (raw, meta) = super::release::read_kb_text(config)?;
+    let mut entries = parse_kb_str(&raw)?;
+    if let Some(expected) = meta.expected_entries {
+        if entries.len() != expected {
+            return Err(format!(
+                "发布包条目数量不一致：清单 {expected}，实际 {}",
+                entries.len()
+            ));
+        }
+    }
+    if !meta.revoked_ids.is_empty() {
+        entries.retain(|entry| !meta.revoked_ids.contains(&entry.id));
+    }
+    Ok(entries)
 }
 
 /// In-memory KB cache shared by one `FingerprintService`: parsed entries are
@@ -110,6 +123,7 @@ pub(super) fn allows_embedded_fallback(path: &Path) -> bool {
     normalized == Path::new(DEFAULT_KB_PATH)
 }
 
+#[allow(dead_code)]
 pub(super) fn load_kb_from_path(
     path: &Path,
     embedded_fallback: bool,

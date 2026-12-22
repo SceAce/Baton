@@ -22,6 +22,9 @@ mod embedding;
 mod fusion;
 mod local;
 mod local_model;
+mod release;
+
+pub use release::KbLoadStatus;
 
 use crate::config::{FingerprintConfig, FingerprintMode};
 use crate::llm::{ModelRouter, Role, RouterErrorKind};
@@ -36,6 +39,7 @@ struct FingerprintInner {
     client: Option<reqwest::Client>,
     index_cache: Arc<Mutex<Option<Arc<local_model::CachedIndex>>>>,
     kb_cache: Arc<local::KbCache>,
+    kb_status: Arc<RwLock<Option<KbLoadStatus>>>,
 }
 
 fn non_empty(value: Option<&str>) -> Option<&str> {
@@ -57,6 +61,7 @@ fn build_inner(config: &FingerprintConfig, router: Option<Arc<ModelRouter>>) -> 
         client,
         index_cache: Arc::new(Mutex::new(None)),
         kb_cache: Arc::new(Mutex::new(None)),
+        kb_status: Arc::new(RwLock::new(None)),
     }
 }
 
@@ -146,6 +151,7 @@ type FingerprintSnapshot = (
     Option<reqwest::Client>,
     Arc<Mutex<Option<Arc<local_model::CachedIndex>>>>,
     Arc<local::KbCache>,
+    Arc<RwLock<Option<KbLoadStatus>>>,
 );
 
 /// Fingerprint service with hot-reconfigurable configuration and an in-memory
@@ -165,7 +171,35 @@ impl fmt::Debug for FingerprintService {
     }
 }
 
+fn load_kb_with_status(
+    config: &FingerprintConfig,
+    cache: &local::KbCache,
+    status: &Arc<RwLock<Option<KbLoadStatus>>>,
+) -> Result<Arc<Vec<local::KbEntry>>, String> {
+    let result = local::load_kb_cached(config, cache);
+    let entries = result.as_ref().map(|items| items.len()).unwrap_or(0);
+    let error = result.as_ref().err().map(|e| e.as_str());
+    let next = release::loaded_status(config, entries, error);
+    *status.write().unwrap_or_else(|e| e.into_inner()) = Some(next);
+    result
+}
+
 impl FingerprintService {
+    /// Current knowledge-base load status. Before the first actual load this
+    /// is `not_loaded` with configured and expected source information.
+    pub fn kb_load_status(&self) -> KbLoadStatus {
+        let guard = self.inner.read().unwrap_or_else(|e| e.into_inner());
+        if let Some(status) = guard
+            .kb_status
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            return status.clone();
+        }
+        release::not_loaded(&guard.config)
+    }
+
     /// Build a service from configuration. Redirects are disabled for the
     /// embedding HTTP client so shared content is never forwarded elsewhere.
     pub fn new(config: &FingerprintConfig) -> Self {
@@ -196,12 +230,13 @@ impl FingerprintService {
             guard.client.clone(),
             guard.index_cache.clone(),
             guard.kb_cache.clone(),
+            guard.kb_status.clone(),
         )
     }
 
     /// Identifier of the active backend, included in every result.
     pub fn backend_name(&self) -> String {
-        let (config, _router, _client, _cache, _kb_cache) = self.snapshot();
+        let (config, _router, _client, _cache, _kb_cache, _kb_status) = self.snapshot();
         match config.mode {
             FingerprintMode::Local => "local-keyword".to_string(),
             FingerprintMode::Embedding => match non_empty(config.model.as_deref()) {
@@ -223,7 +258,7 @@ impl FingerprintService {
     /// and local-model modes require `base_url` and `model`; an API key is
     /// optional.
     pub fn is_configured(&self) -> bool {
-        let (config, _router, _client, _cache, _kb_cache) = self.snapshot();
+        let (config, _router, _client, _cache, _kb_cache, _kb_status) = self.snapshot();
         match config.mode {
             FingerprintMode::Local => true,
             FingerprintMode::Embedding | FingerprintMode::LocalModel => {
@@ -238,16 +273,17 @@ impl FingerprintService {
     /// `POST /api/config/test` (`target = "fingerprint"`). It never mutates state
     /// and never falls back to a different backend.
     pub async fn test_connection(&self) -> Result<String, (ModuleStatus, String)> {
-        let (config, _router, _client, cache, kb_cache) = self.snapshot();
+        let (config, _router, _client, cache, kb_cache, kb_status) = self.snapshot();
         match config.mode {
             FingerprintMode::Unconfigured => Err((
                 ModuleStatus::Unconfigured,
                 "指纹服务未配置（mode=unconfigured）".to_string(),
             )),
             FingerprintMode::Local => {
-                let entries = local::load_kb_cached(&config, &kb_cache).map_err(|error| {
-                    (ModuleStatus::Error, format!("无法加载指纹知识库：{error}"))
-                })?;
+                let entries =
+                    load_kb_with_status(&config, &kb_cache, &kb_status).map_err(|error| {
+                        (ModuleStatus::Error, format!("无法加载指纹知识库：{error}"))
+                    })?;
                 Ok(format!("本地指纹知识库可用（{} 条）", entries.len()))
             }
             FingerprintMode::Embedding | FingerprintMode::LocalModel => {
@@ -264,9 +300,10 @@ impl FingerprintService {
                             format!("无法加载本地模型指纹索引：{error}"),
                         )
                     })?;
-                    let entries = local::load_kb_cached(&config, &kb_cache).map_err(|error| {
-                        (ModuleStatus::Error, format!("无法加载指纹知识库：{error}"))
-                    })?;
+                    let entries =
+                        load_kb_with_status(&config, &kb_cache, &kb_status).map_err(|error| {
+                            (ModuleStatus::Error, format!("无法加载指纹知识库：{error}"))
+                        })?;
                     let ids: std::collections::HashSet<&str> =
                         entries.iter().map(|entry| entry.id.as_str()).collect();
                     for item in &index.entries {
@@ -351,10 +388,10 @@ impl FingerprintService {
     ) -> FingerprintResult {
         let started = Instant::now();
         let backend = self.backend_name();
-        let (config, router, client, cache, kb_cache) = self.snapshot();
+        let (config, router, client, cache, kb_cache, kb_status) = self.snapshot();
         let loaded_kb: Option<Result<Arc<Vec<local::KbEntry>>, String>> = match config.mode {
             FingerprintMode::Local | FingerprintMode::Embedding | FingerprintMode::LocalModel => {
-                Some(local::load_kb_cached(&config, &kb_cache))
+                Some(load_kb_with_status(&config, &kb_cache, &kb_status))
             }
             FingerprintMode::Unconfigured => None,
         };
@@ -381,19 +418,28 @@ impl FingerprintService {
                 } else {
                     match &client {
                         Some(client) => match loaded_kb.as_ref() {
-                            Some(Ok(entries)) => {
-                                let (input_cost, output_cost) = embedding_costs(&router, &config);
-                                embedding::match_embedding(
-                                    &config,
-                                    client,
-                                    entries,
-                                    input,
-                                    policy,
-                                    input_cost,
-                                    output_cost,
-                                )
-                                .await
-                            }
+                            Some(Ok(entries)) => match release::outbound_allowed(&config) {
+                                Ok(true) => {
+                                    let (input_cost, output_cost) =
+                                        embedding_costs(&router, &config);
+                                    embedding::match_embedding(
+                                        &config,
+                                        client,
+                                        entries,
+                                        input,
+                                        policy,
+                                        input_cost,
+                                        output_cost,
+                                    )
+                                    .await
+                                }
+                                Ok(false) => FingerprintResult::failure(
+                                    ModuleStatus::Unconfigured,
+                                    &backend,
+                                    "知识库外发未授权：请显式设置 fingerprint.kb_share_allowed=true，且发布包/策略允许外发",
+                                ),
+                                Err(error) => kb_error(&error),
+                            },
                             Some(Err(error)) => kb_error(error),
                             None => kb_error("知识库未加载"),
                         },
@@ -452,10 +498,10 @@ impl FingerprintService {
     pub async fn match_text(&self, text: &str, policy: &SharePolicy) -> FingerprintResult {
         let started = Instant::now();
         let backend = self.backend_name();
-        let (config, router, client, cache, kb_cache) = self.snapshot();
+        let (config, router, client, cache, kb_cache, kb_status) = self.snapshot();
         let loaded_kb: Option<Result<Arc<Vec<local::KbEntry>>, String>> = match config.mode {
             FingerprintMode::Local | FingerprintMode::Embedding | FingerprintMode::LocalModel => {
-                Some(local::load_kb_cached(&config, &kb_cache))
+                Some(load_kb_with_status(&config, &kb_cache, &kb_status))
             }
             FingerprintMode::Unconfigured => None,
         };
@@ -482,19 +528,28 @@ impl FingerprintService {
                 } else {
                     match &client {
                         Some(client) => match loaded_kb.as_ref() {
-                            Some(Ok(entries)) => {
-                                let (input_cost, output_cost) = embedding_costs(&router, &config);
-                                embedding::match_embedding_text(
-                                    &config,
-                                    client,
-                                    entries,
-                                    text,
-                                    policy,
-                                    input_cost,
-                                    output_cost,
-                                )
-                                .await
-                            }
+                            Some(Ok(entries)) => match release::outbound_allowed(&config) {
+                                Ok(true) => {
+                                    let (input_cost, output_cost) =
+                                        embedding_costs(&router, &config);
+                                    embedding::match_embedding_text(
+                                        &config,
+                                        client,
+                                        entries,
+                                        text,
+                                        policy,
+                                        input_cost,
+                                        output_cost,
+                                    )
+                                    .await
+                                }
+                                Ok(false) => FingerprintResult::failure(
+                                    ModuleStatus::Unconfigured,
+                                    &backend,
+                                    "知识库外发未授权：请显式设置 fingerprint.kb_share_allowed=true，且发布包/策略允许外发",
+                                ),
+                                Err(error) => kb_error(&error),
+                            },
                             Some(Err(error)) => kb_error(error),
                             None => kb_error("知识库未加载"),
                         },

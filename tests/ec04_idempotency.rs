@@ -1367,7 +1367,7 @@ async fn ec04_late_old_run_does_not_override_restored_new_run() {
                         .iter()
                         .any(|r| r.attempt_id == attempt3.id && r.processed_round.is_some())
                     && st.conclusions.iter().any(|c| c.content == "新运行结论")
-                    && st.state.facts.iter().any(|f| f == "新运行事实")
+                    && st.state.claims.iter().any(|f| f == "新运行事实")
             },
         )
         .await;
@@ -1411,7 +1411,7 @@ async fn ec04_late_old_run_does_not_override_restored_new_run() {
         "the old run is still running when the new run finishes"
     );
     assert!(!attempt2_mid.is_current);
-    let facts_before_late = after_new.state.facts.clone();
+    let facts_before_late = after_new.state.claims.clone();
     let conclusions_before_late = after_new.conclusions.len();
     let contexts_before_late = planner.contexts();
     assert_eq!(contexts_before_late.len(), 3);
@@ -1551,10 +1551,10 @@ async fn ec04_late_old_run_does_not_override_restored_new_run() {
         Some("新运行结论")
     );
     assert_eq!(
-        settled.state.facts, facts_before_late,
+        settled.state.claims, facts_before_late,
         "late report must not alter facts"
     );
-    assert!(settled.state.facts.iter().any(|f| f == "新运行事实"));
+    assert!(settled.state.claims.iter().any(|f| f == "新运行事实"));
     assert_eq!(
         settled.tasks[0]
             .latest_report

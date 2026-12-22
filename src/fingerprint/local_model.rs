@@ -124,6 +124,51 @@ fn load_index_from_file(path: &Path) -> Result<Vec<IndexEntry>, String> {
     parse_index_str(&text, path)
 }
 
+/// When adjacent metadata exists (`<stem>.meta.json`), verify that the actual
+/// index bytes, entry count and recorded KB version match before loading.
+fn validate_index_meta(
+    config: &FingerprintConfig,
+    path: &Path,
+    entries: &[IndexEntry],
+) -> Result<(), String> {
+    let meta_path = path.with_extension("meta.json");
+    if !meta_path.is_file() {
+        return Ok(());
+    }
+    let raw = std::fs::read_to_string(&meta_path)
+        .map_err(|e| format!("无法读取索引元数据 {}：{e}", meta_path.display()))?;
+    let meta: serde_json::Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("索引元数据 {} 格式非法：{e}", meta_path.display()))?;
+    if let Some(want) = meta.get("index_sha256").and_then(|v| v.as_str()) {
+        let bytes =
+            std::fs::read(path).map_err(|e| format!("无法读取索引文件 {}：{e}", path.display()))?;
+        let actual = crate::util::sha256_hex(&bytes);
+        if actual != want {
+            return Err(format!(
+                "索引文件哈希与元数据不一致（元数据 {want}，实际 {actual}）"
+            ));
+        }
+    }
+    if let Some(want) = meta.get("count").and_then(|v| v.as_u64()) {
+        if want as usize != entries.len() {
+            return Err(format!(
+                "索引条目数量与元数据不一致（元数据 {want}，实际 {}）",
+                entries.len()
+            ));
+        }
+    }
+    if let Some(want) = meta.get("kb_sha256").and_then(|v| v.as_str()) {
+        if let Some(actual) = super::release::kb_sha256_for_index_check(config)? {
+            if actual != want {
+                return Err(format!(
+                    "索引与当前知识库版本不一致（索引记录 {want}，当前 {actual}）"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Get the cached index for `config.index_path`, loading and validating it on
 /// first use (or when the configured path changes).
 pub(super) fn cached_index(
@@ -142,6 +187,7 @@ pub(super) fn cached_index(
         }
     }
     let entries = load_index_from_file(&path)?;
+    validate_index_meta(config, &path, &entries)?;
     let dimension = entries.first().map(|entry| entry.vector.len()).unwrap_or(0);
     let index = Arc::new(CachedIndex {
         path,

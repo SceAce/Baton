@@ -153,6 +153,7 @@ fn install_mock_catalog(cfg: &mut AppConfig, base: &str, kb_path: &std::path::Pa
         embedding: Some("embed-model".to_string()),
     };
     cfg.fingerprint.mode = FingerprintMode::Embedding;
+    cfg.fingerprint.kb_share_allowed = true;
     cfg.fingerprint.base_url = Some(base.to_string());
     cfg.fingerprint.model = Some("embed-model".to_string());
     cfg.fingerprint.timeout_secs = 5;

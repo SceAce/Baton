@@ -95,7 +95,10 @@ async fn structured_state_updates_persist_and_reach_next_context() {
         .find(|item| item.kind == "assumption")
         .expect("assumption item");
     assert_eq!(assumption.verify_by.as_deref(), Some("检查编码"));
-    assert!(st.state.facts.contains(&"notes.txt 是文本文件".to_string()));
+    assert!(st
+        .state
+        .claims
+        .contains(&"notes.txt 是文本文件".to_string()));
     assert!(st
         .state
         .assumptions
@@ -158,7 +161,10 @@ async fn structured_state_updates_persist_and_reach_next_context() {
         new_assumption.supersedes.as_deref(),
         Some(old_assumption_id.as_str())
     );
-    assert!(!st.state.facts.contains(&"notes.txt 是文本文件".to_string()));
+    assert!(!st
+        .state
+        .claims
+        .contains(&"notes.txt 是文本文件".to_string()));
     assert!(st
         .state
         .assumptions

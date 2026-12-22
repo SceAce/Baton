@@ -963,3 +963,43 @@ BATON_SEARCH_PROVIDER=searxng BATON_SEARCH_BASE_URL=https://searxng.world \
 - **显式重新考虑**：普通新增/替代不能复活历史失效知识；设计 §4.3 的“授权人显式重新考虑并创建关联原记录的新 ID”流程尚未提供 API/UI（当前需人工新建条目后由后续版本扩展）。
 - **输出脱敏与字段白名单**：`state_changes` / 历史接口当前保存并返回理由文本、证据引用与操作者信息；本机单用户下可读，但设计 §5.2 要求的受限理由分级、错误/SSE/摘要字段白名单与现存 `events`/`report_digests` 敏感内容全量核查尚未完成。
 - **未做真实浏览器验证**：WebUI 新增修订号/核验/性质/材料范围展示与目标版本发送仅通过 `node --check`，未做 Playwright 截图验证。
+
+
+## 30　2026-12-22 Knowledge Base V2 首期实施（State 事实投影、KB 版本与来源诊断）
+
+依据 `Baton-KnowledgeBase-V2-Design.md` 与用户确认的 claims/facts 分离决定，完成第一阶段（A1/A2/A3 + 最小引用契约与离线发布工具）。
+
+### 30.1 State 事实投影与核验收紧（A1）
+
+- **claims / facts 分离**：`FactState` / `FactStateView` 新增 `claims`。`problems.state_json.facts` 只收录严格合格事实；其余模型陈述进入 `claims`，不再混入事实栏。
+- **严格事实资格**（`project_fact_state_conn`）：必须同时满足 `lifecycle=active`、当前工程修订、非 `disputed/refuted`、`verification=verified`、性质为 observation/claim/conclusion、材料范围为已知 `material_set`（或 `project_only`）且引用的材料版本仍为当前最新版本、存在同题可解析的 `supports` 证据（material/report/message/snapshot）；未知范围、旧材料版本、旧工程版本不进入 `facts`。
+- **统一投影**：`commit_round_tx`、人工核验、知识新增/补证/撤回/替代、目标更新、材料版本更新均在同一事务内重建 `state_json`；旧目标/旧材料版本的事实立即退出事实栏，无需等待下一轮模型提交。
+- **核验白名单**：`verify_knowledge_tx` 不再使用 `relation != provenance` 的宽松判断，只接受可解析的观察/材料类 `supports` 证据，且 `context/provenance/unresolved` 一律不计；核验新支持材料必须位于已声明材料范围内，否则返回 `verification_scope_mismatch`；争议/证伪的证据不扩大 `material_scope`；同一修订中同一来源版本不能同时 `supports` 与 `contradicts`，变更关系替代旧关系行。
+- **Workflow 与界面同步**：系统提示明确模型输出的 `facts` 是待核验陈述提案（进入 claims），`state.facts` 只读且仅含人工已核验事实；上下文压缩增加 claims 预算；WebUI 将“已核验事实”和“待核验陈述”分开展示；mock planner 在内部上下文合并 facts + claims 以保持 M1 流程。
+- **schema 版本**：`SCHEMA_VERSION = 2`；`migrate_to_v2` 建新表并按新规则重建所有题目的 `state_json`（旧未核验事实迁入 claims）。
+
+### 30.2 知识库加载来源、版本校验与外发边界（A2/A3）
+
+- 新增 `src/fingerprint/release.rs` 与 `GET /api/knowledge-base/status`：
+  - 状态：`not_loaded` / `legacy_file` / `legacy_embedded` / `release` / `error`；包含配置路径、实际路径（或内嵌标记）、条目数、kb 文件 sha256、release/catalog/policy 版本、撤销条数、外发许可、加载时间与错误；失败不显示为零条命中。
+  - 支持 `kb_path` 指向发布目录（读取 `CURRENT` + `releases/<id>/manifest.json`）、发布目录内 `manifest.json` 或直接 `manifest.json`；校验 `manifest_sha256`、`kb_sha256`、条目数、`files` 成员哈希与路径；支持 `policy.json` 撤销列表（加载时过滤）与独立策略版本。
+  - 兼容旧 JSONL 与内嵌 16 条 Fallback；自定义路径缺失仍按错误报告，不自动切换内嵌库。
+- **预计算索引一致性**：`local_model` 加载索引时若存在相邻 `<stem>.meta.json`，校验 `index_sha256`、`count`、`kb_sha256`；不一致在调用嵌入服务前报错（当前仓库 `embeddings.meta.json` 与 `ctf_kb.jsonl`/`embeddings.jsonl` 实测哈希一致）。
+- **外发独立授权**：新增 `fingerprint.kb_share_allowed`（默认 `false`，TOML/环境变量 `BATON_FINGERPRINT_KB_SHARE_ALLOWED`/配置 API 均可设）。`embedding` 模式发送 KB 文本前必须同时满足配置允许与发布清单/策略允许；否则返回 `Unconfigured`（知识库外发未授权）且不发出网络请求。`local_model` 仍只向本地端点发送 query。
+- 新增离线发布工具 `scripts/knowledge/build_release.py`：生成 `kb_catalog.sqlite`（`kb_meta`、`kb_entries`、`kb_revisions`、`kb_actions`、`kb_releases`）、不可变 `releases/<id>/kb.jsonl`、`manifest.json`、`CURRENT` 与独立 `policy.json`；保留原始 ID 与字节，重复导入同内容复用修订、变化内容追加修订；可选记录 `approve_local_reference`（仅本地参考，不等于内容核验）。
+
+### 30.3 工程侧 KB 引用契约（最小实现）
+
+- 新增 `kb_references` 表与 Store API（`record_kb_reference` / `list_kb_references`）及 HTTP `GET/POST /api/problems/{id}/kb-references`：固定 `catalog_id + kb_id + kb_revision + content_sha256 + release_id`、关系（仅 `context/provenance`）、适用性（unknown/applicable/not_applicable）、记录类型（returned/prepared/presented/cited/direct）、理由、工程修订与审计 `kb_reference_recorded`。
+- `knowledge_evidence` 支持 `kb_ref:<ref_id>`：解析后关系保留为 `context/provenance`，写入固定来源版本字符串；跨题引用被拒绝；KB 引用不能通过人工核验（`verification_evidence_required`），也不会进入严格 `facts`。
+- 仍未自动把指纹返回结果写入 `kb_references` 或前端展示记录；返回/展示/引用三类计数目前由调用方显式记录。
+
+### 30.4 验证与限制
+
+- 新增/扩展测试：
+  - `store::state_v2_tests`：KB 引用仅 context、不能核验、不能成为事实、跨题拒绝、非法关系拒绝；人工核验关系替换（同来源 supports→contradicts 不并存）；迁移 v2 将旧事实归入 claims；材料/工程范围严格投影。
+  - `fingerprint::tests`：加载状态 not_loaded→legacy_file；发布包 CURRENT/manifest/kb 哈希与策略撤销过滤；篡改 KB 后 fail-closed；embedding 外发默认拒绝且零请求、显式允许后正常请求；索引元数据哈希不一致在联网前拒绝。
+  - `tests/state_v2.rs`：claims/facts 分离、核验范围拒绝、人工核验投影即时更新、目标/材料版本变化立即失效、KB 状态接口。
+  - 既有测试中的未核验事实断言迁移为 `state.claims`；embedding 集成测试显式设置 `kb_share_allowed = true`。
+- 检查结果：`cargo fmt --all -- --check` 通过；`cargo clippy --all-targets -- -D warnings` 通过（0 warning）；`cargo test --no-fail-fast -- --test-threads=1` **626 passed，0 failed**（463 lib + 163 集成）；`cargo run -- --demo` PASS M1；`node --check web/app.js`、`python3 -m py_compile scripts/knowledge/build_release.py scripts/state_ab.py`、`git diff --check` 通过。
+- **仍待完成**：旧历史摘录 `legacy_unresolved` 映射与归档、`removed/presented` 自动记录、完整发布失败回滚/策略同步中断恢复、多用户身份与受限审核者字段、`state.facts` 旧客户端提示页文案、历史 `T03/T08/T12` 完整演练。指纹返回批次（release_id）尚未写入 `fingerprints.candidates_json`。

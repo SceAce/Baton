@@ -97,7 +97,7 @@ async fn ec01_stop_while_planner_pending_discards_old_reply() {
     assert_eq!(after.snapshots.len(), 0);
     assert_eq!(after.conclusions.len(), 0);
     assert!(
-        after.state.facts.is_empty(),
+        after.state.claims.is_empty(),
         "old reply must not commit facts"
     );
     assert_eq!(after.runs.len(), 1);

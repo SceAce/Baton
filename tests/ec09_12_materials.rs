@@ -259,9 +259,9 @@ async fn ec09_text_only_target_waits_for_attachment_and_requeues_only_affected_t
     // target and conclusion to stay readable.)
     assert_eq!(waiting.problem.target, GOAL);
     assert!(
-        waiting.state.facts.iter().any(|f| f == FACT),
+        waiting.state.claims.iter().any(|f| f == FACT),
         "等待缺件时已有事实应可查看：{:?}",
-        waiting.state.facts
+        waiting.state.claims
     );
     assert!(
         waiting.conclusions.iter().any(|c| c.content == CONCLUSION),
@@ -469,7 +469,7 @@ async fn ec09_text_only_target_waits_for_attachment_and_requeues_only_affected_t
     );
 
     // Earlier facts/conclusion are still there.
-    assert!(done.state.facts.iter().any(|f| f == FACT));
+    assert!(done.state.claims.iter().any(|f| f == FACT));
     assert!(done.conclusions.iter().any(|c| c.content == CONCLUSION));
 
     // The ready task was not re-run and its old report was not replaced.

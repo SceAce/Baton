@@ -1716,6 +1716,7 @@ function normalizeState(raw) {
     knowledge: asArray(raw.knowledge),
     state: {
       facts: asArray(factState.facts),
+      claims: asArray(factState.claims),
       assumptions: asArray(factState.assumptions),
       excluded: asArray(factState.excluded),
     },
@@ -6080,9 +6081,10 @@ function buildCognitionFragment(state) {
   const frag = document.createDocumentFragment();
   const factState = state.state || {};
   const facts = asArray(factState.facts);
+  const claims = asArray(factState.claims);
   const assumptions = asArray(factState.assumptions);
   const excluded = asArray(factState.excluded);
-  const total = facts.length + assumptions.length + excluded.length;
+  const total = facts.length + claims.length + assumptions.length + excluded.length;
   const conflictsCard = buildConflictsCard(state);
   if (conflictsCard) frag.appendChild(conflictsCard);
   const knowledgeCard = buildKnowledgeCard(state);
@@ -6094,10 +6096,11 @@ function buildCognitionFragment(state) {
       h('h2', { class: 'card-title', id: 'cognition-heading', text: '全局认知' }),
       h('span', { class: 'count-pill', text: String(total) }),
     ),
-    h('span', { class: 'card-hint', text: '事实 / 假设 / 排除项 · 默认折叠' }),
+    h('span', { class: 'card-hint', text: '已核验事实 / 待核验陈述 / 假设 / 排除项 · 默认折叠' }),
   ));
   const defs = [
-    { key: 'facts', label: '已确认事实', icon: 'check-circle', tone: 'green', items: facts, empty: '暂无已确认事实。' },
+    { key: 'facts', label: '已核验事实', icon: 'check-circle', tone: 'green', items: facts, empty: '暂无已核验事实（未核验陈述见“待核验陈述”）。' },
+    { key: 'claims', label: '待核验陈述', icon: 'alert-circle', tone: 'amber', items: claims, empty: '暂无待核验陈述。' },
     { key: 'assumptions', label: '待验证假设', icon: 'alert-circle', tone: 'amber', items: assumptions, empty: '暂无待验证假设。' },
     { key: 'excluded', label: '已排除项', icon: 'ban', tone: 'red', items: excluded, empty: '暂无已排除项。' },
   ];

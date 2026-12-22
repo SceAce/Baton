@@ -286,7 +286,7 @@ fn inspect_targets(
 fn initial_plan(ctx: &DecisionContext, inherit_state: bool) -> PlanOutput {
     let (facts, assumptions, excluded) = if inherit_state {
         (
-            merge_facts(&ctx.state.facts, Vec::new()),
+            merge_facts(&ctx.state.facts, ctx.state.claims.clone()),
             ctx.state.assumptions.clone(),
             ctx.state.excluded.clone(),
         )
@@ -583,13 +583,14 @@ fn describe_report(title: &str, detail: Option<String>) -> String {
 // ---------------------------------------------------------------------------
 
 fn report_plan(ctx: &DecisionContext, reports: &[&ReportView]) -> PlanOutput {
-    let base_facts = merge_facts(&ctx.state.facts, Vec::new());
+    let base_facts = merge_facts(&ctx.state.facts, ctx.state.claims.clone());
     let assumptions = ctx.state.assumptions.clone();
     let excluded = ctx.state.excluded.clone();
 
+    let state_statements = merge_facts(&ctx.state.facts, ctx.state.claims.clone());
     let knowledge = merge_knowledge(
         collect_knowledge(reports),
-        knowledge_from_state(&ctx.state.facts),
+        knowledge_from_state(&state_statements),
     );
     let facts = merge_facts(&base_facts, knowledge_facts(&knowledge));
     let summary = knowledge_summary(&knowledge);
@@ -700,7 +701,7 @@ struct PlanParts {
 impl PlanParts {
     fn from_ctx(ctx: &DecisionContext) -> Self {
         Self {
-            base_facts: merge_facts(&ctx.state.facts, Vec::new()),
+            base_facts: merge_facts(&ctx.state.facts, ctx.state.claims.clone()),
             assumptions: ctx.state.assumptions.clone(),
             excluded: ctx.state.excluded.clone(),
         }
@@ -898,9 +899,10 @@ fn message_plan(
 ) -> PlanOutput {
     let content = message.content.trim();
     let lower = content.to_lowercase();
+    let state_statements = merge_facts(&ctx.state.facts, ctx.state.claims.clone());
     let knowledge = merge_knowledge(
         collect_knowledge(reports),
-        knowledge_from_state(&ctx.state.facts),
+        knowledge_from_state(&state_statements),
     );
     let parts = PlanParts::from_ctx(ctx);
 
@@ -1304,6 +1306,7 @@ mod tests {
         );
         ctx.state = FactState {
             facts: vec!["既有事实：题目提供线索".to_string()],
+            claims: Vec::new(),
             assumptions: vec!["假设 A".to_string()],
             excluded: vec!["排除 B".to_string()],
         };
@@ -1466,6 +1469,7 @@ mod tests {
                 "alpha 出现 2 次".to_string(),
                 "beta 出现 1 次".to_string(),
             ],
+            claims: vec![],
             assumptions: vec![],
             excluded: vec![],
         };
@@ -1537,6 +1541,7 @@ mod tests {
         );
         ctx.state = FactState {
             facts: vec!["既有事实：题目提供线索".to_string()],
+            claims: Vec::new(),
             assumptions: vec!["假设 A".to_string()],
             excluded: vec!["排除 B".to_string()],
         };
@@ -1865,6 +1870,7 @@ mod tests {
         );
         ctx.state = FactState {
             facts: vec!["既有事实".to_string()],
+            claims: Vec::new(),
             assumptions: vec!["假设 A".to_string()],
             excluded: vec!["排除 B".to_string()],
         };

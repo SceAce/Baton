@@ -1704,8 +1704,12 @@ async fn ec18_cost_limit_blocks_new_calls_and_queue_then_adjust_resumes() {
         conclusions.iter().any(|c| c.contains("首轮结论")),
         "conclusions: {conclusions:?}"
     );
-    assert!(limited.state.facts.iter().any(|f| f == "费用触发前的事实B"));
-    assert!(limited.state.facts.iter().any(|f| f == "已有事实A"));
+    assert!(limited
+        .state
+        .claims
+        .iter()
+        .any(|f| f == "费用触发前的事实B"));
+    assert!(limited.state.claims.iter().any(|f| f == "已有事实A"));
 
     let events = app.all_events(&pid).await;
     assert_eq!(
@@ -1957,7 +1961,7 @@ async fn ec18_cost_limit_blocks_new_calls_and_queue_then_adjust_resumes() {
     assert!(final_conclusions.iter().any(|c| c.contains("首轮结论")));
     assert!(final_state
         .state
-        .facts
+        .claims
         .iter()
         .any(|f| f == "费用触发前的事实B"));
 

@@ -150,6 +150,10 @@ pub struct FingerprintConfig {
     /// `embedding` and `local_model` modes. Off by default so the existing
     /// single-backend semantics are preserved.
     pub fusion: bool,
+    /// Explicit approval to send KB text to an external embedding endpoint.
+    /// Local loading never implies external sharing; release manifests may
+    /// additionally restrict this.
+    pub kb_share_allowed: bool,
 }
 
 impl fmt::Debug for FingerprintConfig {
@@ -166,6 +170,7 @@ impl fmt::Debug for FingerprintConfig {
             .field("min_score", &self.min_score)
             .field("max_candidates", &self.max_candidates)
             .field("fusion", &self.fusion)
+            .field("kb_share_allowed", &self.kb_share_allowed)
             .finish()
     }
 }
@@ -184,6 +189,7 @@ impl Default for FingerprintConfig {
             min_score: 0.28,
             max_candidates: 3,
             fusion: false,
+            kb_share_allowed: false,
         }
     }
 }
@@ -711,6 +717,7 @@ struct EnvValues {
     fingerprint_min_score: Option<f64>,
     fingerprint_max_candidates: Option<usize>,
     fingerprint_fusion: Option<bool>,
+    fingerprint_kb_share_allowed: Option<bool>,
 
     search_provider: Option<String>,
     search_base_url: Option<String>,
@@ -783,6 +790,8 @@ impl EnvValues {
             fingerprint_max_candidates: env_usize("BATON_FINGERPRINT_MAX_CANDIDATES"),
             fingerprint_fusion: env_str("BATON_FINGERPRINT_FUSION")
                 .map(|value| crate::util::parse_boolish(&value)),
+            fingerprint_kb_share_allowed: env_str("BATON_FINGERPRINT_KB_SHARE_ALLOWED")
+                .map(|value| crate::util::parse_boolish(&value)),
 
             search_provider: env_str("BATON_SEARCH_PROVIDER"),
             search_base_url: env_str("BATON_SEARCH_BASE_URL"),
@@ -845,6 +854,7 @@ impl EnvValues {
             || self.fingerprint_min_score.is_some()
             || self.fingerprint_max_candidates.is_some()
             || self.fingerprint_fusion.is_some()
+            || self.fingerprint_kb_share_allowed.is_some()
     }
 
     fn has_fingerprint_endpoint(&self) -> bool {
@@ -1059,6 +1069,7 @@ struct TomlFingerprint {
     api_key: Option<String>,
     api_key_env: Option<String>,
     fusion: Option<bool>,
+    kb_share_allowed: Option<bool>,
 }
 
 #[derive(Debug, Default, serde::Deserialize)]
@@ -1598,6 +1609,9 @@ fn apply_toml(cfg: &mut AppConfig, parsed: TomlConfig) -> Result<(), String> {
     if let Some(fusion) = fp.fusion {
         fc.fusion = fusion;
     }
+    if let Some(allowed) = fp.kb_share_allowed {
+        fc.kb_share_allowed = allowed;
+    }
     if let Some(timeout) = fp.timeout_secs {
         if timeout == 0 {
             return Err("fingerprint.timeout_secs 必须大于 0".to_string());
@@ -1961,6 +1975,7 @@ impl AppConfig {
         fp.min_score = env.fingerprint_min_score.unwrap_or(0.28);
         fp.max_candidates = env.fingerprint_max_candidates.unwrap_or(3).max(1);
         fp.fusion = env.fingerprint_fusion.unwrap_or(false);
+        fp.kb_share_allowed = env.fingerprint_kb_share_allowed.unwrap_or(false);
         if matches!(
             fp.mode,
             FingerprintMode::Embedding | FingerprintMode::LocalModel
@@ -2215,6 +2230,9 @@ impl AppConfig {
             }
             if let Some(fusion) = env.fingerprint_fusion {
                 cfg.fingerprint.fusion = fusion;
+            }
+            if let Some(allowed) = env.fingerprint_kb_share_allowed {
+                cfg.fingerprint.kb_share_allowed = allowed;
             }
             if env.has_fingerprint_endpoint()
                 && matches!(

@@ -330,7 +330,7 @@ async fn ec07_empty_plan_is_normal_waiting_and_keeps_previous_conclusion() {
     );
     assert_eq!(second.conclusions[0].id, old_conclusion.id);
     assert_eq!(second.conclusions[0].content, "上次有效结论");
-    assert_eq!(second.state.facts, vec!["已确认事实A".to_string()]);
+    assert_eq!(second.state.claims, vec!["已确认事实A".to_string()]);
     assert!(second.state.assumptions.is_empty());
     assert!(second.state.excluded.is_empty());
     assert!(second.tasks.is_empty(), "empty plan dispatches no tasks");
@@ -451,7 +451,7 @@ async fn ec07_real_mode_unconfigured_never_silently_falls_back_to_mock() {
         );
         assert!(st.reports.is_empty());
         assert!(st.conclusions.is_empty());
-        assert!(st.state.facts.is_empty());
+        assert!(st.state.claims.is_empty());
         assert_eq!(st.problem.outcome, None);
         assert!(
             !st.capabilities.workflow.configured,
@@ -668,7 +668,7 @@ async fn ec07_planner_gateway_timeout_keeps_previous_state_and_retries_successfu
     );
     let old_conclusion = failed.conclusions[0].clone();
     assert_eq!(old_conclusion.content, "初始有效结论");
-    assert_eq!(failed.state.facts, vec!["初始事实A".to_string()]);
+    assert_eq!(failed.state.claims, vec!["初始事实A".to_string()]);
     assert!(
         failed.tasks.len() == 1,
         "timeout must not dispatch new tasks"
@@ -820,7 +820,7 @@ async fn ec07_planner_gateway_timeout_keeps_previous_state_and_retries_successfu
         .iter()
         .any(|c| c.content == "重试成功结论"));
     assert_eq!(
-        success.state.facts,
+        success.state.claims,
         vec!["初始事实A".to_string(), "重试事实B".to_string()]
     );
     assert_eq!(success.tasks.len(), 1, "retry must not dispatch new tasks");
@@ -995,7 +995,7 @@ async fn ec07_malformed_and_missing_field_plans_commit_nothing_and_can_retry() {
     assert_eq!(details["max_auto_retries"], 5);
     assert_eq!(failed_json.conclusions.len(), 1);
     assert_eq!(failed_json.conclusions[0].id, old_conclusion.id);
-    assert_eq!(failed_json.state.facts, vec!["初始事实A".to_string()]);
+    assert_eq!(failed_json.state.claims, vec!["初始事实A".to_string()]);
     assert_eq!(
         failed_json.tasks.len(),
         1,
@@ -1093,7 +1093,7 @@ async fn ec07_malformed_and_missing_field_plans_commit_nothing_and_can_retry() {
         .iter()
         .any(|c| c.content == "重试成功结论"));
     assert_eq!(
-        success.state.facts,
+        success.state.claims,
         vec!["初始事实A".to_string(), "重试事实B".to_string()]
     );
     assert_eq!(

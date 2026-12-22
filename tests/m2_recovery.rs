@@ -566,7 +566,7 @@ async fn m2_4_late_old_run_does_not_overwrite_new_run() {
         after_new.conclusions.last().map(|c| c.content.as_str()),
         Some("新运行结果优先")
     );
-    assert!(after_new.state.facts.iter().any(|f| f == "新运行事实"));
+    assert!(after_new.state.claims.iter().any(|f| f == "新运行事实"));
     let task_now = task_by_title(&after_new, "旧运行任务");
     assert_eq!(
         task_now.latest_report.as_ref().map(|r| r.id.as_str()),
@@ -602,7 +602,7 @@ async fn m2_4_late_old_run_does_not_overwrite_new_run() {
     // 4. Release the old run: its late report must stay traceable but never
     //    overwrite the current result, facts or conclusion.
     let conclusions_before = after_new.conclusions.len();
-    let facts_before = after_new.state.facts.clone();
+    let facts_before = after_new.state.claims.clone();
     gate.release("slow");
     let after_late = app
         .wait_state(
@@ -690,7 +690,7 @@ async fn m2_4_late_old_run_does_not_overwrite_new_run() {
         Some("新运行结果优先")
     );
     assert_eq!(
-        settled.state.facts, facts_before,
+        settled.state.claims, facts_before,
         "late report must not alter facts"
     );
     assert_eq!(
