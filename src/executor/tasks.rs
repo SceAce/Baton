@@ -4119,6 +4119,7 @@ mod tests {
             excerpt: "unused".into(),
             material_version_id: Some("m1".into()),
             matched_fields: vec!["keyword".into()],
+            kb_ref: None,
         };
         let ok = FingerprintResult {
             status: ModuleStatus::Ok,

@@ -3301,6 +3301,17 @@ fn write_release_package(
     )
     .expect("write manifest");
     std::fs::write(
+        release_dir.join("APPROVED.json"),
+        serde_json::json!({
+            "release_id": release_id,
+            "manifest_sha256": hash,
+            "approved_by": "test-admin",
+            "approved_scope": "local_reference",
+        })
+        .to_string(),
+    )
+    .expect("write approval");
+    std::fs::write(
         root.join("CURRENT"),
         serde_json::json!({"release_id": release_id, "manifest_sha256": hash}).to_string(),
     )

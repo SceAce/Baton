@@ -91,6 +91,9 @@ pub(super) fn fuse_candidates(
                 if entry.candidate.material_version_id.is_none() {
                     entry.candidate.material_version_id = candidate.material_version_id;
                 }
+                if entry.candidate.kb_ref.is_none() {
+                    entry.candidate.kb_ref = candidate.kb_ref;
+                }
                 for field in candidate.matched_fields {
                     if !entry.candidate.matched_fields.contains(&field) {
                         entry.candidate.matched_fields.push(field);
@@ -154,6 +157,7 @@ mod tests {
             excerpt: format!("excerpt {kb_id}"),
             material_version_id: Some("m1".to_string()),
             matched_fields: fields.iter().map(|field| field.to_string()).collect(),
+            kb_ref: None,
         }
     }
 

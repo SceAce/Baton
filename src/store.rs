@@ -328,6 +328,8 @@ CREATE TABLE IF NOT EXISTS kb_references (
   record_type TEXT NOT NULL DEFAULT 'cited' CHECK(record_type IN ('returned','prepared','presented','cited','direct')),
   display_excerpt_sha256 TEXT,
   truncated INTEGER NOT NULL DEFAULT 0,
+  legacy_unresolved INTEGER NOT NULL DEFAULT 0,
+  display_excerpt TEXT,
   created_at TEXT NOT NULL,
   PRIMARY KEY (problem_id, ref_id)
 );
@@ -584,7 +586,7 @@ fn problem_limit_reached_tx(tx: &Transaction<'_>, problem_id: &str) -> AppResult
 /// tables). Version 1 introduces immutable project/knowledge revisions,
 /// durable `state_changes`, version-bound evidence and transactional
 /// migration. A database with a newer version is opened read-only.
-pub const SCHEMA_VERSION: i64 = 2;
+pub const SCHEMA_VERSION: i64 = 3;
 const MIGRATION_BATCH_V1: &str = "schema-v1";
 
 fn table_has_column(conn: &Connection, table: &str, column: &str) -> AppResult<bool> {
@@ -749,6 +751,23 @@ fn migrate_to_v2(conn: &Connection) -> AppResult<()> {
         conn.execute(
             "UPDATE problems SET state_json=?1 WHERE id=?2",
             params![state_json, pid],
+        )?;
+    }
+    Ok(())
+}
+
+fn migrate_to_v3(conn: &Connection) -> AppResult<()> {
+    conn.execute_batch(SCHEMA)?;
+    if !table_has_column(conn, "kb_references", "legacy_unresolved")? {
+        conn.execute(
+            "ALTER TABLE kb_references ADD COLUMN legacy_unresolved INTEGER NOT NULL DEFAULT 0",
+            [],
+        )?;
+    }
+    if !table_has_column(conn, "kb_references", "display_excerpt")? {
+        conn.execute(
+            "ALTER TABLE kb_references ADD COLUMN display_excerpt TEXT",
+            [],
         )?;
     }
     Ok(())
@@ -3057,7 +3076,7 @@ pub(crate) fn insert_kb_reference_tx(
             ));
         }
     }
-    if input.kb_revision < 1 {
+    if input.kb_revision < 1 && !input.legacy_unresolved {
         return Err(AppError::bad_request(
             "invalid_kb_reference",
             "kb_revision 必须大于 0",
@@ -3091,8 +3110,8 @@ pub(crate) fn insert_kb_reference_tx(
     }
     let project_revision = current_project_revision_conn(tx, problem_id)?;
     tx.execute(
-        "INSERT INTO kb_references(problem_id, ref_id, catalog_id, kb_id, kb_revision, content_sha256, release_id, relation, applicability, reason, project_revision, fingerprint_id, run_id, record_type, display_excerpt_sha256, truncated, created_at)
-         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17)",
+        "INSERT INTO kb_references(problem_id, ref_id, catalog_id, kb_id, kb_revision, content_sha256, release_id, relation, applicability, reason, project_revision, fingerprint_id, run_id, record_type, display_excerpt_sha256, truncated, legacy_unresolved, display_excerpt, created_at)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19)",
         params![
             problem_id,
             ref_id,
@@ -3110,6 +3129,8 @@ pub(crate) fn insert_kb_reference_tx(
             input.record_type,
             input.display_excerpt_sha256,
             if input.truncated { 1 } else { 0 },
+            if input.legacy_unresolved { 1 } else { 0 },
+            input.display_excerpt,
             now,
         ],
     )?;
@@ -3130,6 +3151,8 @@ pub(crate) fn insert_kb_reference_tx(
         record_type: input.record_type.clone(),
         display_excerpt_sha256: input.display_excerpt_sha256.clone(),
         truncated: input.truncated,
+        legacy_unresolved: input.legacy_unresolved,
+        display_excerpt: input.display_excerpt.clone(),
         created_at: now.to_string(),
     })
 }
@@ -3735,6 +3758,9 @@ impl Store {
             }
             if version < 2 {
                 migrate_to_v2(&tx)?;
+            }
+            if version < 3 {
+                migrate_to_v3(&tx)?;
             }
             let fk_violations: i64 =
                 tx.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check", [], |r| {
@@ -4734,7 +4760,7 @@ impl Store {
                 "SELECT problem_id, ref_id, catalog_id, kb_id, kb_revision, content_sha256,
                         release_id, relation, applicability, reason, project_revision,
                         fingerprint_id, run_id, record_type, display_excerpt_sha256,
-                        truncated, created_at
+                        truncated, legacy_unresolved, display_excerpt, created_at
                  FROM kb_references WHERE problem_id=?1
                  ORDER BY created_at ASC, ref_id ASC",
             )?;
@@ -4756,7 +4782,9 @@ impl Store {
                     record_type: r.get(13)?,
                     display_excerpt_sha256: r.get(14)?,
                     truncated: r.get::<_, i64>(15)? != 0,
-                    created_at: r.get(16)?,
+                    legacy_unresolved: r.get::<_, i64>(16)? != 0,
+                    display_excerpt: r.get(17)?,
+                    created_at: r.get(18)?,
                 })
             })?;
             let mut out = Vec::new();
@@ -4764,6 +4792,202 @@ impl Store {
                 out.push(row?);
             }
             Ok(out)
+        })
+        .await
+    }
+
+    /// Map legacy fingerprint candidate snapshots (no fixed KB revision) into
+    /// `kb_references` as `legacy_unresolved` records with their old excerpt.
+    /// Idempotent: existing deterministic ref ids are skipped.
+    pub async fn import_legacy_kb_excerpts(&self, problem_id: &str) -> AppResult<usize> {
+        let pid = problem_id.to_string();
+        self.with_tx(move |tx| {
+            let exists: Option<i64> = tx
+                .query_row(
+                    "SELECT 1 FROM problems WHERE id=?1",
+                    params![pid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Err(AppError::not_found("problem_not_found", "题目不存在"));
+            }
+            let mut rows: Vec<(String, String)> = Vec::new();
+            {
+                let mut stmt = tx.prepare(
+                    "SELECT id, candidates_json FROM fingerprints WHERE problem_id=?1 ORDER BY created_at ASC, id ASC",
+                )?;
+                let mapped = stmt.query_map(params![pid], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                for row in mapped {
+                    rows.push(row?);
+                }
+            }
+            let now = now_rfc3339();
+            let project_revision = current_project_revision_conn(tx, &pid)?;
+            let mut imported = 0usize;
+            for (fingerprint_id, candidates_json) in rows {
+                let Ok(candidates) = serde_json::from_str::<Vec<Value>>(&candidates_json) else {
+                    continue;
+                };
+                for candidate in candidates {
+                    // New pinned candidate snapshots keep their fixed identity;
+                    // only legacy candidates lacking kb_ref are mapped here.
+                    if candidate.get("kb_ref").is_some() {
+                        continue;
+                    }
+                    let Some(kb_id) = candidate
+                        .get("kb_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let excerpt = candidate
+                        .get("excerpt")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let title = candidate
+                        .get("title")
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let seed = format!(
+                        "{}|{}|{}|{}",
+                        fingerprint_id,
+                        kb_id,
+                        title.as_deref().unwrap_or(""),
+                        excerpt.as_deref().unwrap_or("")
+                    );
+                    let ref_id = format!("legacy_{}", &sha256_hex(seed.as_bytes())[..16]);
+                    let duplicate: Option<i64> = tx
+                        .query_row(
+                            "SELECT 1 FROM kb_references WHERE problem_id=?1 AND ref_id=?2",
+                            params![pid, ref_id],
+                            |r| r.get(0),
+                        )
+                        .optional()?;
+                    if duplicate.is_some() {
+                        continue;
+                    }
+                    let excerpt_sha = excerpt
+                        .as_deref()
+                        .map(|text| sha256_hex(text.as_bytes()))
+                        .unwrap_or_else(|| sha256_hex(kb_id.as_bytes()));
+                    let display_excerpt = excerpt.or(title);
+                    tx.execute(
+                        "INSERT INTO kb_references(problem_id, ref_id, catalog_id, kb_id, kb_revision, content_sha256, release_id, relation, applicability, reason, project_revision, fingerprint_id, run_id, record_type, display_excerpt_sha256, truncated, legacy_unresolved, display_excerpt, created_at)
+                         VALUES (?1,?2,'legacy_unresolved',?3,0,?4,'legacy_unresolved','context','unknown','legacy snapshot: original KB version unknown',?5,?6,NULL,'returned',?4,0,1,?7,?8)",
+                        params![
+                            pid,
+                            ref_id,
+                            kb_id,
+                            excerpt_sha,
+                            project_revision,
+                            fingerprint_id,
+                            display_excerpt,
+                            now
+                        ],
+                    )?;
+                    let mut change = StateChangeInput::new(
+                        "migration",
+                        "legacy_kb_import",
+                        "engine",
+                        "kb_reference",
+                        &ref_id,
+                        "kb_reference_legacy_mapped",
+                    );
+                    change.after_ref = Some(format!("kb:{kb_id}@legacy_unresolved"));
+                    change.reason_code = Some("legacy_unresolved".to_string());
+                    change.reason = Some("legacy candidate snapshot has no fixed KB revision".to_string());
+                    record_state_change_tx(tx, &pid, &change, &now)?;
+                    imported += 1;
+                }
+            }
+            Ok(imported)
+        })
+        .await
+    }
+
+    /// Independent audit counts for returned / prepared / presented / cited KB
+    /// references. Returned comes from fingerprint candidate snapshots;
+    /// presented/prepared/cited come from kb_references and knowledge evidence.
+    pub async fn kb_reference_audit(&self, problem_id: &str) -> AppResult<Value> {
+        let pid = problem_id.to_string();
+        self.read(move |conn| {
+            let exists: Option<i64> = conn
+                .query_row(
+                    "SELECT 1 FROM problems WHERE id=?1",
+                    params![pid],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if exists.is_none() {
+                return Err(AppError::not_found("problem_not_found", "题目不存在"));
+            }
+            let mut returned: i64 = 0;
+            let mut pinned_returned: i64 = 0;
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT candidates_json FROM fingerprints WHERE problem_id=?1",
+                )?;
+                let rows = stmt.query_map(params![pid], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    let raw = row?;
+                    let candidates: Vec<Value> = serde_json::from_str(&raw).unwrap_or_default();
+                    returned += candidates.len() as i64;
+                    pinned_returned += candidates
+                        .iter()
+                        .filter(|c| c.get("kb_ref").is_some())
+                        .count() as i64;
+                }
+            }
+            let count_type = |record_type: &str| -> AppResult<i64> {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM kb_references WHERE problem_id=?1 AND record_type=?2",
+                    params![pid, record_type],
+                    |r| r.get(0),
+                )
+                .map_err(Into::into)
+            };
+            let prepared = count_type("prepared")?;
+            let presented = count_type("presented")?;
+            let cited: i64 = conn.query_row(
+                "SELECT COUNT(DISTINCT e.evidence_id)
+                 FROM knowledge_evidence e
+                 WHERE e.problem_id=?1 AND e.evidence_kind='kb_ref'
+                   AND EXists (SELECT 1 FROM kb_references k WHERE k.problem_id=e.problem_id AND k.ref_id=e.evidence_id)",
+                params![pid],
+                |r| r.get(0),
+            )?;
+            // Conclusions may also cite kb_ref:<ref_id> in evidence_json.
+            let mut conclusion_refs: BTreeSet<String> = BTreeSet::new();
+            {
+                let mut stmt = conn.prepare(
+                    "SELECT evidence_json FROM conclusions WHERE problem_id=?1",
+                )?;
+                let rows = stmt.query_map(params![pid], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    let raw = row?;
+                    if let Ok(items) = serde_json::from_str::<Vec<String>>(&raw) {
+                        for item in items {
+                            if let Some(id) = item.strip_prefix("kb_ref:") {
+                                conclusion_refs.insert(id.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(json!({
+                "returned": returned,
+                "pinned_returned": pinned_returned,
+                "prepared": prepared,
+                "presented": presented,
+                "cited": cited.max(conclusion_refs.len() as i64),
+                "coverage": "provided_records_only",
+                "note": "缺日志不代表零；returned 仅统计已持久化候选快照",
+            }))
         })
         .await
     }
@@ -9533,6 +9757,8 @@ CREATE TABLE knowledge_evidence (
                     record_type: "cited".to_string(),
                     display_excerpt_sha256: None,
                     truncated: false,
+                    legacy_unresolved: false,
+                    display_excerpt: None,
                 },
             )
             .await
@@ -9619,6 +9845,8 @@ CREATE TABLE knowledge_evidence (
                     record_type: "cited".to_string(),
                     display_excerpt_sha256: None,
                     truncated: false,
+                    legacy_unresolved: false,
+                    display_excerpt: None,
                 },
             )
             .await

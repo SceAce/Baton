@@ -24,7 +24,7 @@ mod local;
 mod local_model;
 mod release;
 
-pub use release::KbLoadStatus;
+pub use release::{resolve_reference, KbLoadStatus};
 
 use crate::config::{FingerprintConfig, FingerprintMode};
 use crate::llm::{ModelRouter, Role, RouterErrorKind};

@@ -2799,6 +2799,7 @@ mod context_tests {
             excerpt: excerpt.to_string(),
             material_version_id: Some("m1".to_string()),
             matched_fields: vec!["local".to_string()],
+            kb_ref: None,
         }
     }
 

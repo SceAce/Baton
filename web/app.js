@@ -6104,6 +6104,12 @@ function buildCognitionFragment(state) {
     { key: 'assumptions', label: '待验证假设', icon: 'alert-circle', tone: 'amber', items: assumptions, empty: '暂无待验证假设。' },
     { key: 'excluded', label: '已排除项', icon: 'ban', tone: 'red', items: excluded, empty: '暂无已排除项。' },
   ];
+  if (claims.length && !facts.length) {
+    card.appendChild(h('div', {
+      class: 'card-hint',
+      text: '说明：state.facts 现在只显示人工已核验事实；未核验陈述已移至“待核验陈述”。旧客户端若只读取 facts，请升级以显示 claims。',
+    }));
+  }
   const blocks = h('div', { class: 'cognition-blocks' });
   for (const def of defs) {
     const key = `cognition:${def.key}`;

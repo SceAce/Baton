@@ -176,6 +176,18 @@ pub fn router(state: Arc<AppState>) -> Router {
             "/api/problems/{id}/kb-references",
             get(list_kb_references).post(create_kb_reference),
         )
+        .route(
+            "/api/problems/{id}/kb-references/audit",
+            get(kb_reference_audit),
+        )
+        .route(
+            "/api/problems/{id}/kb-references/import-legacy",
+            post(import_legacy_kb_excerpts),
+        )
+        .route(
+            "/api/problems/{id}/kb-references/{ref_id}/resolve",
+            get(resolve_kb_reference),
+        )
         .fallback(fallback);
     let router = if state.config.max_upload_bytes == 0 {
         // 0 means unlimited uploads: do not install an 8 MiB fallback limit.
@@ -819,6 +831,40 @@ async fn get_overview(
     Path(id): Path<String>,
 ) -> AppResult<Json<ProblemOverview>> {
     Ok(Json(state.store.problem_overview(&id).await?))
+}
+
+async fn kb_reference_audit(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    Ok(Json(state.store.kb_reference_audit(&id).await?))
+}
+
+async fn import_legacy_kb_excerpts(
+    State(state): State<Arc<AppState>>,
+    Path(id): Path<String>,
+) -> AppResult<Json<Value>> {
+    let imported = state.store.import_legacy_kb_excerpts(&id).await?;
+    Ok(Json(json!({"imported": imported})))
+}
+
+async fn resolve_kb_reference(
+    State(state): State<Arc<AppState>>,
+    Path((id, ref_id)): Path<(String, String)>,
+) -> AppResult<Json<KbReferenceResolution>> {
+    let references = state.store.list_kb_references(&id).await?;
+    let Some(reference) = references.into_iter().find(|r| r.ref_id == ref_id) else {
+        return Err(AppError::not_found(
+            "kb_reference_not_found",
+            "KB 引用不存在",
+        ));
+    };
+    let cfg = state.config_runtime.effective_snapshot();
+    Ok(Json(crate::fingerprint::resolve_reference(
+        &cfg.fingerprint,
+        &reference,
+        true,
+    )))
 }
 
 async fn list_kb_references(

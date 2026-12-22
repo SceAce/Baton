@@ -194,6 +194,21 @@ def main() -> int:
         encoding="utf-8",
     )
 
+    (release_dir / "APPROVED.json").write_text(
+        json.dumps(
+            {
+                "release_id": release_id,
+                "manifest_sha256": manifest_sha,
+                "approved_by": args.actor,
+                "approved_scope": "local_reference" if args.approved_local else "pending_review",
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
     # Governance catalog: baseline all entries as document_summary revision 1.
     catalog_path = out / "kb_catalog.sqlite"
     db_existed = catalog_path.exists()

@@ -333,6 +333,17 @@ impl ModuleStatus {
     }
 }
 
+/// Fixed identity of a returned KB candidate. Present only when the loaded
+/// source is an approved release package; legacy snapshots keep `None`.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq, Hash)]
+pub struct KbReferenceIdentity {
+    pub catalog_id: String,
+    pub kb_id: String,
+    pub revision: i64,
+    pub content_sha256: String,
+    pub release_id: String,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct FingerprintCandidate {
     pub kb_id: String,
@@ -344,6 +355,9 @@ pub struct FingerprintCandidate {
     pub material_version_id: Option<String>,
     #[serde(default)]
     pub matched_fields: Vec<String>,
+    /// Fixed KB revision/release identity when loaded from a release package.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kb_ref: Option<KbReferenceIdentity>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1101,6 +1115,10 @@ pub struct KbReferenceInput {
     pub display_excerpt_sha256: Option<String>,
     #[serde(default)]
     pub truncated: bool,
+    #[serde(default)]
+    pub legacy_unresolved: bool,
+    #[serde(default)]
+    pub display_excerpt: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1125,7 +1143,44 @@ pub struct KbReferenceView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_excerpt_sha256: Option<String>,
     pub truncated: bool,
+    pub legacy_unresolved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub display_excerpt: Option<String>,
     pub created_at: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KbReferenceContent {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub excerpt: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
+    #[serde(default)]
+    pub keywords: Vec<String>,
+}
+
+/// Resolution of a fixed KB reference against archived releases and current
+/// policy. `status` is one of available / excerpt_only / legacy_unresolved /
+/// missing / withdrawn / forbidden. A newer active release is never used to
+/// substitute a missing referenced version.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KbReferenceResolution {
+    pub ref_id: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kb_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub release_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub content: Option<KbReferenceContent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
 /// One immutable project definition revision.

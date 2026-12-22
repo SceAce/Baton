@@ -473,6 +473,7 @@ async fn match_local_model_query(
             excerpt: kb_entry.excerpt.clone(),
             material_version_id: material_version_id.map(str::to_string),
             matched_fields: vec!["local-model".to_string()],
+            kb_ref: kb_entry.identity.clone(),
         });
     }
     candidates.sort_by(|left, right| {

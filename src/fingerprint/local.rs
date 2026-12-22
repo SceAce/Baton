@@ -50,6 +50,16 @@ pub(super) struct KbEntry {
     pub excerpt: String,
     /// Lowercased, underscore/whitespace-normalized keywords used for matching.
     normalized_keywords: Vec<String>,
+    /// Fixed release identity from `kb_meta` (validated by the loader).
+    pub identity: Option<crate::types::KbReferenceIdentity>,
+}
+
+#[derive(serde::Deserialize)]
+struct RawKbMeta {
+    catalog_id: String,
+    release_id: String,
+    revision: i64,
+    content_sha256: String,
 }
 
 #[derive(serde::Deserialize)]
@@ -62,6 +72,8 @@ struct RawKbEntry {
     keywords: Vec<String>,
     #[serde(default)]
     excerpt: String,
+    #[serde(default)]
+    kb_meta: Option<RawKbMeta>,
 }
 
 /// Load the KB configured in `config`.
@@ -84,7 +96,39 @@ pub(super) fn load_kb(config: &FingerprintConfig) -> Result<Vec<KbEntry>, String
         }
     }
     if !meta.revoked_ids.is_empty() {
-        entries.retain(|entry| !meta.revoked_ids.contains(&entry.id));
+        entries.retain(|entry| {
+            if meta.revoked_ids.contains(&entry.id) {
+                return false;
+            }
+            if let Some(identity) = &entry.identity {
+                if meta
+                    .revoked_ids
+                    .contains(&format!("{}@{}", identity.kb_id, identity.revision))
+                    || meta
+                        .revoked_ids
+                        .contains(&format!("{}@r{}", identity.kb_id, identity.revision))
+                {
+                    return false;
+                }
+            }
+            true
+        });
+    }
+    // Only an approved release source may carry fixed KB identities; legacy
+    // JSONL rows with a forged kb_meta are stripped to unpinned candidates.
+    let release_pair = meta.catalog_id.as_deref().zip(meta.release_id.as_deref());
+    for entry in &mut entries {
+        let valid = match (&entry.identity, release_pair) {
+            (Some(identity), Some((catalog, release))) => {
+                identity.catalog_id == catalog
+                    && identity.release_id == release
+                    && identity.kb_id == entry.id
+            }
+            _ => false,
+        };
+        if !valid {
+            entry.identity = None;
+        }
     }
     Ok(entries)
 }
@@ -223,6 +267,29 @@ pub(super) fn parse_kb_str(raw: &str) -> Result<Vec<KbEntry>, String> {
             ));
         }
 
+        let identity = match parsed.kb_meta {
+            Some(meta) => {
+                let catalog_id = meta.catalog_id.trim().to_string();
+                let release_id = meta.release_id.trim().to_string();
+                let content_sha256 = meta.content_sha256.trim().to_string();
+                if catalog_id.is_empty()
+                    || release_id.is_empty()
+                    || meta.revision < 1
+                    || content_sha256.len() != 64
+                    || !content_sha256.chars().all(|c| c.is_ascii_hexdigit())
+                {
+                    return Err(format!("知识库第 {line_no} 行 kb_meta 字段非法"));
+                }
+                Some(crate::types::KbReferenceIdentity {
+                    catalog_id,
+                    kb_id: id.clone(),
+                    revision: meta.revision,
+                    content_sha256,
+                    release_id,
+                })
+            }
+            None => None,
+        };
         entries.push(KbEntry {
             id,
             title,
@@ -231,6 +298,7 @@ pub(super) fn parse_kb_str(raw: &str) -> Result<Vec<KbEntry>, String> {
             keywords,
             excerpt,
             normalized_keywords,
+            identity,
         });
     }
     Ok(entries)
@@ -454,6 +522,7 @@ pub(super) fn score_candidates(
             excerpt: entry.excerpt.clone(),
             material_version_id: Some(input.material_id.clone()),
             matched_fields,
+            kb_ref: entry.identity.clone(),
         });
     }
 
@@ -509,6 +578,7 @@ pub(super) fn score_text_candidates(
             excerpt: entry.excerpt.clone(),
             material_version_id: None,
             matched_fields: vec!["content".to_string()],
+            kb_ref: entry.identity.clone(),
         });
     }
     candidates.sort_by(|left, right| {

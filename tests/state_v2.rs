@@ -820,9 +820,9 @@ async fn human_knowledge_verification_revisions_and_overview() {
             &url,
             &json!({
                 "action": "dispute",
-                "reason": "材料版本可能不符",
+                "reason": "另一份材料提出争议，但不应扩大声明范围",
                 "expected_revision": 2,
-                "evidence_refs": [format!("material:{material_id}")]
+                "evidence_refs": [format!("material:{other_material_id}")]
             }),
         )
         .await;
@@ -836,6 +836,13 @@ async fn human_knowledge_verification_revisions_and_overview() {
     assert_eq!(fact.verification, "disputed");
     assert_eq!(fact.revision, 3);
     assert!(fact.evidence_refs.iter().any(|e| e.kind == "material"));
+    let scoped_materials = fact.material_scope["materials"].as_array().unwrap();
+    assert_eq!(scoped_materials.len(), 1);
+    assert_eq!(
+        scoped_materials[0]["id"].as_str(),
+        Some(material_id.as_str()),
+        "contradicting out-of-range material must not expand material scope"
+    );
     assert!(
         !st.state.facts.iter().any(|f| f == "可核验事实")
             && !st.state.claims.iter().any(|c| c == "可核验事实"),

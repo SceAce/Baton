@@ -586,6 +586,7 @@ async fn match_embedding_query(
             excerpt: entry.excerpt.clone(),
             material_version_id: material_version_id.map(str::to_string),
             matched_fields: vec!["embedding".to_string()],
+            kb_ref: entry.identity.clone(),
         });
     }
     let candidates = sort_and_truncate(candidates, pool_limit(config));

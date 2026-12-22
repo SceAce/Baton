@@ -94,9 +94,20 @@ struct CurrentPointer {
     manifest_sha256: String,
 }
 
+#[derive(Clone, Debug, Deserialize)]
+struct ReleaseApproval {
+    release_id: String,
+    manifest_sha256: String,
+    approved_by: String,
+    #[serde(default)]
+    approved_scope: String,
+}
+
 pub(super) struct SourceMeta {
     pub revoked_ids: BTreeSet<String>,
     pub expected_entries: Option<usize>,
+    pub catalog_id: Option<String>,
+    pub release_id: Option<String>,
 }
 
 fn expected_value(config: &FingerprintConfig) -> Value {
@@ -246,6 +257,38 @@ fn read_manifest(path: &Path) -> Result<KbReleaseManifest, String> {
     Ok(manifest)
 }
 
+fn validate_approval(
+    manifest_dir: &Path,
+    manifest: &KbReleaseManifest,
+    manifest_hash: &str,
+) -> Result<(), String> {
+    let approval_path = manifest_dir.join("APPROVED.json");
+    if !approval_path.is_file() {
+        return Err("发布包未获批准：缺少 APPROVED.json".to_string());
+    }
+    let raw = std::fs::read_to_string(&approval_path)
+        .map_err(|e| format!("无法读取 APPROVED.json：{e}"))?;
+    let approval: ReleaseApproval =
+        serde_json::from_str(&raw).map_err(|e| format!("APPROVED.json 格式非法：{e}"))?;
+    if approval.release_id != manifest.release_id
+        || approval.manifest_sha256 != manifest_hash
+        || approval.approved_by.trim().is_empty()
+    {
+        return Err("APPROVED.json 与发布清单不一致或缺少批准人".to_string());
+    }
+    let scope = approval.approved_scope.trim();
+    if scope != "local_reference"
+        && !scope
+            .split([',', ' ', ';'])
+            .any(|part| part == "local_reference")
+    {
+        return Err(
+            "APPROVED.json 未批准本地参考用途（approved_scope 需包含 local_reference）".to_string(),
+        );
+    }
+    Ok(())
+}
+
 fn find_policy(manifest_dir: &Path, manifest: &KbReleaseManifest) -> KbPolicy {
     let mut candidates = vec![manifest_dir.join("policy.json")];
     if let Some(parent) = manifest_dir.parent() {
@@ -286,7 +329,11 @@ fn resolve_source(config: &FingerprintConfig) -> Result<Resolved, KbLoadStatus> 
     {
         let manifest = read_manifest(&manifest_path)
             .map_err(|e| failed_status(config, configured_path.clone(), e))?;
+        let manifest_hash = manifest_canonical_hash(&manifest)
+            .map_err(|e| failed_status(config, configured_path.clone(), e))?;
         let manifest_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
+        validate_approval(manifest_dir, &manifest, &manifest_hash)
+            .map_err(|e| failed_status(config, configured_path.clone(), e))?;
         let relative_kb = normalize_relative(Path::new(&manifest.kb_file))
             .map_err(|e| failed_status(config, configured_path.clone(), e))?;
         let kb_path = manifest_dir.join(&relative_kb);
@@ -460,6 +507,8 @@ pub(super) fn read_kb_text(config: &FingerprintConfig) -> Result<(String, Source
         SourceMeta {
             revoked_ids: resolved.revoked_ids,
             expected_entries: resolved.expected_entries,
+            catalog_id: resolved.status.catalog_id,
+            release_id: resolved.status.release_id,
         },
     ))
 }
@@ -510,5 +559,244 @@ pub(super) fn outbound_allowed(config: &FingerprintConfig) -> Result<bool, Strin
     match resolve_source(config) {
         Ok(resolved) => Ok(resolved.status.external_share_allowed),
         Err(status) => Err(status.error.unwrap_or_else(|| "知识库来源无效".to_string())),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Historical KB reference resolution
+// ---------------------------------------------------------------------------
+
+fn archive_release_dir(config: &FingerprintConfig, release_id: &str) -> Option<PathBuf> {
+    if release_id.is_empty() || release_id == "legacy_unresolved" || release_id.contains('/') {
+        return None;
+    }
+    let path = &config.kb_path;
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if path.is_dir() {
+        roots.push(path.clone());
+    } else if let Some(parent) = path.parent() {
+        roots.push(parent.to_path_buf());
+        if let Some(grand) = parent.parent() {
+            roots.push(grand.to_path_buf());
+            if let Some(great) = grand.parent() {
+                roots.push(great.to_path_buf());
+            }
+        }
+    }
+    for root in roots {
+        let direct = root.join(release_id);
+        if direct.join("manifest.json").is_file() {
+            return Some(direct);
+        }
+        let nested = root.join("releases").join(release_id);
+        if nested.join("manifest.json").is_file() {
+            return Some(nested);
+        }
+    }
+    None
+}
+
+fn current_policy_revoked_ids(config: &FingerprintConfig) -> BTreeSet<String> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if config.kb_path.is_dir() {
+        candidates.push(config.kb_path.join("policy.json"));
+    } else if let Some(parent) = config.kb_path.parent() {
+        candidates.push(parent.join("policy.json"));
+        if let Some(grand) = parent.parent() {
+            candidates.push(grand.join("policy.json"));
+        }
+    }
+    for path in candidates {
+        if path.is_file() {
+            if let Ok(raw) = std::fs::read_to_string(&path) {
+                if let Ok(policy) = serde_json::from_str::<KbPolicy>(&raw) {
+                    return policy.revoked_ids.into_iter().collect();
+                }
+            }
+        }
+    }
+    BTreeSet::new()
+}
+
+fn resolve_archived_entry(
+    config: &FingerprintConfig,
+    release_id: &str,
+    kb_id: &str,
+) -> Result<Option<super::local::KbEntry>, String> {
+    let Some(dir) = archive_release_dir(config, release_id) else {
+        return Ok(None);
+    };
+    let manifest_path = dir.join("manifest.json");
+    let manifest = read_manifest(&manifest_path)?;
+    let manifest_hash = manifest_canonical_hash(&manifest)?;
+    if manifest.release_id != release_id {
+        return Err("归档发布目录与引用 release_id 不一致".to_string());
+    }
+    validate_approval(&dir, &manifest, &manifest_hash)?;
+    let kb_path = dir.join(&manifest.kb_file);
+    let bytes = std::fs::read(&kb_path)
+        .map_err(|e| format!("无法读取归档知识库 {}：{e}", kb_path.display()))?;
+    if sha256_hex(&bytes) != manifest.kb_sha256 {
+        return Err("归档知识库哈希与清单不一致".to_string());
+    }
+    let text = String::from_utf8(bytes).map_err(|_| "归档知识库不是 UTF-8".to_string())?;
+    let entries = super::local::parse_kb_str(&text)?;
+    Ok(entries.into_iter().find(|entry| entry.id == kb_id))
+}
+
+fn is_reference_revoked(revoked: &BTreeSet<String>, kb_id: &str, revision: Option<i64>) -> bool {
+    if revoked.contains(kb_id) {
+        return true;
+    }
+    if let Some(rev) = revision {
+        if revoked.contains(&format!("{kb_id}@{rev}"))
+            || revoked.contains(&format!("{kb_id}@r{rev}"))
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Resolve a fixed KB reference without ever substituting the current
+/// release for a different referenced revision.
+pub fn resolve_reference(
+    config: &FingerprintConfig,
+    reference: &crate::types::KbReferenceView,
+    authorized: bool,
+) -> crate::types::KbReferenceResolution {
+    use crate::types::{KbReferenceContent, KbReferenceResolution};
+    let forbidden = KbReferenceResolution {
+        ref_id: reference.ref_id.clone(),
+        status: "forbidden".to_string(),
+        kb_id: None,
+        release_id: None,
+        revision: None,
+        content: None,
+        note: Some("无权读取该 KB 引用".to_string()),
+    };
+    if !authorized {
+        return forbidden;
+    }
+    let make_content = |entry: &super::local::KbEntry| KbReferenceContent {
+        title: Some(entry.title.clone()),
+        summary: Some(entry.summary.clone()),
+        excerpt: Some(entry.excerpt.clone()),
+        source: Some(entry.source.clone()),
+        keywords: entry.keywords.clone(),
+    };
+    let excerpt_content = || -> Option<KbReferenceContent> {
+        reference
+            .display_excerpt
+            .clone()
+            .map(|excerpt| KbReferenceContent {
+                title: None,
+                summary: None,
+                excerpt: Some(excerpt),
+                source: None,
+                keywords: Vec::new(),
+            })
+    };
+    let revoked = current_policy_revoked_ids(config);
+    let reference_revoked = if reference.legacy_unresolved || reference.kb_revision <= 0 {
+        revoked.contains(&reference.kb_id)
+    } else {
+        is_reference_revoked(&revoked, &reference.kb_id, Some(reference.kb_revision))
+    };
+    if reference_revoked {
+        let content = if reference.legacy_unresolved {
+            excerpt_content()
+        } else {
+            match resolve_archived_entry(config, &reference.release_id, &reference.kb_id) {
+                Ok(Some(entry)) => Some(make_content(&entry)),
+                _ => excerpt_content(),
+            }
+        };
+        return KbReferenceResolution {
+            ref_id: reference.ref_id.clone(),
+            status: "withdrawn".to_string(),
+            kb_id: Some(reference.kb_id.clone()),
+            release_id: if reference.legacy_unresolved {
+                None
+            } else {
+                Some(reference.release_id.clone())
+            },
+            revision: (!reference.legacy_unresolved).then_some(reference.kb_revision),
+            content,
+            note: Some("该来源已被当前策略撤回；仅在当前授权范围内按审计显示".to_string()),
+        };
+    }
+    if reference.legacy_unresolved
+        || reference.release_id == "legacy_unresolved"
+        || reference.kb_revision <= 0
+    {
+        return KbReferenceResolution {
+            ref_id: reference.ref_id.clone(),
+            status: "legacy_unresolved".to_string(),
+            kb_id: Some(reference.kb_id.clone()),
+            release_id: None,
+            revision: None,
+            content: excerpt_content(),
+            note: Some("历史 KB 版本未知，仅保留当时摘录；不映射到当前版本".to_string()),
+        };
+    }
+    match resolve_archived_entry(config, &reference.release_id, &reference.kb_id) {
+        Ok(Some(entry)) => KbReferenceResolution {
+            ref_id: reference.ref_id.clone(),
+            status: "available".to_string(),
+            kb_id: Some(reference.kb_id.clone()),
+            release_id: Some(reference.release_id.clone()),
+            revision: Some(reference.kb_revision),
+            content: Some(make_content(&entry)),
+            note: None,
+        },
+        Ok(None) => {
+            if reference.display_excerpt.is_some() {
+                KbReferenceResolution {
+                    ref_id: reference.ref_id.clone(),
+                    status: "excerpt_only".to_string(),
+                    kb_id: Some(reference.kb_id.clone()),
+                    release_id: Some(reference.release_id.clone()),
+                    revision: Some(reference.kb_revision),
+                    content: excerpt_content(),
+                    note: Some(
+                        "原始版本已不可用，仅显示当时保存的摘录；不回退到当前版本".to_string(),
+                    ),
+                }
+            } else {
+                KbReferenceResolution {
+                    ref_id: reference.ref_id.clone(),
+                    status: "missing".to_string(),
+                    kb_id: Some(reference.kb_id.clone()),
+                    release_id: Some(reference.release_id.clone()),
+                    revision: Some(reference.kb_revision),
+                    content: None,
+                    note: Some("原始版本缺失；不回退到当前版本".to_string()),
+                }
+            }
+        }
+        Err(error) => {
+            if reference.display_excerpt.is_some() {
+                KbReferenceResolution {
+                    ref_id: reference.ref_id.clone(),
+                    status: "excerpt_only".to_string(),
+                    kb_id: Some(reference.kb_id.clone()),
+                    release_id: Some(reference.release_id.clone()),
+                    revision: Some(reference.kb_revision),
+                    content: excerpt_content(),
+                    note: Some(format!("归档版本校验失败，仅显示当时摘录：{error}")),
+                }
+            } else {
+                KbReferenceResolution {
+                    ref_id: reference.ref_id.clone(),
+                    status: "missing".to_string(),
+                    kb_id: Some(reference.kb_id.clone()),
+                    release_id: Some(reference.release_id.clone()),
+                    revision: Some(reference.kb_revision),
+                    content: None,
+                    note: Some(format!("归档版本不可用：{error}")),
+                }
+            }
+        }
     }
 }

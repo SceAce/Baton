@@ -1001,5 +1001,16 @@ BATON_SEARCH_PROVIDER=searxng BATON_SEARCH_BASE_URL=https://searxng.world \
   - `fingerprint::tests`：加载状态 not_loaded→legacy_file；发布包 CURRENT/manifest/kb 哈希与策略撤销过滤；篡改 KB 后 fail-closed；embedding 外发默认拒绝且零请求、显式允许后正常请求；索引元数据哈希不一致在联网前拒绝。
   - `tests/state_v2.rs`：claims/facts 分离、核验范围拒绝、人工核验投影即时更新、目标/材料版本变化立即失效、KB 状态接口。
   - 既有测试中的未核验事实断言迁移为 `state.claims`；embedding 集成测试显式设置 `kb_share_allowed = true`。
-- 检查结果：`cargo fmt --all -- --check` 通过；`cargo clippy --all-targets -- -D warnings` 通过（0 warning）；`cargo test --no-fail-fast -- --test-threads=1` **626 passed，0 failed**（463 lib + 163 集成）；`cargo run -- --demo` PASS M1；`node --check web/app.js`、`python3 -m py_compile scripts/knowledge/build_release.py scripts/state_ab.py`、`git diff --check` 通过。
+- 检查结果：`cargo fmt --all -- --check` 通过；`cargo clippy --all-targets -- -D warnings` 通过（0 warning）；`cargo test --no-fail-fast -- --test-threads=1` **630 passed，0 failed**（463 lib + 167 集成）；`python3 -m unittest scripts/knowledge/test_release_tool.py` **8 passed**；`cargo run -- --demo` PASS M1；`node --check web/app.js`、`python3 -m py_compile scripts/knowledge/build_release.py scripts/knowledge/release_tool.py scripts/state_ab.py` 通过。
+- 逐项验收记录见 `Baton-KnowledgeBase-V2-Acceptance.md`（T01–T12 的实现位置、测试名称、输入、预期/实际结果、状态与限制）。
+
+### 30.5 收尾补充（2026-12-22 后续）
+
+- **发布包原子切换与恢复**：新增 `scripts/knowledge/release_tool.py`（`build` / `activate` / `recover` / `status`）：staging 目录写入并校验后原子 rename；catalog 事务失败清理未发布目录；CURRENT 原子替换；`recover` 校验 CURRENT/manifest/APPROVED/注册记录并补记 `activate_recovered`；版本回退只切换 CURRENT，不重写独立 policy（撤销不复活）。`scripts/knowledge/test_release_tool.py` 8 项覆盖半写入、校验失败、恢复、未注册指针、回退+撤销、无 CURRENT、重复导入/重排/坏批次。
+- **审批门**：运行期加载发布包要求 `APPROVED.json` 且 `approved_scope` 含 `local_reference`；未批准/未注册不启用。
+- **历史引用状态与归档**：`kb_references` 增加 `legacy_unresolved` 与 `display_excerpt`（schema v3）；`resolve_reference` 区分 `available / excerpt_only / legacy_unresolved / missing / withdrawn / forbidden`，支持按 revision 撤销（`kb-a@3`），绝不使用当前新版本冒充旧引用；新增 resolve/audit/import-legacy 路由。
+- **旧历史映射机制**：`Store::import_legacy_kb_excerpts` 将旧指纹候选快照（无固定 `kb_ref`）幂等映射为 `legacy_unresolved` + 旧摘录，不伪造版本；真实历史数据盘点/迁移结果依赖真实数据（BLOCKED）。
+- **T10 引用审计**：`FingerprintCandidate.kb_ref` 在批准发布包加载时携带固定 `catalog_id/release_id/revision/content_sha256`（legacy 伪造 `kb_meta` 会被剥离）；`GET /api/problems/{id}/kb-references/audit` 独立统计 returned / pinned_returned / prepared / presented / cited，测试验证 10/1/3/1（另含 pinned=10）。
+- **旧客户端提示**：WebUI 在 facts 为空且有 claims 时显示语义迁移提示；多用户身份继续按决定延期。
+- **测试数量更新**：630 passed（463 lib + 167 集成）+ Python 发布工具 8 passed。
 - **仍待完成**：旧历史摘录 `legacy_unresolved` 映射与归档、`removed/presented` 自动记录、完整发布失败回滚/策略同步中断恢复、多用户身份与受限审核者字段、`state.facts` 旧客户端提示页文案、历史 `T03/T08/T12` 完整演练。指纹返回批次（release_id）尚未写入 `fingerprints.candidates_json`。
