@@ -1,0 +1,89 @@
+# Baton Layers 插件配置（放在 $DSH_HOME/config/baton-layers/config.toml）
+# 默认目录：~/.dsh/config/baton-layers/
+# 所有路径字段相对本配置文件所在目录解析。
+
+[fingerprint]
+mode = "local"
+# 默认查找 configDir/data/knowledge.jsonl（缺失时回退到插件内嵌的 16 条 KB）
+# kb_path = "kb-releases/latest"
+min_score = 0.28
+max_candidates = 3
+timeout_secs = 30
+# fusion = true
+# 显式允许把 KB 文本发送到外部 embedding 端点（embedding 模式必需）
+kb_share_allowed = false
+
+# embedding 模式示例：
+# mode = "embedding"
+# base_url = "http://127.0.0.1:8090/v1"
+# api_key_env = "BATON_FINGERPRINT_API_KEY"
+# model = "qwen3-embedding-0.6b"
+
+# local_model 模式示例：
+# mode = "local_model"
+# base_url = "http://127.0.0.1:8090/v1"
+# model = "baton-ctf-qwen3-embedding-0.6b"
+# index_path = "embeddings.jsonl"
+
+# 对话层：支持直接 legacy 字段（base_url/small_model/reasoning_model）
+# 或使用 [[providers/models/roles]] 配置
+[dialogue]
+timeout_secs = 60
+# base_url = "http://127.0.0.1:8080/v1"
+# api_key_env = "BATON_DIALOGUE_API_KEY"
+# small_model = "small-model"
+# reasoning_model = "reasoning-model"
+
+# 本地嵌入服务（指纹 local_model 依赖）。面板「指纹」页可直接启动/停止；
+# 停止只会终止面板自己启动的进程，不会动外部已在监听的服务。
+# 未配置 script_path/python_path 时，会依次尝试环境变量 BATON_FP_SCRIPT /
+# BATON_FP_PYTHON，然后查找本机 fp-venv 布局（见 scripts/fingerprint/README.md）。
+[embedding_service]
+# enabled = true
+# 绝对路径优先；相对路径相对本配置文件目录解析。
+# script_path = "../Baton/scripts/fingerprint/serve_embeddings.py"
+# python_path = "/path/to/fp-venv/bin/python"
+host = "127.0.0.1"       # 只允许 loopback
+port = 8090
+start_timeout_secs = 120  # 首次加载模型可能较慢
+# extra_args = ["--device", "cpu", "--threads", "6"]
+
+# 系统提示词引导：让模型优先路由到 baton_* 工具（面板「总览」页可开关）
+[guidance]
+enabled = true
+# extra = "本项目优先使用 angr MCP 做静态分析。"
+
+# 搜索层配置（对应 Baton `[search]` 段）
+[search]
+# provider 可选：searxng | tavily | brave | duckduckgo | deepseek；留空表示未配置
+provider = "deepseek"
+base_url = "https://api.deepseek.com/v1"
+# 可直接写 api_key（本地 0600 文件），也推荐用 api_key_env 引用环境变量
+# api_key = "..."
+api_key_env = "DEEPSEEK_API_KEY"
+timeout_secs = 20
+max_results = 6
+count = 6
+need_content = false
+# ori_question = ""
+# localization = ""
+
+# 统一模型目录（对话角色 / embedding 角色可复用）
+# [providers.local]
+# kind = "openai_compatible"
+# base_url = "http://127.0.0.1:8080/v1"
+# timeout_secs = 60
+#
+# [models.small]
+# provider = "local"
+# model = "small-model"
+# temperature = 0.2
+#
+# [models.reasoning]
+# provider = "local"
+# model = "reasoning-model"
+# temperature = 0.3
+#
+# [roles]
+# dialogue_organizer = "small"
+# dialogue_reasoning = "reasoning"

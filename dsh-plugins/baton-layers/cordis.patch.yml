@@ -1,0 +1,8 @@
+# Local plugin layer for the DSH profile.
+# Installed profile patch replaces the whole config object per entry; this row
+# only needs configDir (defaults to $DSH_HOME/config/baton-layers).
+- insert:
+    - id: baton-layers
+      name: dsh-baton-layers
+      config:
+        configDir: !!js dshPath('config', 'baton-layers')

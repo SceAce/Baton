@@ -1,0 +1,17 @@
+# Baton 工具层配置（放在 $DSH_HOME/config/baton-layers/tools.toml）
+# 只移植 Linux 本地工具：scope=remote / ssh_host / MCP server 会被忽略或判为非法。
+
+[settings]
+disabled_builtins = []
+
+[cli_tools.checksec]
+title = "Checksec 检查"
+description = "检查 ELF 二进制保护机制"
+scope = "local"
+# 请按本机实际路径修改（只注册真实存在的工具；本插件不会自动探测 PATH）
+path = "/usr/bin/checksec"
+args_template = "--file={filename} --output={format}"
+timeout_secs = 30
+requires_materials = true
+enabled = true
+tags = ["binary", "pwn"]

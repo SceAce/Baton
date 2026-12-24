@@ -21,3 +21,7 @@ __pycache__/
 /data/knowledge/fp_test.jsonl
 /data/knowledge/fp_eval_external.jsonl
 /data/knowledge/fp_dataset_meta.json
+
+# WP 采集产出（临时研究数据，不入库）
+/scrape/
+/data/knowledge/ctf_kb.jsonl.pre-wp.bak
