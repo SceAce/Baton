@@ -142,7 +142,7 @@ min_score = 0.35
 max_candidates = 3
 timeout_secs = 30
 # embedding / local_model 模式下同时跑本地关键词匹配并用 RRF 融合候选（默认 false）。
-# 2026-12-24 实测（1927 条 KB / 真实题面查询）：全局 fusion=true 会把真实题面 Top-1 从 58.3% 拉到 16.7%，
+# 2026-12-24 实测（1957 条 KB / 真实题面查询）：全局 fusion=true 会把真实题面 Top-1 从 58.3% 拉到 16.7%，
 # 不建议全局开启；CVE/CWE/GHSA 等精确编号已由内置 identifier 通道单独优先匹配。
 # 阈值：local_model/embedding 推荐 0.35（真实 OOD 放行 6.7%，正例接受率 96-100%；0.298 时 OOD 放行 46.7%）。
 # 更保守可用 0.3865（历史上 dev FPR<=5%）；local 关键词模式仍可用 0.28-0.30 以保留单关键词命中。

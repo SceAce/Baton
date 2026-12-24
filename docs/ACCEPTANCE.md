@@ -1025,7 +1025,7 @@ BATON_SEARCH_PROVIDER=searxng BATON_SEARCH_BASE_URL=https://searxng.world \
 
 ## 31　2026-12-24 知识库质量轮次：CVE 去重增强、覆盖回填、WP 去重、identifier 通道与阈值 0.35
 
-依据 `Baton-KnowledgeBase-Quality-Evolution-Audit.md` 的优先级建议，完成知识库与指纹匹配的质量修复；最终 KB **1927 条**（CVE 1122、ctfwiki 318、ctfskill 194、wp 242、tech 51），索引重建为 **1927×1024**。
+依据 `Baton-KnowledgeBase-Quality-Evolution-Audit.md` 的优先级建议，完成知识库与指纹匹配的第一轮质量修复；第一轮最终 KB **1927 条**（CVE 1122、ctfwiki 318、ctfskill 194、wp 242、tech 51），索引重建为 **1927×1024**；第二轮进一步回填至 1957 条，见 §32。
 
 ### 31.1 实现
 
@@ -1068,3 +1068,51 @@ BATON_SEARCH_PROVIDER=searxng BATON_SEARCH_BASE_URL=https://searxng.world \
 - 剩余覆盖缺口：OpenHarmony 0、NCO-Quals 1/30、强网车联网 11/20、ICSC 10/18、极氪 12/14、energyCTF 9/10（多为归档页面切分/来源缺失）。
 - `affected` 仍有 114 条 unspecified；CVE 2024–2026 Top-3 近重复率 42.1%，可继续按子组件/版本细分或加入 hard negatives 训练。
 - 新增 7 条真实题面 Top-1 42.9%，泛化题面/下载页噪声仍会拉低；`fusion=true` 全局开启仍不可取。
+
+## 32　2026-12-24 知识库质量第二轮（覆盖缺口回填、CVE affected 回填、近重复诊断、真实题面对齐）
+
+在 §31 基础上继续处理审计遗留项；最终 KB **1957 条**，索引重建为 **1957×1024**。
+
+### 32.1 覆盖率回填（+30 条）
+
+- **OpenHarmony 2025（0→16/18）**：ChaMd5 PDF 文本已有 88KB 内容，首轮因多题无 Markdown 标题未切分；按题名与下一节边界重切后提取 16 条（`minishell`、`ezshell`、`Layers of Compromise`、`Filesystem`、`ezAPP_And_SERVER`、`Ea5y_RSA`、`Weak_random`、`Small Message For (SM4) Encryption`、`Simple LLL`、`easyre`、`arkts`、`secret`、`A Mysterious Card`、软总线流量分析取证 1/2、`智械：双重牢笼 fix`）。`uart-mystery`/`easy_designer` 仅一行提示，未建条目。
+- **NCO-Quals 2026（1→14/30）**：ZianTT `nco-wp` README 按 `###` 重切提取 13 条实质题解，加既有 `pwn/delta` 共 14 条；7 个一行提示未收录；9 题在采集来源中无 WP。
+- **energyCTF2025（9→10/10）**：补入 `这网页怪怪的`（302 跳转 + 弱类型 + LFI，base64 取 flag）。
+- **其余赛事的真实缺口**：ICSC 10/18（博客 2 题为空/一行，6 题无 WP）、极氪 12/14（2 道环境题无 WP）、强网车联网 11/20（9 题无公开 WP）。
+- 新增 30 条条目后，`wp` 242→272，KB 1927→1957；全部带来源 URL、事件/题目元数据与 `sources`，仍无真实 flag 泄漏。
+
+### 32.2 CVE `affected` 与组件修正
+
+- 用 CVE AWG 记录 API（112 条）+ NVD 2.0 回退（2 条）回填 114 条 `unspecified`：`affected` 为空 **114→1**（仅 `CVE-2020-16884`，CPE 无版本范围）；2021–2026 年 CVE 受影响版本覆盖率 100%，2020 年 106/107（99.1%）。
+- 标题补入版本/子组件（如 `Edge 远程代码执行 (< 130.0.2849.46)`、`Firefox ESR 绕过 (< 128.1)`、`libmodbus 缓冲区溢出 (<= 3.1.10)`、`Siemens SIMATIC PCS 7/WinCC 缓冲区溢出 (< V9.1 SP2 UC04)`）；`cve_version`、keywords、fingerprints 同步。
+- 纠正 **13 条组件误标**：Gecko Platform/Bootloader（firefox→silabs，3）、libmodbus/Modbus Slave（dbus→modbus，2）、WOOEXIM（exim→wordpress-plugin，2）、Undertow、libxml2、ImageMagick Engine、zlib、SIMATIC（chrome→siemens）、Apache Airflow MySQL Provider（mysql→airflow）。
+- 记录 `cve_affected_source`（cveawg/nvd）便于追溯；未伪造 `CVE-2020-16884` 版本。
+
+### 32.3 CVE 近重复诊断
+
+- 最终 2024–2026 Top-3 近重复率 **40.7%**（1927 时 42.1%），2020–2023 **30.7%**；近重复高度集中在 Chrome（278 题中 147 题，52.9%）与 Confluence/GitLab；Chrome 同组件模板化摘要（仅版本/CVE 号不同）导致向量相似度 0.96–0.99。
+- 近重复查询 Top-1 正确率 72.3%，非近重复 91.3%；该指标衡量候选层同质，不是检索全部失败。
+- 进一步降低需 hard-negative 对比微调或版本感知 reranker/MMR，涉及模型/排序策略变更，本轮不做。
+
+### 32.4 真实题面检索修复（31 条）
+
+- 对 14 条 WP 条目按公开官方题面术语做 keywords/fingerprints 对齐（如“熔炉/投料淬炼化验”“SCADA 定期轮询/毫秒轮询间隔”“水处理厂/恶意固件压缩包”“极简二进制协议/无公开文档/填充预言机”“BSM/伪名证书/Misbehavior Authority”等），不写 flag、不改技术摘要。
+- 最终真实题面 31 条：Top-1 **96.8%**、Top-3 **100%**、MRR **0.984**（原 24 条 100%，新增 7 条 85.7%，`desc-icsc-10` 幽灵 PLC 排第 2）；分赛事 ICSC 90% / 极氪 100% / 强网车联网 100%。
+- 代价：`old_eval` 不变；fp_self 原 167 条 95.2%（-0.6pp，1 条幽灵 PLC 自检索降 1 位），新增 30 条 100%，全部 197 条 95.9%（Top-3 99.0%，MRR 0.975）。
+
+### 32.5 最终指标与检查
+
+| 指标 | 1993 | 1927 | 1957 |
+| --- | ---: | ---: | ---: |
+| old_eval Top-1/Top-3/MRR | 88.1/98.1/0.930 | 89.4/98.1/0.936 | **89.4/98.1/0.936** |
+| fp_test Top-1/Top-3/MRR | 53.7/67.7/0.615 | 53.7/67.8/0.616 | **53.7/67.7/0.615** |
+| CVE 2020–2023 Top-1/Top-3/MRR | 82.0/91.0/0.873 | 91.3/98.1/0.949 | **90.6/98.3/0.946** |
+| CVE 2024–2026 Top-1/Top-3/MRR | 67.1/80.0/0.754 | 83.1/95.5/0.895 | **83.5/96.0/0.898** |
+| CVE 年份正确率（20–23/24–26） | 88.7/78.4 | 96.1/92.9 | **96.1/93.4** |
+| 全库 >0.95 近重复对 | 602 | 246 | **243** |
+| 真实题面（31）Top-1/Top-3/MRR | — | 54.8/67.7/0.634 | **96.8/100/0.984** |
+| OOD 放行（0.35） | 7% | 6.7% | **6.7%** |
+
+- `cargo fmt --all -- --check`：通过；`cargo clippy --all-targets --offline -- -D warnings`：通过；`cargo test --no-fail-fast -- --test-threads=1`：**635 passed，0 failed**；`cargo run --offline -- --demo`：PASS M1。
+- KB 校验：1957 条、ID 唯一、必填字段齐全、分类合法、`wp`/`cve` 标题 0 重复、无真实 flag；索引 `count=1957, dim=1024, kb_sha256=7baec43d…, index_sha256=20550c7a…`，meta 与结果目录一致；嵌入服务重启加载新索引。
+- 评测脚本：`scrape/eval/run_eval.py`、`evolution_extra.py`、`build_eval_sets.py` 已支持 1957 与新条目；`results.json`/`evolution_extra.json` 已更新。

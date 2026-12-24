@@ -1,25 +1,25 @@
 {
  "schema_version": 1,
- "generated_at": "2026-12-24T11:07:07Z",
+ "generated_at": "2026-12-24T12:45:46Z",
  "kb_file": "ctf_kb.jsonl",
  "kb_path_repo_relative": "data/knowledge/ctf_kb.jsonl",
- "total_entries": 1927,
+ "total_entries": 1957,
  "by_category": {
-  "ai-ml": 12,
+  "ai-ml": 13,
   "android": 18,
   "blockchain": 22,
-  "crypto": 130,
-  "forensics": 58,
-  "misc": 259,
+  "crypto": 138,
+  "forensics": 63,
+  "misc": 260,
   "osint": 6,
-  "pwn": 1126,
-  "reverse": 110,
-  "web": 186
+  "pwn": 1130,
+  "reverse": 117,
+  "web": 190
  },
  "by_category_detail": {
   "ai-ml": {
-   "total": 12,
-   "local-qwen4": 12,
+   "total": 13,
+   "local-qwen4": 13,
    "script": 0
   },
   "android": {
@@ -33,18 +33,18 @@
    "script": 11
   },
   "crypto": {
-   "total": 130,
-   "local-qwen4": 80,
+   "total": 138,
+   "local-qwen4": 88,
    "script": 50
   },
   "forensics": {
-   "total": 58,
-   "local-qwen4": 43,
+   "total": 63,
+   "local-qwen4": 48,
    "script": 15
   },
   "misc": {
-   "total": 259,
-   "local-qwen4": 93,
+   "total": 260,
+   "local-qwen4": 94,
    "script": 166
   },
   "osint": {
@@ -53,23 +53,23 @@
    "script": 1
   },
   "pwn": {
-   "total": 1126,
-   "local-qwen4": 113,
+   "total": 1130,
+   "local-qwen4": 117,
    "script": 1013
   },
   "reverse": {
-   "total": 110,
-   "local-qwen4": 70,
+   "total": 117,
+   "local-qwen4": 77,
    "script": 40
   },
   "web": {
-   "total": 186,
-   "local-qwen4": 71,
+   "total": 190,
+   "local-qwen4": 75,
    "script": 115
   }
  },
  "by_language": {
-  "zh": 1731,
+  "zh": 1761,
   "en": 196
  },
  "by_source_repo": {
@@ -91,16 +91,16 @@
   "MIT": 194
  },
  "generated_by": {
-  "local-qwen4": 509,
+  "local-qwen4": 539,
   "script": 1418
  },
- "model_coverage_pct": 26.4,
+ "model_coverage_pct": 27.5,
  "quality": {
-  "avg_keywords": 13.35,
-  "unique_keywords": 14640,
-  "entries_with_commands": 598,
-  "avg_sources": 4.01,
-  "entries_with_fingerprints": 1927
+  "avg_keywords": 13.58,
+  "unique_keywords": 15246,
+  "entries_with_commands": 628,
+  "avg_sources": 3.97,
+  "entries_with_fingerprints": 1957
  },
  "coverage": {
   "ctf_wiki": {
@@ -872,7 +872,7 @@
  "by_namespace": {
   "ctfwiki": 318,
   "ctfskill": 194,
-  "wp": 242,
+  "wp": 272,
   "cve": 1122,
   "tech": 51
  },
@@ -891,45 +891,52 @@
   "2026": 120
  },
  "cve_by_component": {
-  "chrome": 579,
-  "firefox": 110,
+  "chrome": 578,
+  "firefox": 107,
   "webkit": 61,
   "gitlab": 60,
   "linux-kernel": 55,
   "redis": 31,
-  "media": 29,
+  "media": 27,
   "k8s": 24,
+  "wordpress-plugin": 19,
   "apache": 18,
   "edge": 17,
-  "wordpress-plugin": 16,
   "confluence": 14,
   "nginx": 12,
   "openssl": 11,
   "spring": 8,
   "log4j": 7,
-  "dbus": 6,
   "tomcat": 5,
   "cups": 5,
-  "exim": 5,
   "mongodb": 4,
-  "mysql": 4,
+  "dbus": 4,
   "jira": 4,
   "gitea": 4,
   "openssh": 3,
+  "mysql": 3,
   "solr": 3,
   "glibc": 3,
-  "jboss": 3,
+  "exim": 3,
+  "silabs": 3,
   "dns": 3,
   "postgresql": 3,
   "sudo": 2,
   "jenkins": 2,
   "systemd": 2,
+  "modbus": 2,
   "java-middleware": 2,
   "polkit": 1,
   "chrome-extension": 1,
   "haproxy": 1,
+  "undertow": 1,
+  "libxml2": 1,
+  "jboss": 1,
   "github": 1,
+  "zlib": 1,
   "zoom": 1,
+  "siemens": 1,
+  "airflow": 1,
   "samba": 1,
   "weblogic": 1
  },
@@ -949,5 +956,40 @@
  },
  "coverage_notes": {
   "aggregated_by": "2026-12-24 quality round; see Baton-KnowledgeBase-Quality-Evolution-Audit.md"
+ },
+ "cve_affected_backfill": {
+  "before_unspecified": 114,
+  "after_unspecified": 1,
+  "remaining": [
+   "CVE-2020-16884"
+  ],
+  "component_corrected": 13,
+  "source": "CVE AWG + NVD fallback"
+ },
+ "coverage_round2": {
+  "2025-OpenHarmonyCTF": {
+   "entries": 16,
+   "note": "ChaMd5 PDF 18 challenges; 16 extracted, 2 one-line skipped"
+  },
+  "2026-NCO-Quals": {
+   "entries": 14,
+   "note": "delta pwn existing + 13 substantive from ZianTT multi page; 7 one-line skipped; 9 no public WP"
+  },
+  "energyCTF2025": {
+   "entries": 10,
+   "note": "10/10 after adding 这网页怪怪的 LFI entry"
+  },
+  "2026-ICSC-ICS-Champ": {
+   "entries": 10,
+   "note": "10 meaningful of 18; 2 one-line/empty in blog; 6 no public WP"
+  },
+  "2026-Zeekr-Cybersecurity-Quals": {
+   "entries": 12,
+   "note": "official challenges covered incl PnC; 2 env challenges have no WP; repo also has methodology entries"
+  },
+  "2026-qwbhy-iov-security": {
+   "entries": 11,
+   "note": "11/20 in notes archive; 9 no public WP"
+  }
  }
 }
