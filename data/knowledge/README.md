@@ -6,14 +6,19 @@
 
 ## 概览
 
-- **条目总数**：512
-- **来源**：CTF-Wiki/CTF-Wiki（318 条，中文为主） + ljagiello/ctf-skills（194 条，英文技能/参考）
-- **生成方式**：本地 Qwen4 摘要增强 **216** 条（42.2%）；确定性脚本抽取 **296** 条
-- **类别覆盖**：`pwn`, `web`, `reverse`, `crypto`, `misc`, `forensics`, `osint`, `blockchain`, `ai-ml`, `android`
-- **语言**：`en`=196, `zh`=316
-- **模型目标**：216 条入选模型增强（CTF-Wiki 126、ctf-skills 90）；其中 10 条最长高价值长文使用 map-reduce 分块摘要
+- **条目总数**：1993
+- **命名空间**：`ctfwiki:` 318、`ctfskill:` 194、`wp:` 308、`cve:` 1122、`tech:` 51
+- **来源**：CTF-Wiki（318）、ljagiello/ctf-skills（194）、赛事 writeup 提炼（308，含 2025/2026 大赛与工控/车联网专项）、CVE 条目（1122，trickest/NVD + 经典手工条目）、工控/车联网通用技术资料（51）
+- **生成方式**：本地 Qwen4 摘要增强 **575** 条；确定性脚本抽取 **1418** 条
+- **类别覆盖**：`pwn` 1161、`web` 202、`crypto` 140、`reverse` 115、`misc` 260、`forensics` 56、`android` 18、`blockchain` 22、`ai-ml` 13、`osint` 6
+- **语言**：`zh` 1797、`en` 196
+- **关键词**：平均每条 12.53 个，去重 14239 个；662 条带 `commands`
+- **CVE 年份**：2020 107、2021 171、2022 214、2023 196、2024 217、2025 88、2026 120，另有 2014–2019 经典条目 9 条
+- **工控/车联网技术资料**：`tech:` 51 条（iov 32、ics 19），覆盖 Modbus/S7comm/DNP3/IEC 104/OPC UA、CAN/UDS/DoIP/SecOC/V2X/OTA/ADAS
 - **评测集**：`eval_queries.jsonl`（160 条，详见下文）
 - **数据文件**：`ctf_kb.jsonl`（UTF-8 JSONL）、`kb_stats.json`、`sources_lock.json`、`eval_queries.jsonl`、`README.md`
+
+> 说明：本文件最初由 `scripts/knowledge/build_kb.py` 生成；2026-12-24 的 WP / CVE / 工控车联网扩充由 `scrape/` 下的采集与合并脚本完成（`scrape/` 为本地研究数据，不入库），上表统计已同步更新。原始 CTF-Wiki / ctf-skills 来源与许可证信息保持不变。
 
 ## 来源与版本锁定
 
