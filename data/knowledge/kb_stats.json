@@ -1,25 +1,25 @@
 {
  "schema_version": 1,
- "generated_at": "2026-12-24T07:55:05Z",
+ "generated_at": "2026-12-24T11:07:07Z",
  "kb_file": "ctf_kb.jsonl",
  "kb_path_repo_relative": "data/knowledge/ctf_kb.jsonl",
- "total_entries": 1993,
+ "total_entries": 1927,
  "by_category": {
-  "ai-ml": 13,
+  "ai-ml": 12,
   "android": 18,
   "blockchain": 22,
-  "crypto": 140,
-  "forensics": 56,
-  "misc": 260,
+  "crypto": 130,
+  "forensics": 58,
+  "misc": 259,
   "osint": 6,
-  "pwn": 1161,
-  "reverse": 115,
-  "web": 202
+  "pwn": 1126,
+  "reverse": 110,
+  "web": 186
  },
  "by_category_detail": {
   "ai-ml": {
-   "total": 13,
-   "local-qwen4": 13,
+   "total": 12,
+   "local-qwen4": 12,
    "script": 0
   },
   "android": {
@@ -33,43 +33,43 @@
    "script": 11
   },
   "crypto": {
-   "total": 140,
-   "local-qwen4": 90,
+   "total": 130,
+   "local-qwen4": 80,
    "script": 50
   },
   "forensics": {
-   "total": 56,
-   "local-qwen4": 41,
+   "total": 58,
+   "local-qwen4": 43,
    "script": 15
   },
   "misc": {
-   "total": 260,
-   "local-qwen4": 94,
+   "total": 259,
+   "local-qwen4": 93,
    "script": 166
-  },
-  "pwn": {
-   "total": 1161,
-   "local-qwen4": 148,
-   "script": 1013
-  },
-  "reverse": {
-   "total": 115,
-   "local-qwen4": 75,
-   "script": 40
-  },
-  "web": {
-   "total": 202,
-   "local-qwen4": 87,
-   "script": 115
   },
   "osint": {
    "total": 6,
    "local-qwen4": 5,
    "script": 1
+  },
+  "pwn": {
+   "total": 1126,
+   "local-qwen4": 113,
+   "script": 1013
+  },
+  "reverse": {
+   "total": 110,
+   "local-qwen4": 70,
+   "script": 40
+  },
+  "web": {
+   "total": 186,
+   "local-qwen4": 71,
+   "script": 115
   }
  },
  "by_language": {
-  "zh": 1797,
+  "zh": 1731,
   "en": 196
  },
  "by_source_repo": {
@@ -91,16 +91,16 @@
   "MIT": 194
  },
  "generated_by": {
-  "local-qwen4": 575,
+  "local-qwen4": 509,
   "script": 1418
  },
- "model_coverage_pct": 42.2,
+ "model_coverage_pct": 26.4,
  "quality": {
-  "avg_keywords": 12.53,
-  "unique_keywords": 14239,
-  "entries_with_commands": 662,
-  "avg_sources": 3.87,
-  "entries_with_fingerprints": 1993
+  "avg_keywords": 13.35,
+  "unique_keywords": 14640,
+  "entries_with_commands": 598,
+  "avg_sources": 4.01,
+  "entries_with_fingerprints": 1927
  },
  "coverage": {
   "ctf_wiki": {
@@ -872,7 +872,7 @@
  "by_namespace": {
   "ctfwiki": 318,
   "ctfskill": 194,
-  "wp": 308,
+  "wp": 242,
   "cve": 1122,
   "tech": 51
  },
@@ -891,7 +891,7 @@
   "2026": 120
  },
  "cve_by_component": {
-  "chrome": 598,
+  "chrome": 579,
   "firefox": 110,
   "webkit": 61,
   "gitlab": 60,
@@ -900,7 +900,8 @@
   "media": 29,
   "k8s": 24,
   "apache": 18,
-  "pam": 18,
+  "edge": 17,
+  "wordpress-plugin": 16,
   "confluence": 14,
   "nginx": 12,
   "openssl": 11,
@@ -923,14 +924,30 @@
   "sudo": 2,
   "jenkins": 2,
   "systemd": 2,
+  "java-middleware": 2,
   "polkit": 1,
+  "chrome-extension": 1,
   "haproxy": 1,
   "github": 1,
+  "zoom": 1,
   "samba": 1,
   "weblogic": 1
  },
  "tech_by_topic": {
   "iov": 32,
   "ics": 19
+ },
+ "cve_title_uniqueness": {
+  "distinct_titles": 1122,
+  "total": 1122
+ },
+ "wp_dedup": {
+  "qwbs10_entries_before": 118,
+  "qwbs10_entries_after": 38,
+  "removed": 80,
+  "note": "merge by normalized wp_challenge / id name; keeps richest entry and merges keywords, fingerprints, highlights, commands, sources, tags"
+ },
+ "coverage_notes": {
+  "aggregated_by": "2026-12-24 quality round; see Baton-KnowledgeBase-Quality-Evolution-Audit.md"
  }
 }

@@ -49,7 +49,7 @@ pub(super) struct KbEntry {
     pub keywords: Vec<String>,
     pub excerpt: String,
     /// Lowercased, underscore/whitespace-normalized keywords used for matching.
-    normalized_keywords: Vec<String>,
+    pub(super) normalized_keywords: Vec<String>,
     /// Fixed release identity from `kb_meta` (validated by the loader).
     pub identity: Option<crate::types::KbReferenceIdentity>,
 }

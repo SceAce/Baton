@@ -1022,3 +1022,49 @@ BATON_SEARCH_PROVIDER=searxng BATON_SEARCH_BASE_URL=https://searxng.world \
 - `kb_reference_audit.cited` 改为 knowledge_evidence 与结论引用中、且存在于本题目 `kb_references` 的 ref_id 去重并集，不再用 `max` 低估或计入无效引用。
 - `release_tool.py` 每次 `activate`（含回退）都追加审计动作，修正回退到旧 release 时不记录新激活动作的问题。
 - 复核确认：全量 630 Rust 测试、8 项 Python 发布工具测试、fmt/clippy/demo/JS 检查均通过。
+
+## 31　2026-12-24 知识库质量轮次：CVE 去重增强、覆盖回填、WP 去重、identifier 通道与阈值 0.35
+
+依据 `Baton-KnowledgeBase-Quality-Evolution-Audit.md` 的优先级建议，完成知识库与指纹匹配的质量修复；最终 KB **1927 条**（CVE 1122、ctfwiki 318、ctfskill 194、wp 242、tech 51），索引重建为 **1927×1024**。
+
+### 31.1 实现
+
+- **CVE 标题/版本/子组件增强**（`scrape/cve_enrich.py`）
+  - 1122 条 CVE 标题全部唯一（原仅 238 个标题，`Chrome/V8 UAF` 等 367 条重名），标题/首个 fingerprint 写入子组件与版本，新增 `cve_subcomponent` / `cve_version`；`affected=unspecified` 386→114；修复 PAM 误收 WordPress/Java、Chrome 误收 Edge/Zoom/插件；keywords/fingerprints 同步增强。
+- **覆盖率回填**（`scrape/round2/extract_coverage.py`，+14 条 WP）
+  - ICSC 5→10、energyCTF 2→9、极氪 10→12（含 archive 页面覆盖核算）；`这网页怪怪的` 页面仅 473 字且与题面无关，跳过并记录。
+- **上一轮 WP 重复清理**（`scrape/round2/dedup_wp.py`）
+  - 强网杯 2026（`wp:2026-qwbs10-quals-*`）被 4 个 writeup 仓库重复收录 118 条，按归一化 `wp_challenge`/题目名聚成 38 道题；保留信息量最大条目并合并 keywords/fingerprints/highlights/commands/sources/tags（`merged_from` 记录被合并 ID），删除 80 条；KB 2007→1927（wp 322→242）。
+  - ICSC PLC 网关 AES-CTR 条目对齐官方题面术语（PLC 网关/水处理厂/遥测上报/状态查询/维护模式/协议源码/客户端示例）。
+- **标识符精确匹配通道**（`src/fingerprint/identifier.rs`）
+  - 识别 `CVE-\d{4}-\d{4,}`、`CWE-\d+`、`GHSA-...`，在 `match_material` 与 `match_text` 中对 KB 做精确词法匹配并置顶（`identifier:<ID>`，保留原语义候选去重截断；失败/未配置状态不改写），不依赖全局 `fusion=true`。
+  - 仅当查询含合法标识符时触发；普通查询行为不变（`backend` 不带 `identifier+` 前缀）。`KbEntry.normalized_keywords` 仅放宽为 `pub(super)` 供单测复用。
+- **阈值 0.35**：`FingerprintConfig::default().min_score`、env fallback（`src/config.rs` 两处）、`baton.example.toml`、`scripts/fingerprint/README.md` 与运行时 `~/.config/baton/config.toml` 由 0.298/0.28 统一为 0.35。
+- **评测集修正**：CTF-Archives Zeekr 页面误把 ROM Mosaic 的 Hint 粘到 Delta Forge 题面；`scrape/eval/desc/zeekr_items.json` 移除该错误 Hint，其余 30 条题面不动。`run_eval.py`/`evolution_extra.py` 增加 2007/1927 快照。
+- **索引**：`data/knowledge/embeddings.jsonl`、`embeddings.meta.json`、`scripts/fingerprint/results/index_meta.json` 重建/同步（count 1927、dim 1024、kb_sha256 `8d95bd8e…`）；嵌入服务重启加载新索引。
+- **文档/统计**：`data/knowledge/README.md`、`data/knowledge/kb_stats.json` 更新至 1927 条并记录 `wp_dedup`；审计报告 `Baton-KnowledgeBase-Quality-Evolution-Audit.md` 追加第八节（实测指标与限制）。`.gitignore` 增加 `/.cargo-home`。
+
+### 31.2 验证结果
+
+- 指纹检索（1927 最终快照 vs 1993 基线）：
+  - `old_eval` Top-1/Top-3/MRR：88.1%/98.1%/0.930 → **89.4%/98.1%/0.936**；
+  - `fp_test`（1324 正）：53.7%/67.7%/0.615 → **53.7%/67.8%/0.616**；
+  - CVE 2020–2023 Top-1/Top-3/MRR：82.0%/91.0%/0.873 → **91.3%/98.1%/0.949**（年份正确率 88.7%→96.1%）；
+  - CVE 2024–2026 Top-1/Top-3/MRR：67.1%/80.0%/0.754 → **83.1%/95.5%/0.895**（年份正确率 78.4%→92.9%）；
+  - 精确 `CVE-xxxx-xxxx` 查询：纯向量 26.3%，identifier 通道 1122/1122 精确置顶；
+  - 真实题面 24 条：58.3%/70.8%/0.660，与基线持平；全部 31 条（含 7 条新回填）54.8%/67.7%/0.634；
+  - 负例：OOD（>0.35）放行 6.7%、模糊短查询 100%；全库 >0.95 近重复对 602→246；
+  - 自检索（167 条）：95.8%/98.8%/0.974；原 153 条 95.4%/98.7%/0.972 与基线持平。
+- 代码检查：
+  - `cargo fmt --all -- --check`：通过；
+  - `cargo clippy --all-targets --offline -- -D warnings`：通过；
+  - `cargo test --lib`：**468 passed**；
+  - `cargo test --no-fail-fast -- --test-threads=1`：**635 passed，0 failed**（43 targets，日志 `scrape/round2/cargo_test_full2.log`）；
+  - `cargo run --offline -- --demo`：PASS M1。
+- 数据检查：KB JSONL 1927 条必填字段/ID 唯一/控制字符/标题重复校验通过；CVE/CWE 编号 keywords 1122/1122；索引 meta 哈希与当前 KB/索引一致。
+
+### 31.3 已知边界
+
+- 剩余覆盖缺口：OpenHarmony 0、NCO-Quals 1/30、强网车联网 11/20、ICSC 10/18、极氪 12/14、energyCTF 9/10（多为归档页面切分/来源缺失）。
+- `affected` 仍有 114 条 unspecified；CVE 2024–2026 Top-3 近重复率 42.1%，可继续按子组件/版本细分或加入 hard negatives 训练。
+- 新增 7 条真实题面 Top-1 42.9%，泛化题面/下载页噪声仍会拉低；`fusion=true` 全局开启仍不可取。

@@ -20,6 +20,7 @@
 
 mod embedding;
 mod fusion;
+mod identifier;
 mod local;
 mod local_model;
 mod release;
@@ -485,6 +486,19 @@ impl FingerprintService {
         result.backend = backend;
         if let Some(Ok(entries)) = loaded_kb.as_ref() {
             apply_material_fusion(&config, entries, input, &mut result);
+            let identifier_query = match config.mode {
+                FingerprintMode::LocalModel => {
+                    local_model::build_local_model_query_text(input, policy)
+                }
+                _ => embedding::build_query_text(input, policy),
+            };
+            identifier::apply_identifier_match(
+                entries,
+                &identifier_query,
+                &mut result,
+                config.max_candidates,
+                Some(input.material_id.as_str()),
+            );
         }
         result.duration_ms = started.elapsed().as_millis() as u64;
         result
@@ -595,6 +609,13 @@ impl FingerprintService {
         result.backend = backend;
         if let Some(Ok(entries)) = loaded_kb.as_ref() {
             apply_text_fusion(&config, entries, text, &mut result);
+            identifier::apply_identifier_match(
+                entries,
+                text,
+                &mut result,
+                config.max_candidates,
+                None,
+            );
         }
         result.duration_ms = started.elapsed().as_millis() as u64;
         result

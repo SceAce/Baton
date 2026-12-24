@@ -6,19 +6,19 @@
 
 ## 概览
 
-- **条目总数**：1993
-- **命名空间**：`ctfwiki:` 318、`ctfskill:` 194、`wp:` 308、`cve:` 1122、`tech:` 51
-- **来源**：CTF-Wiki（318）、ljagiello/ctf-skills（194）、赛事 writeup 提炼（308，含 2025/2026 大赛与工控/车联网专项）、CVE 条目（1122，trickest/NVD + 经典手工条目）、工控/车联网通用技术资料（51）
-- **生成方式**：本地 Qwen4 摘要增强 **575** 条；确定性脚本抽取 **1418** 条
-- **类别覆盖**：`pwn` 1161、`web` 202、`crypto` 140、`reverse` 115、`misc` 260、`forensics` 56、`android` 18、`blockchain` 22、`ai-ml` 13、`osint` 6
-- **语言**：`zh` 1797、`en` 196
-- **关键词**：平均每条 12.53 个，去重 14239 个；662 条带 `commands`
+- **条目总数**：1927
+- **命名空间**：`ctfwiki:` 318、`ctfskill:` 194、`wp:` 242、`cve:` 1122、`tech:` 51
+- **来源**：CTF-Wiki（318）、ljagiello/ctf-skills（194）、赛事 writeup 提炼（242，含 2025/2026 大赛与工控/车联网专项；已合并强网杯 2026 多来源重复题 118→38 条）、CVE 条目（1122，trickest/NVD + 经典手工条目）、工控/车联网通用技术资料（51）
+- **生成方式**：本地 Qwen4 摘要增强 **509** 条；确定性脚本抽取 **1418** 条
+- **类别覆盖**：`pwn` 1126、`web` 186、`crypto` 130、`reverse` 110、`misc` 259、`forensics` 58、`android` 18、`blockchain` 22、`ai-ml` 12、`osint` 6
+- **语言**：`zh` 1731、`en` 196
+- **关键词**：平均每条 13.35 个，去重 14640 个；598 条带 `commands`
 - **CVE 年份**：2020 107、2021 171、2022 214、2023 196、2024 217、2025 88、2026 120，另有 2014–2019 经典条目 9 条
 - **工控/车联网技术资料**：`tech:` 51 条（iov 32、ics 19），覆盖 Modbus/S7comm/DNP3/IEC 104/OPC UA、CAN/UDS/DoIP/SecOC/V2X/OTA/ADAS
 - **评测集**：`eval_queries.jsonl`（160 条，详见下文）
 - **数据文件**：`ctf_kb.jsonl`（UTF-8 JSONL）、`kb_stats.json`、`sources_lock.json`、`eval_queries.jsonl`、`README.md`
 
-> 说明：本文件最初由 `scripts/knowledge/build_kb.py` 生成；2026-12-24 的 WP / CVE / 工控车联网扩充由 `scrape/` 下的采集与合并脚本完成（`scrape/` 为本地研究数据，不入库），上表统计已同步更新。原始 CTF-Wiki / ctf-skills 来源与许可证信息保持不变。
+> 说明：本文件最初由 `scripts/knowledge/build_kb.py` 生成；2026-12-24 的 WP / CVE / 工控车联网扩充由 `scrape/` 下的采集与合并脚本完成（`scrape/` 为本地研究数据，不入库），上表统计已同步更新。CVE 标题已按子组件+版本增强（1122 条标题全部唯一），`affected` 为空的条目从 386 降至 114；强网杯 2026 多来源重复 writeup 已合并（118→38 条，保留信息量最大条目并合并 keywords/fingerprints/sources）。原始 CTF-Wiki / ctf-skills 来源与许可证信息保持不变。
 
 ## 来源与版本锁定
 
@@ -51,31 +51,31 @@
 ## 条目数量与类别统计
 
 | 类别 | 说明 | 条目数 | Qwen4 摘要 | 脚本抽取 |
-| --- | --- | --- | --- | --- |
-| `pwn` | 二进制利用 (Pwn) | 191 | 48 | 143 |
-| `web` | Web 安全 | 30 | 20 | 10 |
-| `reverse` | 逆向工程 (Reverse) | 78 | 38 | 40 |
-| `crypto` | 密码学 (Crypto) | 82 | 32 | 50 |
-| `misc` | 杂项 (Misc) | 46 | 27 | 19 |
-| `forensics` | 取证与隐写 (Forensics) | 36 | 21 | 15 |
-| `osint` | 开源情报 (OSINT) | 5 | 4 | 1 |
-| `blockchain` | 区块链与智能合约 | 21 | 10 | 11 |
-| `ai-ml` | AI / ML 安全 | 9 | 9 | 0 |
-| `android` | Android 逆向 | 14 | 7 | 7 |
+| --- | --- | ---: | ---: | ---: |
+| `pwn` | 二进制利用 (Pwn) | 1126 | 113 | 1013 |
+| `web` | Web 安全 | 186 | 71 | 115 |
+| `reverse` | 逆向工程 (Reverse) | 110 | 70 | 40 |
+| `crypto` | 密码学 (Crypto) | 130 | 80 | 50 |
+| `misc` | 杂项 (Misc) | 259 | 93 | 166 |
+| `forensics` | 取证与隐写 (Forensics) | 58 | 43 | 15 |
+| `osint` | 开源情报 (OSINT) | 6 | 5 | 1 |
+| `blockchain` | 区块链与智能合约 | 22 | 11 | 11 |
+| `ai-ml` | AI / ML 安全 | 12 | 12 | 0 |
+| `android` | Android 逆向 | 18 | 11 | 7 |
 
 | language | 条目数 |
 | --- | --- |
 | `en` | 196 |
-| `zh` | 316 |
+| `zh` | 1731 |
 
 | 来源仓库 | 条目数 | Qwen4 摘要 | 脚本抽取 | 许可证 |
 | --- | --- | --- | --- | --- |
 | `CTF-Wiki/CTF-Wiki` | 318 | 126 | 192 | CC-BY-NC-SA-4.0 |
 | `ljagiello/ctf-skills` | 194 | 90 | 104 | MIT |
 
-- 关键词：平均每条 22.37 个；共 7300 个去重关键词；307 条带 `commands`（工具/命令/语法提示）。
-- 来源列表 `sources` 平均每条 4.59 个（主站点/GitHub 源文件/锁定版本/仓库 + 文内参考链接）。
-- 生成方式统计：`generated_by=local-qwen4` 216 条，`generated_by=script` 296 条；模型目标回退 0 条（详见 `kb_stats.json`）。
+- 关键词（按 `kb_stats.json` 全库口径）：平均每条 13.35 个；共 14640 个去重关键词；598 条带 `commands`（工具/命令/语法提示）。
+- 来源列表 `sources` 平均每条 4.01 个（主站点/GitHub 源文件/锁定版本/仓库 + 文内参考链接）。
+- 生成方式统计（全库 1927 条）：`local-qwen4` 509 条、`script` 1418 条；原始 512 条基线中模型增强 216 条、脚本抽取 296 条，模型目标回退 0 条（详见 `kb_stats.json`）。
 
 ## 分类概述
 

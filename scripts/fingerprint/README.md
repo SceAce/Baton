@@ -76,7 +76,7 @@ embedding = "qwen-embed"
 mode = "local_model"
 kb_path = "data/knowledge/ctf_kb.jsonl"
 index_path = "data/knowledge/embeddings.jsonl"
-min_score = 0.28
+min_score = 0.35
 max_candidates = 3
 timeout_secs = 30
 ```
@@ -87,7 +87,7 @@ timeout_secs = 30
 
 - 基座：`Qwen/Qwen3-Embedding-0.6B`（Apache-2.0），LoRA r=8，80 optimizer steps，训练 80 步约 2109 s（CPU 10 线程），最终 step loss 0.5906 / acc 0.75。
 - 训练数据：6156 条 train 查询 / 358 个目标条目；dev 1326 + 28 负例，test 1324 + 28 负例；按目标条目切分，test 目标在训练中不可见。
-- 合并模型：`models/fingerprint/qwen3-embedding-0.6b-ctf`；索引：`data/knowledge/embeddings.jsonl`（512 条 × 1024 维，约 4.9 MB）。
+- 合并模型：`models/fingerprint/qwen3-embedding-0.6b-ctf`；索引：`data/knowledge/embeddings.jsonl`（**当前 1927 条 × 1024 维**，2026-12-24 重建；下表为 2026-12-20 原始 512 条基线评测）。
 - 测试集（test，1324 正例 + 28 负例）：
 
 | 方法 | Top-1 | Top-3 | MRR | 正例 top1 分数均值 |
@@ -99,6 +99,7 @@ timeout_secs = 30
 
 - 相对基座：Top-1 +19.3 个百分点，Top-3 +21.1，MRR +0.1913。
 - 外部 `eval_queries.jsonl`（160 条，本地 Qwen4 合成）：微调模型 Top-1 90.6% / Top-3 98.1% / MRR 0.9468，高于基座（81.2% / 91.9% / 0.8730）与关键词基线（69.4% / 81.9% / 0.7723）。
-- 阈值（dev 校准）：`min_score=0.298`（balanced，test 正例接受率 95.9%、负例拒识率 75.0%、OOD 拒识率 100.0%、返回候选精确率 57.2%）；更保守 `0.3865`（dev 负例误接受率 ≤5%，test 正例接受率 77.6%、负例拒识率 89.3%）。详细指标与按查询类型拆解见 `scripts/fingerprint/results/eval_report.md` 与 `eval_metrics.json`。
+- 阈值：2026-12-24 在 1927 条 KB 上重新验证，`local_model`/`embedding` 推荐 `min_score=0.35`（旧 160 条正例接受 100%、真实题面 96%、CVE 100%；真实 OOD 放行 6.7%，而 `0.298` 时 OOD 放行 46.7%）。历史 dev 校准值 `0.298`（balanced）/`0.3865`（FPR≤5%）仍可在旧 `eval_report.md` / `eval_metrics.json` 查阅。CVE/CWE/GHSA 精确编号由 identifier 通道优先返回。
 - 说明：合成 `weak_short`/`filename_only`/`magic_clue` 查询对纯语义嵌入仍困难；关键词基线在包含显式关键词的合成查询上较强。真实题目接入后建议用实际指纹日志复核阈值与命中质量。
+- 2026-12-24 质量轮次（1927 条）：CVE 标题/版本/子组件去重后，CVE 查询 Top-1 提升至 2020–2023 **91.3%**、2024–2026 **83.1%**；CVE/CWE/GHSA 精确编号由新增 `identifier` 通道精确置顶；强网杯 2026 多来源重复 WP 合并 118→38 条；详见 `Baton-KnowledgeBase-Quality-Evolution-Audit.md`。
 - 训练/评测产物位于本地 `models/fingerprint/` 与 `scripts/fingerprint/results/`；`data/knowledge/fp_*.jsonl` 由 KB 生成，已在 `.gitignore` 中忽略，可按上述命令复现。知识库来源与许可证见 `data/knowledge/README.md` 与 `docs/KNOWLEDGE_BASE.md`。

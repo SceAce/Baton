@@ -22,6 +22,9 @@ __pycache__/
 /data/knowledge/fp_eval_external.jsonl
 /data/knowledge/fp_dataset_meta.json
 
+# 离线 cargo 缓存（本地构建，不入库）
+/.cargo-home
+
 # WP 采集产出（临时研究数据，不入库）
 /scrape/
 /data/knowledge/ctf_kb.jsonl.pre-wp.bak

@@ -138,14 +138,16 @@ mode = "local"
 kb_path = "data/knowledge/ctf_kb.jsonl"
 # index_path = "data/knowledge/embeddings.jsonl"
 # model = "baton-ctf-qwen3-embedding-0.6b"
-min_score = 0.28
+min_score = 0.35
 max_candidates = 3
 timeout_secs = 30
-# embedding / local_model 模式下同时跑本地关键词匹配并用 RRF 融合候选（默认 false）
-# 真实 0.6B 模型评测（dev/test）：fusion = true + min_score = 0.3865 + 关键词通道门槛 0.6
-# 时 test Top-1/Top-3/MRR 为 77.5%/92.7%/0.854（单模型 55.6%/70.5%/0.643）；
-# 希望更高召回可降低 min_score（0.298 时 Top-1 68.2%、正例有候选率 96.8%，但负例接受率更高）。
-# fusion = true
+# embedding / local_model 模式下同时跑本地关键词匹配并用 RRF 融合候选（默认 false）。
+# 2026-12-24 实测（1927 条 KB / 真实题面查询）：全局 fusion=true 会把真实题面 Top-1 从 58.3% 拉到 16.7%，
+# 不建议全局开启；CVE/CWE/GHSA 等精确编号已由内置 identifier 通道单独优先匹配。
+# 阈值：local_model/embedding 推荐 0.35（真实 OOD 放行 6.7%，正例接受率 96-100%；0.298 时 OOD 放行 46.7%）。
+# 更保守可用 0.3865（历史上 dev FPR<=5%）；local 关键词模式仍可用 0.28-0.30 以保留单关键词命中。
+# min_score = 0.35
+# fusion = false
 # 显式允许把 KB 文本发送到外部 embedding 端点（embedding 模式必需；本地加载/发布策略不自动授予外发）
 # kb_share_allowed = false
 # KB V2 不可变发布包：可指向发布目录（含 CURRENT）或 manifest.json；发布目录内 kb.jsonl 与哈希必须匹配

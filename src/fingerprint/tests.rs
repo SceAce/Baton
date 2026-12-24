@@ -3480,3 +3480,78 @@ async fn local_model_rejects_index_meta_mismatch_before_network() {
         "index validation must fail before calling embedding service"
     );
 }
+
+// ---------------------------------------------------------------------------
+// Exact identifier channel (CVE / CWE / GHSA)
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn local_model_identifier_query_prefers_exact_cve_entry() {
+    let dir = TempDir::new().expect("tempdir");
+    let kb_path = write_kb(
+        &dir,
+        &[
+            kb_json(
+                "cve:CVE-2021-41773",
+                "Apache httpd 路径穿越",
+                "CVE-2021-41773：Apache httpd 2.4.49 路径穿越",
+                "https://example.invalid/a",
+                &["CVE-2021-41773", "Apache httpd", "路径穿越"],
+                "CVE-2021-41773",
+            ),
+            kb_json(
+                "cve:CVE-2021-42013",
+                "Apache httpd 路径穿越 bypass",
+                "CVE-2021-42013：Apache httpd 2.4.50 修复绕过",
+                "https://example.invalid/b",
+                &["CVE-2021-42013", "Apache httpd", "路径穿越"],
+                "CVE-2021-42013",
+            ),
+        ],
+    );
+    let index_path = write_index(
+        &dir,
+        &[
+            index_line("cve:CVE-2021-41773", "local-embed", &[0.6, 0.8, 0.0]),
+            index_line("cve:CVE-2021-42013", "local-embed", &[1.0, 0.0, 0.0]),
+        ],
+    );
+    // The embedding service ranks the WRONG CVE first; the identifier channel
+    // must put the exact CVE asked for at the top.
+    let server = MockServer::start(constant_vector_server(vec![1.0, 0.0, 0.0])).await;
+    let config = local_model_config(server.base_url(), kb_path, Some(index_path), "local-embed");
+    let service = FingerprintService::new(&config);
+
+    let result = service
+        .match_material(
+            &text_input(
+                "mat_cve",
+                "notes.txt",
+                b"CVE-2021-41773",
+                Some("CVE-2021-41773"),
+            ),
+            &SharePolicy::default(),
+        )
+        .await;
+    assert_eq!(result.status, ModuleStatus::Ok, "result: {result:?}");
+    assert_eq!(result.candidates[0].kb_id, "cve:CVE-2021-41773");
+    assert_eq!(result.candidates[0].score, 1.0);
+    assert!(result.candidates.iter().any(|c| c
+        .matched_fields
+        .iter()
+        .any(|f| f == "identifier:CVE-2021-41773")));
+    assert!(result.backend.starts_with("identifier+"));
+
+    // Text path works too, and a query without identifiers keeps normal order.
+    let text_result = service
+        .match_text("please look at CVE-2021-41773", &SharePolicy::default())
+        .await;
+    assert_eq!(text_result.status, ModuleStatus::Ok);
+    assert_eq!(text_result.candidates[0].kb_id, "cve:CVE-2021-41773");
+
+    let generic = service
+        .match_text("apache path traversal", &SharePolicy::default())
+        .await;
+    assert_eq!(generic.candidates[0].kb_id, "cve:CVE-2021-42013");
+    assert!(!generic.backend.starts_with("identifier+"));
+}
