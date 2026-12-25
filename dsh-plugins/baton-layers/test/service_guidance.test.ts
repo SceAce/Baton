@@ -114,6 +114,11 @@ test('guidance: text carries routing rules and honors the enable switch', () => 
   assert.ok(text.includes('baton_search'))
   assert.ok(text.includes('baton_tool_run'))
   assert.ok(text.includes('baton_kb_resolve_reference'))
+  // IDA GUI MCP needs a running IDA; the headless idalib tool is the fallback route.
+  assert.ok(text.includes('ida_headless'))
+  assert.ok(text.includes('mcp__ida-pro-mcp__*'))
+  assert.ok(text.includes('absolute paths'))
+  assert.ok(text.includes('Concrete trigger'))
   // The fingerprint layer is a standing, whole-solve capability, not one-shot intake.
   assert.ok(/standing capability|not a one-shot/i.test(text))
   assert.ok(text.includes('whole solve') || text.includes('stay available'))

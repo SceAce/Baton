@@ -2,6 +2,7 @@ import { statSync } from 'node:fs'
 import type { Context } from '@deepseek-ai/cordis'
 import { registerGuidance, type SystemPromptLike } from './guidance.ts'
 import { detectCandidatesInText } from './observer.ts'
+import { FingerprintAutoCache, buildSituationDigest } from './fingerprint/auto.ts'
 import { resolveReference } from './fingerprint/release.ts'
 import { registerPanelRoutes } from './panel.ts'
 import { defaultSharePolicy, makeSharePolicy } from './privacy.ts'
@@ -197,6 +198,11 @@ export function apply(ctx: Context, rawConfig: BatonLayersConfig = {}): void {
   const configDir = optionalString(asRecord(rawConfig).configDir)
   const holder: RuntimeHolder = createRuntimeHolder(configDir)
   const rt = () => holder.runtime
+  const autoFp = new FingerprintAutoCache({
+    match: digest => rt().fingerprint.matchText(digest, defaultSharePolicy()),
+  })
+  const autoSeeds = new Map<string, { goal: string; observations: string[]; hypothesis: string }>()
+  const autoToolNames = new Map<string, string>()
 
   // Stop a panel-started embedding process when the plugin unloads; otherwise
   // the Python model (about 1 GB of RAM) would outlive the profile that owns it.
@@ -251,6 +257,67 @@ export function apply(ctx: Context, rawConfig: BatonLayersConfig = {}): void {
     }
   } catch {
     // tools/result hook unavailable in this composition; observer still works via panel API.
+  }
+
+  // Auto-fingerprint cache: derive a per-session situation digest from the
+  // durable session event feed. A 30s ticker only pre-warms the cache for a
+  // digest that changed; nothing is pushed into the conversation. The cache
+  // is read only by baton_fingerprint_peek (see below).
+  try {
+    const onFn = (ctx as unknown as { on?: (event: string, listener: (...args: unknown[]) => unknown) => unknown }).on
+    if (typeof onFn === 'function') {
+      onFn.call(ctx, 'session/event', (session: unknown, rawEvent: unknown) => {
+        try {
+          const sessionId = optionalString(asRecord(session).id)
+          if (!sessionId) return
+          const event = asRecord(rawEvent)
+          const type = typeof event.type === 'string' ? event.type : ''
+          const data = asRecord(event.data)
+          let seed = autoSeeds.get(sessionId)
+          if (!seed) {
+            seed = { goal: '', observations: [], hypothesis: '' }
+            autoSeeds.set(sessionId, seed)
+          }
+          if (type === 'user/message') {
+            const text = contentText(data.content).trim()
+            if (text) seed.goal = text.slice(0, 300)
+          } else if (type === 'assistant/message') {
+            const text = contentText(asRecord(data.message).content).trim()
+            if (text) seed.hypothesis = text.slice(-300)
+          } else if (type === 'tool/call') {
+            const callId = optionalString(data.callId)
+            if (callId && typeof data.name === 'string') autoToolNames.set(callId, data.name)
+            return
+          } else if (type === 'tool/result') {
+            // Calling peek/match itself must not change the digest; otherwise
+            // every peek would invalidate its own cache.
+            const callId = optionalString(asRecord(asRecord(data.message).source).callId)
+            if (callId && autoToolNames.get(callId)?.startsWith('baton_')) return
+            const text = contentText(asRecord(data.message).content).trim()
+            if (text) seed.observations = [...seed.observations.slice(-1), text.slice(0, 200)]
+          } else {
+            return
+          }
+          const seq = typeof event.seq === 'number' ? event.seq : 0
+          autoFp.setState(sessionId, seq, buildSituationDigest(seed))
+        } catch {
+          // Auto fingerprint must never affect session events.
+        }
+      })
+    }
+  } catch {
+    // session/event hook unavailable: peek still works after an explicit setState.
+  }
+  try {
+    const effectFn = (ctx as unknown as { effect?: (fn: () => () => void, label?: string) => unknown }).effect
+    if (typeof effectFn === 'function') {
+      effectFn.call(ctx, () => {
+        autoFp.startTicker()
+        return () => autoFp.dispose()
+      }, 'baton-layers: fingerprint auto cache')
+    }
+  } catch {
+    // no ctx.effect: the ticker is optional (peek does a synchronous refresh anyway)
   }
 
   // Register optional panel API routes when the web server service is present.
@@ -379,6 +446,24 @@ export function apply(ctx: Context, rawConfig: BatonLayersConfig = {}): void {
 
   register(
     makeTool(
+      'baton_fingerprint_peek',
+      '取回本会话后台预热的指纹匹配快照。后台每 30 秒把当前情况摘要成指纹并缓存（不推送消息）；本工具按需返回：缓存命中直接给（含 age_ms），状态变了就当场补算（≤1.5s）；过期只标 stale 不阻塞。',
+      {},
+      async (_args, exec) => {
+        const sessionId = sessionIdFromAgent(asRecord(exec).agent)
+        if (!sessionId) {
+          return jsonSafe({
+            source: 'none', stale: false, age_ms: null, digest_hash: null,
+            status: 'no_state', candidates: [],
+          })
+        }
+        return jsonSafe(await autoFp.peek(sessionId))
+      },
+    ),
+  )
+
+  register(
+    makeTool(
       'baton_kb_resolve_reference',
       '解析 Baton KB 固定版本历史引用，遵守当前 policy 撤回策略并校验归档发布包；不会用当前版本替代缺失历史版本。',
       {
@@ -500,7 +585,7 @@ export function apply(ctx: Context, rawConfig: BatonLayersConfig = {}): void {
   register(
     makeTool(
       'baton_tool_run',
-      '按 Baton 工具层配置执行一个本地 CLI 工具。仅支持 tools.toml 中 enabled 且 scope=local 的工具；参数按模板渲染并做 POSIX shell 转义，使用会话工作目录、干净环境和输出上限。内置任务类型（shell/search/等）请使用 dsh 原生工具，不走本入口。',
+      '按 Baton 工具层配置执行一个本地 CLI 工具。仅支持 tools.toml 中 enabled 且 scope=local 的工具；参数按模板渲染并做 POSIX shell 转义，使用会话工作目录、干净环境和输出上限。路径参数（filename 等）必须传绝对路径：工作目录是当前会话目录，不是此前 bash 里 cd 的目录。内置任务类型（shell/search/等）请使用 dsh 原生工具，不走本入口。',
       {
         name: { type: 'string', required: true, description: 'tools.toml 中的本地 CLI 工具名' },
         input: {

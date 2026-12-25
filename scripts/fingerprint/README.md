@@ -87,7 +87,7 @@ timeout_secs = 30
 
 - 基座：`Qwen/Qwen3-Embedding-0.6B`（Apache-2.0），LoRA r=8，80 optimizer steps，训练 80 步约 2109 s（CPU 10 线程），最终 step loss 0.5906 / acc 0.75。
 - 训练数据：6156 条 train 查询 / 358 个目标条目；dev 1326 + 28 负例，test 1324 + 28 负例；按目标条目切分，test 目标在训练中不可见。
-- 合并模型：`models/fingerprint/qwen3-embedding-0.6b-ctf`；索引：`data/knowledge/embeddings.jsonl`（**当前 1957 条 × 1024 维**，2026-12-24 重建；下表为 2026-12-20 原始 512 条基线评测）。
+- 合并模型：`models/fingerprint/qwen3-embedding-0.6b-ctf`；索引：`data/knowledge/embeddings.jsonl`（**当前 2069 条 × 1024 维**；1957 条基线建于 2026-12-24，2026-12-25 增量追加 82 张 qwen4 技法卡 + 28 张手工审校 Java/PHP gadget 链卡后为 2069 条；下表为 2026-12-20 原始 512 条基线评测）。
 - 测试集（test，1324 正例 + 28 负例）：
 
 | 方法 | Top-1 | Top-3 | MRR | 正例 top1 分数均值 |
@@ -99,7 +99,7 @@ timeout_secs = 30
 
 - 相对基座：Top-1 +19.3 个百分点，Top-3 +21.1，MRR +0.1913。
 - 外部 `eval_queries.jsonl`（160 条，本地 Qwen4 合成）：微调模型 Top-1 90.6% / Top-3 98.1% / MRR 0.9468，高于基座（81.2% / 91.9% / 0.8730）与关键词基线（69.4% / 81.9% / 0.7723）。
-- 阈值：2026-12-24 在 1957 条 KB 上重新验证，`local_model`/`embedding` 推荐 `min_score=0.35`（old_eval/desc/CVE 正例接受率 100%/96.8%/100%；真实 OOD 放行 6.7%，而 `0.298` 时 OOD 放行 46.7%）。历史 dev 校准值 `0.298`（balanced）/`0.3865`（FPR≤5%）仍可在旧 `eval_report.md` / `eval_metrics.json` 查阅。CVE/CWE/GHSA 精确编号由 identifier 通道优先返回。
+- 阈值：2026-12-24 在 1957 条基线 KB 上重新验证（2026-12-25 扩充到 2069 后沿用该阈值），`local_model`/`embedding` 推荐 `min_score=0.35`（old_eval/desc/CVE 正例接受率 100%/96.8%/100%；真实 OOD 放行 6.7%，而 `0.298` 时 OOD 放行 46.7%）。历史 dev 校准值 `0.298`（balanced）/`0.3865`（FPR≤5%）仍可在旧 `eval_report.md` / `eval_metrics.json` 查阅。CVE/CWE/GHSA 精确编号由 identifier 通道优先返回。
 - 说明：合成 `weak_short`/`filename_only`/`magic_clue` 查询对纯语义嵌入仍困难；关键词基线在包含显式关键词的合成查询上较强。真实题目接入后建议用实际指纹日志复核阈值与命中质量。
-- 2026-12-24 质量轮次（最终 1957 条）：CVE 标题/版本/子组件去重 + CVE AWG/NVD `affected` 回填（114→1）；CVE 查询 Top-1 为 2020–2023 **90.6%**、2024–2026 **83.5%**，年份正确率 96.1%/93.4%；真实题面 31 条 Top-1 **96.8%**、Top-3 100%；CVE/CWE/GHSA 精确编号由 `identifier` 通道精确置顶；强网杯 2026 重复 WP 合并 118→38；OpenHarmony/NCO/energyCTF 回填 30 条；详见 `Baton-KnowledgeBase-Quality-Evolution-Audit.md`。
+- 2026-12-24 质量轮次（基线 1957 条）：CVE 标题/版本/子组件去重 + CVE AWG/NVD `affected` 回填（114→1）；CVE 查询 Top-1 为 2020–2023 **90.6%**、2024–2026 **83.5%**，年份正确率 96.1%/93.4%；真实题面 31 条 Top-1 **96.8%**、Top-3 100%；CVE/CWE/GHSA 精确编号由 `identifier` 通道精确置顶；强网杯 2026 重复 WP 合并 118→38；OpenHarmony/NCO/energyCTF 回填 30 条；详见 `Baton-KnowledgeBase-Quality-Evolution-Audit.md`。
 - 训练/评测产物位于本地 `models/fingerprint/` 与 `scripts/fingerprint/results/`；`data/knowledge/fp_*.jsonl` 由 KB 生成，已在 `.gitignore` 中忽略，可按上述命令复现。知识库来源与许可证见 `data/knowledge/README.md` 与 `docs/KNOWLEDGE_BASE.md`。

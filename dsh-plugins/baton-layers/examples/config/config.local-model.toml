@@ -1,0 +1,48 @@
+# Baton Layers — 本地模型指纹配置模板
+# 由 scripts/install-dsh-baton-layers.sh 填充 __REPO_DIR__ / __FP_PYTHON__ 后写入
+# $DSH_HOME/config/baton-layers/config.toml；也可手动复制修改。
+# 路径均使用绝对路径（避免配置目录移动后失效）。
+
+[fingerprint]
+mode = "local_model"
+base_url = "http://127.0.0.1:8090/v1"
+model = "baton-ctf-qwen3-embedding-0.6b"
+kb_path = "__REPO_DIR__/data/knowledge/ctf_kb.jsonl"
+index_path = "__REPO_DIR__/data/knowledge/embeddings.jsonl"
+min_score = 0.35
+max_candidates = 3
+timeout_secs = 30
+fusion = false
+kb_share_allowed = false
+
+# 面板里的「本地嵌入服务」卡使用这里；也可手工启动 serve_embeddings.py。
+[embedding_service]
+enabled = true
+script_path = "__REPO_DIR__/scripts/fingerprint/serve_embeddings.py"
+python_path = "__FP_PYTHON__"
+host = "127.0.0.1"
+port = 8090
+start_timeout_secs = 180
+
+[guidance]
+enabled = true
+# 安装脚本会在检测到 ida_headless 时自动补入 IDA/绝对路径提示。
+extra = ""
+
+# 搜索层：默认用 DeepSeek 搜索；没有 DEEPSEEK_API_KEY 时该层显示 unconfigured（不伪造成功）。
+[search]
+provider = "deepseek"
+base_url = "https://api.deepseek.com/v1"
+api_key_env = "DEEPSEEK_API_KEY"
+timeout_secs = 20
+max_results = 6
+count = 6
+need_content = false
+
+# 对话层（可选）：把下方注释取消并把 KEY 放到环境变量里。
+# [dialogue]
+# timeout_secs = 60
+# base_url = "https://api.deepseek.com/v1"
+# api_key_env = "DEEPSEEK_API_KEY"
+# small_model = "deepseek-chat"
+# reasoning_model = "deepseek-reasoner"

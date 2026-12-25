@@ -28,3 +28,16 @@ __pycache__/
 # WP 采集产出（临时研究数据，不入库）
 /scrape/
 /data/knowledge/ctf_kb.jsonl.pre-wp.bak
+
+# 本地运行/工具残留（不入库）
+/.cache/
+/.config/
+/.msf4/
+/.nv/
+/.sage/
+/.john/
+/pi-session-*.html
+*.bak-*
+
+# release 构建暂存
+/release/

@@ -6,7 +6,7 @@ import { join } from 'node:path'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
 import { apply } from '../src/index.ts'
 
-test('plugin: registers six tools and status works from embedded KB with no network', async () => {
+test('plugin: registers the baton tools and status works from embedded KB with no network', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'baton-layers-plugin-'))
   try {
     const registered: Array<Record<string, unknown>> = []
@@ -27,6 +27,7 @@ test('plugin: registers six tools and status works from embedded KB with no netw
       [
         'baton_fingerprint_status',
         'baton_fingerprint_match',
+        'baton_fingerprint_peek',
         'baton_kb_resolve_reference',
         'baton_dialogue_ask',
         'baton_search',
@@ -96,7 +97,7 @@ test('plugin: registers six tools and status works from embedded KB with no netw
       `[cli_tools.echoer]\ntitle = "Echo"\ndescription = "Echo"\npath = "/bin/echo"\nargs_template = "{msg}"\n\n[cli_tools.pwd]\ntitle = "Pwd"\ndescription = "Print working directory"\npath = "/bin/pwd"\nargs_template = ""\n`,
     )
     apply(ctx as never, { configDir: dir })
-    const secondBatch = registered.slice(7)
+    const secondBatch = registered.slice(8)
     const runTool = secondBatch.find(tool => tool.name === 'baton_tool_run')!
     const ran = await (runTool.execute as (args: unknown, exec: unknown) => Promise<Record<string, unknown>>)(
       { name: 'echoer', input: { msg: 'hi there' } },
@@ -115,7 +116,7 @@ test('plugin: registers six tools and status works from embedded KB with no netw
       },
     }
     apply(wdCtx as never, { configDir: dir })
-    const wdBatch = registered.slice(14)
+    const wdBatch = registered.slice(16)
     const wdRun = wdBatch.find(tool => tool.name === 'baton_tool_run')!
     const pwdResult = await (wdRun.execute as (args: unknown, exec: unknown) => Promise<Record<string, unknown>>)(
       { name: 'pwd', input: {} },

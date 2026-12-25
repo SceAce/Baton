@@ -1,0 +1,648 @@
+{
+ "schema": 1,
+ "note": "Portable catalog generated from 2026-12-25 working tool set; paths resolved by configure_tools.py",
+ "tools": {
+  "apktool": {
+   "name": "apktool",
+   "command": "apktool",
+   "title": "apktool 反编译 APK",
+   "description": "反编译 APK 资源与 smali 代码。",
+   "scope": "local",
+   "args_template": "d {filename} -o {output_dir}",
+   "prompt_usage": "filename=APK 文件路径；output_dir=输出目录",
+   "timeout_secs": 300,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "android",
+    "reversing"
+   ]
+  },
+  "binwalk": {
+   "name": "binwalk",
+   "command": "binwalk",
+   "title": "binwalk 固件/隐写分析",
+   "description": "识别被嵌套、压缩或附加在文件中的内容。",
+   "scope": "local",
+   "args_template": "{filename}",
+   "prompt_usage": "filename=目标文件路径",
+   "timeout_secs": 60,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "forensics",
+    "misc"
+   ]
+  },
+  "checksec": {
+   "name": "checksec",
+   "command": "checksec",
+   "title": "checksec 保护检查",
+   "description": "用 pwntools checksec 检查 ELF 保护机制（NX/PIE/Canary/RELRO）。",
+   "scope": "local",
+   "args_template": "{filename}",
+   "prompt_usage": "filename=目标 ELF 文件路径",
+   "timeout_secs": 60,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "binary",
+    "pwn"
+   ]
+  },
+  "dex2jar": {
+   "name": "dex2jar",
+   "command": "d2j-dex2jar",
+   "title": "dex2jar DEX 转 JAR",
+   "description": "将 DEX 转换为 JAR 以便用 Java 反编译器分析。",
+   "scope": "local",
+   "args_template": "{filename} -o {output}",
+   "prompt_usage": "filename=DEX/APK 文件路径；output=输出 jar 路径",
+   "timeout_secs": 180,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "android",
+    "reversing"
+   ]
+  },
+  "dirsearch": {
+   "name": "dirsearch",
+   "command": "dirsearch",
+   "title": "dirsearch 目录扫描",
+   "description": "目录和文件路径扫描。",
+   "scope": "local",
+   "args_template": "-u {url} -w {wordlist}",
+   "prompt_usage": "url=目标 URL；wordlist=字典文件路径",
+   "timeout_secs": 180,
+   "requires_materials": false,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "web",
+    "scanner"
+   ]
+  },
+  "exiftool": {
+   "name": "exiftool",
+   "command": "exiftool",
+   "title": "exiftool 元数据",
+   "description": "读取文件元数据与 EXIF 信息。",
+   "scope": "local",
+   "args_template": "{filename}",
+   "prompt_usage": "filename=目标文件路径",
+   "timeout_secs": 60,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "forensics",
+    "misc"
+   ]
+  },
+  "feroxbuster": {
+   "name": "feroxbuster",
+   "command": "feroxbuster",
+   "title": "feroxbuster 目录扫描",
+   "description": "递归式 Web 内容发现。",
+   "scope": "local",
+   "args_template": "-u {url} -w {wordlist}",
+   "prompt_usage": "url=目标 URL；wordlist=字典文件路径",
+   "timeout_secs": 180,
+   "requires_materials": false,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "web",
+    "scanner"
+   ]
+  },
+  "ffuf": {
+   "name": "ffuf",
+   "command": "ffuf",
+   "title": "ffuf 模糊测试",
+   "description": "Web 内容/参数/子域名模糊测试。",
+   "scope": "local",
+   "args_template": "-w {wordlist} -u {url}",
+   "prompt_usage": "url=目标 URL（FUZZ 占位）；wordlist=字典文件路径",
+   "timeout_secs": 180,
+   "requires_materials": false,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "web",
+    "scanner"
+   ]
+  },
+  "file": {
+   "name": "file",
+   "command": "file",
+   "title": "file 类型识别",
+   "description": "识别文件类型与架构信息。",
+   "scope": "local",
+   "args_template": "{filename}",
+   "prompt_usage": "filename=目标文件路径",
+   "timeout_secs": 60,
+   "requires_materials": false,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "forensics",
+    "misc"
+   ]
+  },
+  "foremost": {
+   "name": "foremost",
+   "command": "foremost",
+   "title": "foremost 文件恢复",
+   "description": "根据文件头恢复被删除/嵌入的文件。",
+   "scope": "local",
+   "args_template": "-i {filename} -o {output_dir}",
+   "prompt_usage": "filename=目标文件路径；output_dir=输出目录绝对路径",
+   "timeout_secs": 180,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "forensics",
+    "misc"
+   ]
+  },
+  "gdb": {
+   "name": "gdb",
+   "command": "gdb",
+   "title": "GDB 调试",
+   "description": "用 gdb 批量调试目标程序，执行指定调试命令。",
+   "scope": "local",
+   "args_template": "--batch -ex={ex} {filename}",
+   "prompt_usage": "filename=目标 ELF 文件路径；ex=要执行的 gdb 命令，如 'run'、'bt'、'x/20i $pc'",
+   "timeout_secs": 60,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "debug",
+    "binary"
+   ]
+  },
+  "gobuster": {
+   "name": "gobuster",
+   "command": "gobuster",
+   "title": "gobuster 目录扫描",
+   "description": "目录、子域名、vhost 爆破。",
+   "scope": "local",
+   "args_template": "dir -u {url} -w {wordlist}",
+   "prompt_usage": "url=目标 URL；wordlist=字典文件路径",
+   "timeout_secs": 180,
+   "requires_materials": false,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "web",
+    "scanner"
+   ]
+  },
+  "hashcat": {
+   "name": "hashcat",
+   "command": "hashcat",
+   "title": "hashcat 哈希破解",
+   "description": "GPU/CPU 哈希破解。",
+   "scope": "local",
+   "args_template": "-m {hash_mode} -a 0 {hashfile} {wordlist}",
+   "prompt_usage": "hash_mode=hashcat 模式编号，如 0 为 MD5；hashfile=哈希文件；wordlist=字典文件",
+   "timeout_secs": 600,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "crypto",
+    "pwn"
+   ]
+  },
+  "ida_headless": {
+   "name": "ida_headless",
+   "command": "ida-headless",
+   "title": "IDA 无头分析",
+   "description": "用 IDA Pro 的 idalib 无界面分析二进制（无需打开 IDA GUI/插件）。支持 info、funcs、decompile、disasm、strings、imports、exports、xrefs。只读目录中的文件会自动复制到临时目录分析，结束后清理 .i64。",
+   "scope": "local",
+   "args_template": "{action} {filename} {target} --format {format}",
+   "prompt_usage": "action=操作之一：info(基本信息)/funcs(函数列表)/decompile(反编译函数)/disasm(反汇编函数或地址)/strings(字符串)/imports(导入表)/exports(入口导出)/xrefs(交叉引用)；filename=目标二进制文件绝对路径；target=函数名或0x地址（info/funcs/strings/imports/exports 填 -）；format=输出格式 json 或 text。本机没有常驻 IDA GUI：mcp__ida-pro-mcp__* 报 Failed to connect to IDA Pro 时改用本工具（经 baton_tool_run 调用）",
+   "timeout_secs": 300,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "binary",
+    "reversing",
+    "ida"
+   ]
+  },
+  "jadx": {
+   "name": "jadx",
+   "command": "jadx",
+   "title": "jadx 反编译",
+   "description": "反编译 APK/DEX 为 Java 源码。",
+   "scope": "local",
+   "args_template": "-d {output_dir} {filename}",
+   "prompt_usage": "filename=APK 或 DEX 文件路径；output_dir=输出目录",
+   "timeout_secs": 300,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "android",
+    "reversing"
+   ]
+  },
+  "john": {
+   "name": "john",
+   "command": "john",
+   "title": "John the Ripper 破解",
+   "description": "密码哈希离线破解。",
+   "scope": "local",
+   "args_template": "--wordlist={wordlist} {filename}",
+   "prompt_usage": "filename=哈希文件路径；wordlist=字典文件路径",
+   "timeout_secs": 300,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "crypto",
+    "pwn"
+   ]
+  },
+  "msfconsole": {
+   "name": "msfconsole",
+   "command": "msfconsole",
+   "title": "Metasploit 控制台",
+   "description": "非交互执行 Metasploit 命令（-x 资源脚本）。",
+   "scope": "local",
+   "args_template": "-q -x {commands}",
+   "prompt_usage": "commands=Metasploit 命令串，如 'use exploit/multi/handler; run; exit'",
+   "timeout_secs": 600,
+   "requires_materials": false,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "exploit"
+   ]
+  },
+  "nikto": {
+   "name": "nikto",
+   "command": "nikto",
+   "title": "nikto Web 扫描",
+   "description": "Web 服务器漏洞与配置扫描。",
+   "scope": "local",
+   "args_template": "-h {target}",
+   "prompt_usage": "target=目标 URL 或主机",
+   "timeout_secs": 300,
+   "requires_materials": false,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "web",
+    "scanner"
+   ]
+  },
+  "nm": {
+   "name": "nm",
+   "command": "nm",
+   "title": "nm 符号表",
+   "description": "列出目标文件符号表（C++ 名称 demangle）。",
+   "scope": "local",
+   "args_template": "-C {filename}",
+   "prompt_usage": "filename=目标 ELF 文件路径",
+   "timeout_secs": 60,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "binary",
+    "reversing"
+   ]
+  },
+  "nmap": {
+   "name": "nmap",
+   "command": "nmap-baton",
+   "title": "nmap 端口扫描",
+   "description": "端口、服务与系统识别。",
+   "scope": "local",
+   "args_template": "{options} {target}",
+   "prompt_usage": "target=目标 IP 或域名；options=扫描选项，如 '-sV -p-' 或 '-sC -sV -Pn'",
+   "timeout_secs": 300,
+   "requires_materials": false,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "network",
+    "scanner"
+   ]
+  },
+  "nuclei": {
+   "name": "nuclei",
+   "command": "nuclei",
+   "title": "nuclei 漏洞模板扫描",
+   "description": "基于模板的快速漏洞扫描。",
+   "scope": "local",
+   "args_template": "-u {target}",
+   "prompt_usage": "target=目标 URL",
+   "timeout_secs": 300,
+   "requires_materials": false,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "web",
+    "scanner"
+   ]
+  },
+  "objdump": {
+   "name": "objdump",
+   "command": "objdump",
+   "title": "objdump 反汇编",
+   "description": "反汇编 ELF 二进制（Intel 语法）。",
+   "scope": "local",
+   "args_template": "-d -M intel {filename}",
+   "prompt_usage": "filename=目标文件路径",
+   "timeout_secs": 60,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "binary",
+    "reversing"
+   ]
+  },
+  "one_gadget": {
+   "name": "one_gadget",
+   "command": "one_gadget",
+   "title": "one_gadget 查找",
+   "description": "在 libc 中查找 one-gadget 地址。",
+   "scope": "local",
+   "args_template": "{filename}",
+   "prompt_usage": "filename=libc.so 文件路径",
+   "timeout_secs": 60,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "pwn"
+   ]
+  },
+  "patchelf": {
+   "name": "patchelf",
+   "command": "patchelf-baton",
+   "title": "patchelf 修改 ELF",
+   "description": "查看或修改 ELF 动态链接信息（interpreter/rpath/needed）。",
+   "scope": "local",
+   "args_template": "{options} {filename}",
+   "prompt_usage": "filename=目标 ELF 文件路径；options=patchelf 选项，如 '--print-needed' 或 '--set-rpath $ORIGIN'",
+   "timeout_secs": 60,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "binary",
+    "pwn"
+   ]
+  },
+  "pwninit": {
+   "name": "pwninit",
+   "command": "pwninit",
+   "title": "pwninit 题目初始化",
+   "description": "CTF pwn 题目初始化：设权限、checksec、生成 exp.py。",
+   "scope": "local",
+   "args_template": "init {filename}",
+   "prompt_usage": "filename=目标 ELF 文件路径",
+   "timeout_secs": 120,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "pwn"
+   ]
+  },
+  "radare2": {
+   "name": "radare2",
+   "command": "radare2",
+   "title": "radare2 逆向分析",
+   "description": "r2 批量命令分析二进制。",
+   "scope": "local",
+   "args_template": "-A -q -c {commands} {filename}",
+   "prompt_usage": "filename=目标文件路径；commands=r2 命令串，如 'afl' 或 'pdf @ main'",
+   "timeout_secs": 120,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "binary",
+    "reversing"
+   ]
+  },
+  "readelf": {
+   "name": "readelf",
+   "command": "readelf",
+   "title": "readelf 分析",
+   "description": "查看 ELF 头、段、节和符号表。",
+   "scope": "local",
+   "args_template": "-h -l -S -s {filename}",
+   "prompt_usage": "filename=目标 ELF 文件路径",
+   "timeout_secs": 60,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "binary",
+    "reversing"
+   ]
+  },
+  "ropgadget": {
+   "name": "ropgadget",
+   "command": "ROPgadget",
+   "title": "ROPgadget 搜索",
+   "description": "在二进制中搜索 ROP gadgets。",
+   "scope": "local",
+   "args_template": "--binary {filename}",
+   "prompt_usage": "filename=目标 ELF 文件路径",
+   "timeout_secs": 120,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "pwn",
+    "reversing"
+   ]
+  },
+  "sage": {
+   "name": "sage",
+   "command": "sage",
+   "title": "SageMath 数学计算",
+   "description": "运行 SageMath 脚本或交互式数学计算。",
+   "scope": "local",
+   "args_template": "{filename}",
+   "prompt_usage": "filename= SageMath 脚本路径（.sage 或 .py）",
+   "timeout_secs": 300,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "crypto"
+   ]
+  },
+  "seccomp-tools": {
+   "name": "seccomp-tools",
+   "command": "seccomp-tools-baton",
+   "title": "seccomp-tools 沙箱分析",
+   "description": "提取和反汇编程序的 seccomp BPF 规则。",
+   "scope": "local",
+   "args_template": "dump {filename}",
+   "prompt_usage": "filename=目标 ELF 文件路径",
+   "timeout_secs": 60,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "pwn",
+    "reversing"
+   ]
+  },
+  "sqlite3": {
+   "name": "sqlite3",
+   "command": "sqlite3",
+   "title": "sqlite3 数据库",
+   "description": "查看/查询 SQLite 数据库。",
+   "scope": "local",
+   "args_template": "{db_path} {sql}",
+   "prompt_usage": "db_path=数据库文件路径；sql=SQL 语句，如 '.tables' 或 'select * from users;'",
+   "timeout_secs": 60,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "misc",
+    "forensics"
+   ]
+  },
+  "sqlmap": {
+   "name": "sqlmap",
+   "command": "sqlmap",
+   "title": "sqlmap SQL 注入",
+   "description": "自动化检测和利用 SQL 注入。",
+   "scope": "local",
+   "args_template": "-u {url} --batch",
+   "prompt_usage": "url=目标 URL",
+   "timeout_secs": 300,
+   "requires_materials": false,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "web",
+    "scanner"
+   ]
+  },
+  "steghide": {
+   "name": "steghide",
+   "command": "steghide",
+   "title": "steghide 隐写",
+   "description": "查看或提取图片/音频中的隐写数据。",
+   "scope": "local",
+   "args_template": "info {filename}",
+   "prompt_usage": "filename=目标文件路径",
+   "timeout_secs": 60,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "forensics",
+    "misc"
+   ]
+  },
+  "strings": {
+   "name": "strings",
+   "command": "strings",
+   "title": "strings 提取字符串",
+   "description": "提取二进制中的可打印字符串。",
+   "scope": "local",
+   "args_template": "-n {min_len} {filename}",
+   "prompt_usage": "min_len=最小字符串长度，常用 4；filename=目标文件路径",
+   "timeout_secs": 60,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "binary"
+   ]
+  },
+  "upx": {
+   "name": "upx",
+   "command": "upx",
+   "title": "UPX 加壳/脱壳",
+   "description": "UPX 压缩或解压可执行文件。",
+   "scope": "local",
+   "args_template": "{options} {filename}",
+   "prompt_usage": "filename=目标文件路径；options=UPX 选项，如 '-d' 解压或 '-l' 查看",
+   "timeout_secs": 60,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "binary",
+    "reversing"
+   ]
+  },
+  "wpscan": {
+   "name": "wpscan",
+   "command": "wpscan",
+   "title": "wpscan WordPress 扫描",
+   "description": "WordPress 站点枚举与漏洞扫描。",
+   "scope": "local",
+   "args_template": "--url {url}",
+   "prompt_usage": "url=WordPress 站点 URL",
+   "timeout_secs": 300,
+   "requires_materials": false,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "web",
+    "scanner"
+   ]
+  },
+  "z3": {
+   "name": "z3",
+   "command": "z3",
+   "title": "z3 SMT 求解",
+   "description": "用 z3 求解 SMT-LIB2 约束文件。",
+   "scope": "local",
+   "args_template": "{filename}",
+   "prompt_usage": "filename=SMT-LIB2 文件路径",
+   "timeout_secs": 60,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "crypto",
+    "pwn"
+   ]
+  },
+  "zsteg": {
+   "name": "zsteg",
+   "command": "zsteg",
+   "title": "zsteg 图片隐写检测",
+   "description": "检测 PNG/BMP 图片中的 LSB 隐写数据（ruby zsteg）。",
+   "scope": "local",
+   "args_template": "{filename}",
+   "prompt_usage": "filename=目标图片文件绝对路径",
+   "timeout_secs": 120,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "misc",
+    "stego"
+   ]
+  }
+ }
+}

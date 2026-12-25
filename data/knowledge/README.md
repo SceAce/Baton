@@ -1,20 +1,20 @@
 # Baton CTF 知识库
 
-> 生成时间：2026-12-20T05:31:37Z ｜ 版本化来源清单见 [`sources_lock.json`](./sources_lock.json) ｜ 统计见 [`kb_stats.json`](./kb_stats.json)
+> 生成时间：2026-12-20T05:31:37Z ｜ 最近扩充：2026-12-25 ｜ 版本化来源清单见 [`sources_lock.json`](./sources_lock.json) ｜ 统计见 [`kb_stats.json`](./kb_stats.json)
 
 本目录是 Baton 的离线 CTF 知识库，由公开的 CTF-Wiki 中文文档与 ljagiello/ctf-skills 技能库经“结构化脚本抽取 + 本地 Qwen4 摘要/分类/关键词/材料指纹增强”构建而成。它面向后续的本地材料指纹匹配与 0.6B embedding 检索/训练实验；**不修改**仓库根目录下既有的 `data/knowledge.jsonl`（16 条旧知识库，现有测试与本地匹配器依赖）。
 
 ## 概览
 
-- **条目总数**：1957
-- **命名空间**：`ctfwiki:` 318、`ctfskill:` 194、`wp:` 272、`cve:` 1122、`tech:` 51
-- **来源**：CTF-Wiki（318）、ljagiello/ctf-skills（194）、赛事 writeup 提炼（272，含 2025/2026 大赛与工控/车联网专项；已合并强网杯 2026 多来源重复题 118→38 条，并回填 OpenHarmony 16、NCO 13、energyCTF 1）、CVE 条目（1122，trickest/NVD + 经典手工条目）、工控/车联网通用技术资料（51）
-- **生成方式**：本地 Qwen4 摘要增强 **539** 条；确定性脚本抽取 **1418** 条
-- **类别覆盖**：`pwn` 1130、`web` 190、`crypto` 138、`reverse` 117、`misc` 260、`forensics` 63、`android` 18、`blockchain` 22、`ai-ml` 13、`osint` 6
-- **语言**：`zh` 1761、`en` 196
-- **关键词**：平均每条 13.58 个，去重 15246 个；628 条带 `commands`
+- **条目总数**：**2069**（2026-12-25 新增 112 张 `tech:` 卡：2 张早期试点 + 82 张 qwen4 技法卡 + 28 张人工审校 Java/PHP gadget 链卡）
+- **命名空间**：`ctfwiki:` 318、`ctfskill:` 194、`wp:` 272、`cve:` 1122、`tech:` **163**
+- **来源**：CTF-Wiki（318）、ljagiello/ctf-skills（194）、赛事 writeup 提炼（272，含 2025/2026 大赛与工控/车联网专项；已合并强网杯 2026 多来源重复题 118→38 条，并回填 OpenHarmony 16、NCO 13、energyCTF 1）、CVE 条目（1122，trickest/NVD + 经典手工条目）、工控/车联网通用技术资料（51）与 2026-12-25 通用技法/gadget 链卡（112）
+- **生成方式**：既有 1957 条统计见 `kb_stats.json`；2026-12-25 新增 112 张（2 张人工试点、82 张 qwen4、28 张人工审校 gadget 链）
+- **类别覆盖**：`pwn` 1136、`web` 247、`crypto` 153、`reverse` 123、`misc` 275、`forensics` 68、`android` 20、`blockchain` 24、`ai-ml` 15、`osint` 8
+- **语言**：`zh` 1873、`en` 196
+- **关键词**：平均每条 13.59 个，去重 16541 个；740 条带 `commands`
 - **CVE 年份**：2020 107、2021 171、2022 214、2023 196、2024 217、2025 88、2026 120，另有 2014–2019 经典条目 9 条
-- **工控/车联网技术资料**：`tech:` 51 条（iov 32、ics 19），覆盖 Modbus/S7comm/DNP3/IEC 104/OPC UA、CAN/UDS/DoIP/SecOC/V2X/OTA/ADAS
+- **技术资料**：`tech:` **163** 条 = iov 32、ics 19 + 通用技法/gadget 112（web/php/java/crypto/misc/pwn/rev/...）
 - **评测集**：`eval_queries.jsonl`（160 条，详见下文）
 - **数据文件**：`ctf_kb.jsonl`（UTF-8 JSONL）、`kb_stats.json`、`sources_lock.json`、`eval_queries.jsonl`、`README.md`
 
@@ -50,32 +50,32 @@
 
 ## 条目数量与类别统计
 
-| 类别 | 说明 | 条目数 | Qwen4 摘要 | 脚本抽取 |
-| --- | --- | ---: | ---: | ---: |
-| `pwn` | 二进制利用 (Pwn) | 1130 | 117 | 1013 |
-| `web` | Web 安全 | 190 | 75 | 115 |
-| `reverse` | 逆向工程 (Reverse) | 117 | 77 | 40 |
-| `crypto` | 密码学 (Crypto) | 138 | 88 | 50 |
-| `misc` | 杂项 (Misc) | 260 | 94 | 166 |
-| `forensics` | 取证与隐写 (Forensics) | 63 | 48 | 15 |
-| `osint` | 开源情报 (OSINT) | 6 | 5 | 1 |
-| `blockchain` | 区块链与智能合约 | 22 | 11 | 11 |
-| `ai-ml` | AI / ML 安全 | 13 | 13 | 0 |
-| `android` | Android 逆向 | 18 | 11 | 7 |
+| 类别 | 说明 | 条目数 |
+| --- | --- | ---: |
+| `pwn` | 二进制利用 (Pwn) | 1136 |
+| `web` | Web 安全 | 247 |
+| `reverse` | 逆向工程 (Reverse) | 123 |
+| `crypto` | 密码学 (Crypto) | 153 |
+| `misc` | 杂项 (Misc) | 275 |
+| `forensics` | 取证与隐写 (Forensics) | 68 |
+| `osint` | 开源情报 (OSINT) | 8 |
+| `blockchain` | 区块链与智能合约 | 24 |
+| `ai-ml` | AI / ML 安全 | 15 |
+| `android` | Android 逆向 | 20 |
 
 | language | 条目数 |
 | --- | --- |
 | `en` | 196 |
-| `zh` | 1761 |
+| `zh` | 1873 |
 
 | 来源仓库 | 条目数 | Qwen4 摘要 | 脚本抽取 | 许可证 |
 | --- | --- | --- | --- | --- |
 | `CTF-Wiki/CTF-Wiki` | 318 | 126 | 192 | CC-BY-NC-SA-4.0 |
 | `ljagiello/ctf-skills` | 194 | 90 | 104 | MIT |
 
-- 关键词（按 `kb_stats.json` 全库口径）：平均每条 13.58 个；共 15246 个去重关键词；628 条带 `commands`（工具/命令/语法提示）。
+- 关键词：平均每条 13.59 个；共 16541 个去重关键词；740 条带 `commands`（工具/命令/语法提示）。
 - 来源列表 `sources` 平均每条 3.97 个（主站点/GitHub 源文件/锁定版本/仓库 + 文内参考链接）。
-- 生成方式统计（全库 1957 条）：`local-qwen4` 539 条、`script` 1418 条；原始 512 条基线中模型增强 216 条、脚本抽取 296 条，模型目标回退 0 条（详见 `kb_stats.json`）。
+- 生成方式统计：既有 1957 条的历史口径见 `kb_stats.json`；2026-12-25 新增 112 张 `tech:` 卡（2 张人工试点 + 82 张 qwen4 + 28 张人工审校 gadget 链）。完整 `kb_stats.json` 仍对应 1957 条基线，新增卡片的统计见 `docs/reports/`。
 
 ## 分类概述
 

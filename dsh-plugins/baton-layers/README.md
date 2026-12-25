@@ -7,6 +7,8 @@ Baton 三层的**临时 DSH 插件实现**：在独立分支上以 TypeScript �
 - **对话层**（organizer → reasoning 两阶段、SharePolicy 脱敏、失败环节诊断）
 - **搜索层**（SearXNG / Tavily / Brave / DuckDuckGo / DeepSeek，查询脱敏、URL 合并去重与来源链）
 - **观察层**（独立监听每次工具结果/参数的疑似 Flag，人工确认或排除；本地 JSON 持久化、事件去重、来源合并）
+- **自动指纹缓存**（`session/event` 维护每个会话的 situation digest；30 秒 ticker 只预热变化 digest；
+  不主动推送，由 `baton_fingerprint_peek` 按需读取；同 digest 命中缓存，过期时同步补算，超时回退 stale）
 
 同时在 DSH 中提供 **Baton Layers 控制面板**：既可从 **左侧边栏的 Baton Layers 入口** 直接打开（主面板），也在 **设置 → Baton Layers** 中保留入口；warm editorial 风格，不使用大范围蓝绿 hack 配色，用于查看状态、编辑配置、管理本地工具与模型路由、直接调试指纹/搜索/对话，并处理观察层候选 Flag。
 
@@ -26,6 +28,19 @@ Baton 三层的**临时 DSH 插件实现**：在独立分支上以 TypeScript �
 ## 安装
 
 插件是纯 ESM TypeScript（Node 原生类型剥离运行），没有运行时 npm 依赖；需要当前 DSH 的 Node 版本支持直接导入 `.ts`（本机 Node 26 已验证）。
+
+推荐直接用仓库的一键安装（同时处理 KB/模型、`config.toml`、`tools.toml` 自动发现和 8090 嵌入服务）：
+
+```sh
+# 在 Baton 仓库根目录
+./scripts/install-dsh-baton-layers.sh --profile web
+# 仅检查已有安装
+./scripts/install-dsh-baton-layers.sh --check-only --profile web
+```
+
+完整说明与「交给另一个 Agent 的安装/验收提示词」见：
+[`docs/DSH_BATON_LAYERS_INSTALL.md`](../../docs/DSH_BATON_LAYERS_INSTALL.md) 与根 [`README.md`](../../README.md)。
+Release 资产、模型复用和故障排查也在该文档中。
 
 ```sh
 # 在仓库根目录，链接到某个 DSH profile（profile 名按需替换；使用临时 DSH_HOME 可先试装）
@@ -78,6 +93,7 @@ observer/candidates.json  # 观察层候选 Flag 状态（自动创建，0600）
 |---|---|
 | `baton_fingerprint_status` | 指纹层状态/后端/配置检查；本地文件校验，不发起网络请求。 |
 | `baton_fingerprint_match` | 自由文本或材料匹配（`local` / `embedding` / `local_model` + `fusion`），返回候选、分数、来源、匹配字段与固定 KB 引用。 |
+| `baton_fingerprint_peek` | 取回本会话后台预热的指纹快照：同 digest 返回 `source:"cache"`（带 `age_ms`），digest 变化当场补算（≤1.5s），超时返回旧快照并标 `stale:true`；不往对话里推送消息。 |
 | `baton_kb_resolve_reference` | 解析 KB 固定版本历史引用（撤回/授权/归档版本校验，不回退到当前版本）。默认 `authorized=false`；需要读取内容时显式传 `authorized=true`。 |
 | `baton_dialogue_ask` | 两阶段对话咨询，返回建议、依据与每步状态/错误/用量。 |
 | `baton_search` | 调用搜索层查询公开搜索服务，查询按 SharePolicy 脱敏，返回合并来源后的结果与状态（未配置/超时/错误/无结果）。 |
@@ -123,11 +139,12 @@ node --test test/*.test.ts
 - `tools`：模板解析与 shell 转义、配置校验（拒绝 remote）、ToolManager 目录/校验/可用性、本地 CLI 执行（干净环境、非零退出、截断、取消）。
 - `panel`：状态脱敏（不泄露密钥）、配置写入/回滚/保留未知段、工具保存保留 remote 条目、owner 路由鉴权与命令预览。
 - `observer`：检测形态/CJK/行号、跳过代码构造与 `*_t{数字}`、长行摘录窗口、规范化、候选入库/重复事件幂等/来源合并/持久化重载、人工决定与清除、工作区相对日志的安全读取（拒绝 `..`、绝对路径、符号链接）、`tools/result` 与 `tools/pre-execute` 钩子集成，以及 **ObserverHub 按会话分桶**（隔离、跨桶聚合、跨桶按 id 决定、会话键哈希防路径逃逸）。
-- `plugin`：7 个工具注册、默认内嵌 KB 状态查询、配置目录加载、legacy 对话字段、工具执行入口、`systemPrompt` 引导段注册与 `enabled=false` 行为。
+- `plugin`：8 个工具注册（含 `baton_fingerprint_peek`）、默认内嵌 KB 状态查询、配置目录加载、legacy 对话字段、工具执行入口、`systemPrompt` 引导段注册与 `enabled=false` 行为。
+- `fingerprint_auto`：自动缓存首次 peek 补算、同 digest 命中/age、digest 变化 fresh、并发 single-flight、超时 stale、digest 规范化与长度上限。
 - `service_guidance`：服务配置校验（仅 loopback / 端口 / 超时）、脚本与解释器缺失时拒绝启动、不接管外部监听、启动等待健康、只停止自己启动的进程、并发启动只 spawn 一次、启动超时保留失败原因、请求停止后状态为 stopped、启动中子进程提前退出立即失败并带日志尾部、插件卸载时中断启动并回收子进程（无 unhandledRejection）、超时子进程的迟到 exit 不会清掉新子进程；引导文本与动态配置求值；`[embedding_service]` 与 `[guidance]` 解析。
 - `panel`：`[guidance]` 与 `[embedding_service]` 通过 `PUT /config` 真正写盘并热重建。
 
-已用临时 `DSH_HOME` + 本机 loopback SSE mock 模型验证：DSH profile 可加载该包，模型请求中列出全部 7 个 `baton_*` 工具，并能实际调用 `baton_fingerprint_status`。另外用 headless Chrome 实际打开 DSH Web UI：左侧边栏出现 **Baton Layers** 入口，点击直接打开主面板；切换全部 7 个页签（含观察层）渲染无异常；预置 observer 候选后观察层正确显示 `待确认 1` 与候选详情；`/baton-layers/api/state` 在 owner 会话下返回迁移后的配置状态。
+已用临时 `DSH_HOME` + 本机 loopback SSE mock 模型验证：DSH profile 可加载该包，模型请求中列出全部 8 个 `baton_*` 工具，并能实际调用 `baton_fingerprint_status`。另外用 headless Chrome 实际打开 DSH Web UI：左侧边栏出现 **Baton Layers** 入口，点击直接打开主面板；切换全部 7 个页签（含观察层）渲染无异常；预置 observer 候选后观察层正确显示 `待确认 1` 与候选详情；`/baton-layers/api/state` 在 owner 会话下返回迁移后的配置状态。
 
 ## 目录结构
 
@@ -148,6 +165,7 @@ dsh-plugins/baton-layers/
     service.ts / guidance.ts
     fingerprint/
       release.ts local.ts embedding.ts local_model.ts fusion.ts index.ts
+      auto.ts                     # 自动指纹缓存（digest 版本化 + 30s 预热 + peek）
+  test/*.test.ts               # 含 service_guidance.test.ts / fingerprint_auto.test.ts
   lib/client.js                   # DSH 设置面板浏览器侧 bundle（lazy-CJS）
-  test/*.test.ts               # 含 service_guidance.test.ts
 ```
