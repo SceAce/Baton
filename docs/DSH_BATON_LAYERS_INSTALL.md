@@ -80,8 +80,10 @@ dsh web --host <host> --port 3080
   - `[dialogue]` 需要用户自己的模型/Key；可在面板「模型」页配置。
 - `tools.toml`：由 `configure_tools.py` 生成；缺失的本地工具（例如未安装 IDA 时的 `ida_headless`）
   不会写入，但可稍后安装并用面板「工具」页添加。
-- 本地嵌入服务：面板「指纹 → 本地嵌入服务」可启动/停止；重启 DSH 后若 8090 未自动拉起，点一次启动，
-  或重跑安装脚本（脚本会先探测已有健康服务，避免重复拉起）。
+- 本地嵌入服务：面板「指纹 → 本地嵌入服务」可启动/停止；Web profile 加载插件时，若 `fingerprint.mode = "local_model"`、
+  `embedding_service.enabled/auto_start = true` 且 `fingerprint.base_url` 指向与 `embedding_service.host/port` 一致的
+  loopback 地址，插件会在后台自动 `ensureStarted`（已有健康服务时 no-op，不接管外部进程；失败写面板状态）。
+  也可在面板关闭 `auto_start`，或重跑安装脚本（脚本会先探测已有健康服务，避免重复拉起）。
 
 ## 4. 给其他 Agent 的安装/验收提示词
 
@@ -140,7 +142,9 @@ dsh web --host <host> --port 3080
 
 - **private repo 下载 release 失败**：`gh auth status` 未登录或 token 无 `repo` 权限；手动下载资产并用
   `--kb-archive/--model-archive` 指向本地文件，或把 `BATON_GH_TOKEN` 配好。
-- **重启后 8090 没起**：插件目前不自动拉起服务；到面板「指纹 → 本地嵌入服务」点启动，或执行
+- **重启后 8090 没起**：确认 `[embedding_service]` 的 `enabled = true`、`auto_start = true`，且
+  `[fingerprint] base_url` 的 host/port 与 `embedding_service.host/port` 一致（默认 `http://127.0.0.1:8090/v1`）；
+  自动启动失败时到面板「指纹 → 本地嵌入服务」查看 error/log_tail 并手动启动，或执行
   `nohup <fp-python> scripts/fingerprint/serve_embeddings.py ...`。安装脚本会先探测，避免重复拉起。
 - **指纹 match 报 “无法连接嵌入服务”**：先看 8090；再确认 `config.toml` 的 base_url/model 与
   `embeddings.meta.json` 的 model 一致。

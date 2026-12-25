@@ -6,6 +6,7 @@ import { createRuntime, reloadRuntime, type PluginRuntime, type RuntimeHolder } 
 import { resolveApiKey } from './llm.ts'
 import { makeSharePolicy } from './privacy.ts'
 import { parseSearchProvider } from './search.ts'
+import { shouldAutoStart } from './service.ts'
 import { BUILTIN_TOOL_NAMES, normalizeCliConfig, validateCliConfig, type CliToolConfig } from './tools.ts'
 import type { AppConfig, SearchConfig } from './types.ts'
 import { charCount, nonEmpty } from './util.ts'
@@ -178,6 +179,8 @@ function sanitizedSearch(runtime: PluginRuntime) {
     max_results: s.max_results,
     count: s.count,
     need_content: s.need_content,
+    rewrite_query: s.rewrite_query,
+    event_terms: s.event_terms,
     ori_question: s.ori_question,
     localization: s.localization,
   }
@@ -245,6 +248,7 @@ async function buildState(holder: RuntimeHolder, sessionId?: string) {
       service: runtime.embeddingService.status(serviceConfig, serviceHealthy),
       service_config: {
         enabled: serviceConfig.enabled,
+        auto_start: serviceConfig.auto_start,
         host: serviceConfig.host,
         port: serviceConfig.port,
         python_path: serviceConfig.python_path ?? null,
@@ -408,6 +412,11 @@ function applyEmbeddingServiceUpdate(root: TomlObject, input: unknown): void {
     if (b === undefined) throw new Error('embedding_service.enabled 必须是布尔值')
     section.enabled = b
   }
+  if (input.auto_start !== undefined) {
+    const b = boolValue(input.auto_start)
+    if (b === undefined) throw new Error('embedding_service.auto_start 必须是布尔值')
+    section.auto_start = b
+  }
   removeIfBlank(section, 'python_path', input.python_path)
   removeIfBlank(section, 'script_path', input.script_path)
   if (input.host !== undefined) {
@@ -486,6 +495,20 @@ function applySearchUpdate(root: TomlObject, input: unknown): void {
     const b = boolValue(input.need_content)
     if (b === undefined) throw new Error('search.need_content 必须是布尔值')
     section.need_content = b
+  }
+  if (input.rewrite_query !== undefined) {
+    const b = boolValue(input.rewrite_query)
+    if (b === undefined) throw new Error('search.rewrite_query 必须是布尔值')
+    section.rewrite_query = b
+  }
+  if (input.event_terms !== undefined) {
+    if (!Array.isArray(input.event_terms)) throw new Error('search.event_terms 必须是字符串数组')
+    const terms: string[] = []
+    for (const item of input.event_terms) {
+      if (typeof item !== 'string') throw new Error('search.event_terms 必须是字符串数组')
+      if (item.trim()) terms.push(item.trim())
+    }
+    section.event_terms = terms
   }
   if (input.clear_api_key === true) delete section.api_key
   else if (typeof input.api_key === 'string' && input.api_key.trim()) section.api_key = input.api_key.trim()
@@ -607,6 +630,16 @@ async function updateConfig(holder: RuntimeHolder, body: Record<string, unknown>
     }
     try { reloadRuntime(holder) } catch { /* ignore */ }
     throw error
+  }
+  try {
+    const runtime = holder.runtime
+    if (shouldAutoStart(runtime.config.fingerprint, runtime.config.embedding_service)) {
+      void runtime.embeddingService
+        .ensureStarted(runtime.config.embedding_service)
+        .catch(() => undefined)
+    }
+  } catch {
+    // A save must succeed even when auto-start cannot be scheduled.
   }
   return buildState(holder, sessionId)
 }
@@ -841,18 +874,28 @@ export function registerPanelRoutes(webCtx: unknown, holder: RuntimeHolder): () 
             if (!['pending', 'confirmed', 'excluded'].includes(status)) {
               throw new Error('status 必须是 pending/confirmed/excluded')
             }
-            // Decisions are addressed by candidate id; find the bucket that owns it.
-            const target = holder.runtime.observer.locate(id)
-            const updated = target?.decide(
+            // A pinned/current session view passes its bucket; the aggregate
+            // view omits it and the decision applies to every bucket holding
+            // this normalized value (same candidate id across sessions).
+            const sessionId = stringValue(body.session_id) ?? querySession(req)
+            const updated = holder.runtime.observer.decide(
               id,
               status as 'pending' | 'confirmed' | 'excluded',
               stringValue(body.note),
+              sessionId,
             )
             if (!updated) {
               sendJson(res, 404, { ok: false, error: '候选不存在' })
               return
             }
-            sendJson(res, 200, { ok: true, candidate: updated, counts: target!.counts() })
+            const view = holder.runtime.observer.view(sessionId)
+            sendJson(res, 200, {
+              ok: true,
+              candidate: updated,
+              counts: view.counts,
+              candidates: view.candidates,
+              session_id: view.session_id,
+            })
             return
           }
           if (method === 'POST' && route === '/observer/ingest') {

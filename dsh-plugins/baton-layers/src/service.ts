@@ -22,6 +22,8 @@ export type EmbeddingServiceState = 'stopped' | 'starting' | 'running' | 'stoppi
 export interface EmbeddingServiceConfig {
   /** Whether the panel should be allowed to supervise the process. */
   enabled: boolean
+  /** Start the service automatically when the web profile loads. */
+  auto_start: boolean
   /** Python interpreter that has torch/transformers installed (absolute path preferred). */
   python_path?: string
   /** Script to run; defaults to the Baton repo script when present. */
@@ -74,6 +76,7 @@ const PROBED_DEFAULTS: { python_path?: string; script_path?: string } = (() => {
 export function defaultEmbeddingServiceConfig(): EmbeddingServiceConfig {
   return {
     enabled: true,
+    auto_start: true,
     python_path: PROBED_DEFAULTS.python_path,
     script_path: PROBED_DEFAULTS.script_path,
     host: '127.0.0.1',
@@ -88,6 +91,7 @@ export function normalizeEmbeddingServiceConfig(raw: Partial<EmbeddingServiceCon
   const base = defaultEmbeddingServiceConfig()
   const next: EmbeddingServiceConfig = {
     enabled: raw.enabled ?? base.enabled,
+    auto_start: raw.auto_start ?? base.auto_start,
     python_path: typeof raw.python_path === 'string' && raw.python_path.trim() ? raw.python_path.trim() : base.python_path,
     script_path: typeof raw.script_path === 'string' && raw.script_path.trim() ? raw.script_path.trim() : base.script_path,
     host: typeof raw.host === 'string' && raw.host.trim() ? raw.host.trim() : base.host,
@@ -105,6 +109,42 @@ export function normalizeEmbeddingServiceConfig(raw: Partial<EmbeddingServiceCon
     throw new Error('embedding_service.start_timeout_secs 必须在 1..600')
   }
   return next
+}
+
+/**
+ * Whether the plugin should try to bring the embedding service up on load.
+ *
+ * Only `local_model` needs the loopback embedding endpoint; `embedding` points
+ * at a remote service and `local` does not embed at all. The config URL must
+ * point at the same loopback endpoint the supervisor would bind, otherwise
+ * starting a process would not help the configured fingerprint backend.
+ */
+export function shouldAutoStart(
+  fingerprint: { mode: string; base_url?: string },
+  service: EmbeddingServiceConfig,
+): boolean {
+  if (!service.enabled || !service.auto_start) return false
+  if (fingerprint.mode !== 'local_model') return false
+  const raw = (fingerprint.base_url ?? '').trim()
+  if (!raw) return false
+  let url: URL
+  try {
+    url = new URL(raw)
+  } catch {
+    return false
+  }
+  if (!['http:', 'https:'].includes(url.protocol)) return false
+  const urlHost = url.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  if (!LOOPBACK_HOSTS.has(urlHost)) return false
+  // The supervisor binds `service.host`; `localhost` is interchangeable with
+  // either loopback literal, but 127.0.0.1 and ::1 are different sockets.
+  const bindHost = service.host.toLowerCase()
+  const hostMatches = urlHost === bindHost
+    ? true
+    : (urlHost === 'localhost' || bindHost === 'localhost')
+  if (!hostMatches) return false
+  const urlPort = url.port ? Number(url.port) : (url.protocol === 'https:' ? 443 : 80)
+  return urlPort === service.port
 }
 
 export interface EmbeddingServiceStatus {
@@ -217,6 +257,53 @@ export class EmbeddingServiceSupervisor {
   private appendLog(chunk: Buffer | string): void {
     const text = typeof chunk === 'string' ? chunk : chunk.toString('utf8')
     this.log = (this.log + text).slice(-LOG_LIMIT)
+  }
+
+  /**
+   * Bring the embedding service up on plugin load, without ever blocking the
+   * profile or throwing into the host plugin pipeline.
+   *
+   * Rules:
+   * - disabled / auto_start=false / already shutting down -> skipped;
+   * - an endpoint that already answers /health is left alone (external or
+   *   previously managed), never adopted or restarted;
+   * - spawn failures are recorded on the supervisor so the panel can show the
+   *   reason, and resolved instead of rejected.
+   */
+  async ensureStarted(
+    config: EmbeddingServiceConfig,
+  ): Promise<{ result: 'healthy' | 'started' | 'skipped' | 'failed'; error?: string }> {
+    if (this.disposed || !config.enabled || !config.auto_start) return { result: 'skipped' }
+    if (this.starting) return { result: 'skipped' }
+    if (this.child && this.child.exitCode === null && !this.child.killed) {
+      return { result: 'healthy' }
+    }
+    try {
+      if (await this.probeHealth(config)) return { result: 'healthy' }
+    } catch {
+      // A failed probe just means "not listening"; start below.
+    }
+    try {
+      await this.start(config)
+      return { result: 'started' }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      // A health check may have succeeded between our probe and start()
+      // (or another process came up): treat a now-healthy endpoint as success
+      // rather than reporting a spurious adopt-refusal error.
+      try {
+        if (await this.probeHealth(config)) {
+          this.error = undefined
+          return { result: 'healthy' }
+        }
+      } catch {
+        // Fall through to report the original start failure.
+      }
+      // start() throws before recording a reason when the script/interpreter
+      // is missing; keep the failure visible to the panel either way.
+      if (!this.error) this.error = `嵌入服务自动启动失败：${message}`
+      return { result: 'failed', error: this.error }
+    }
   }
 
   /** Start the child process and wait for /health; throws on failure. */

@@ -10,6 +10,11 @@ import type {
   SharePolicy,
 } from './types.ts'
 import { defaultSharePolicy, sanitizeQuery, sanitizeText } from './privacy.ts'
+import {
+  DEFAULT_SEARCH_EVENT_TERMS,
+  rewriteSearchQuery,
+  type SearchQueryPlan,
+} from './search_query.ts'
 import { charCount, elapsedMs, nonEmpty, truncateHard } from './util.ts'
 
 const USER_AGENT = 'Baton/0.1'
@@ -61,8 +66,10 @@ export function defaultSearchConfig(): SearchConfig {
   return {
     timeout_secs: 15,
     max_results: 6,
-    count: 6,
+    count: 10,
     need_content: false,
+    rewrite_query: true,
+    event_terms: [...DEFAULT_SEARCH_EVENT_TERMS],
   }
 }
 
@@ -669,6 +676,7 @@ export class SearchService {
     query: string,
     policy: SharePolicy,
     timeoutSecs: number,
+    fallbackOriQuestion?: string,
   ): Promise<RawSearchResult[]> {
     const base = effectiveSearchBaseUrl(this.config)
     if (!base) throw failure('error', '搜索服务配置无效：缺少 base_url')
@@ -793,7 +801,7 @@ export class SearchService {
           count: Math.min(50, Math.max(1, this.config.count)),
           need_content: this.config.need_content,
         }
-        const ori = nonEmpty(this.config.ori_question)
+        const ori = nonEmpty(this.config.ori_question) ?? fallbackOriQuestion
         if (ori) {
           const sanitized = sanitizeText(policy, ori).trim()
           if (sanitized) payload.ori_question = sanitized
@@ -891,10 +899,20 @@ export class SearchService {
         external_calls: 0,
       }
     }
+    // Deterministic query cleanup runs AFTER sanitization so flag-shaped
+    // tokens/secrets are already redacted before event-name patterns see them.
+    // A rewritten query keeps the original sanitized text as DeepSeek's
+    // `ori_question` so provider-side intent/rerank still sees the full query.
+    let plan: SearchQueryPlan = { original: query, query, changed: false, notes: [] }
+    if (config.rewrite_query) {
+      plan = rewriteSearchQuery(query, { eventTerms: config.event_terms })
+    }
+    const effectiveQuery = plan.query
+    const fallbackOriQuestion = plan.changed ? plan.original : undefined
     const timeoutSecs = Math.max(1, config.timeout_secs)
     let raw: RawSearchResult[]
     try {
-      raw = await this.execute(providerKind, query, policy, timeoutSecs)
+      raw = await this.execute(providerKind, effectiveQuery, policy, timeoutSecs, fallbackOriQuestion)
     } catch (error) {
       if (error instanceof SearchFailure) {
         if (error.status !== 'timeout' && error.message.includes('超时')) {
@@ -944,6 +962,9 @@ export class SearchService {
       status: results.length ? 'ok' : 'no_match',
       results,
       provider,
+      query: effectiveQuery,
+      query_changed: plan.changed,
+      query_notes: plan.notes,
       duration_ms: durationMs,
       external_calls: 1,
     }

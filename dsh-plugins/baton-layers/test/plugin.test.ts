@@ -4,7 +4,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { apply } from '../src/index.ts'
+import { apply, maybeAutoStartEmbedding } from '../src/index.ts'
 
 test('plugin: registers the baton tools and status works from embedded KB with no network', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'baton-layers-plugin-'))
@@ -271,4 +271,44 @@ test('plugin: guidance honors guidance.enabled=false from config.toml', () => {
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('plugin: maybeAutoStartEmbedding only schedules auto-start for local_model with matching endpoint', async () => {
+  const calls: number[] = []
+  const runtime = (mode: string, autoStart: boolean, baseUrl: string, port = 8090) => ({
+    config: {
+      fingerprint: { mode, base_url: baseUrl },
+      embedding_service: {
+        enabled: true,
+        auto_start: autoStart,
+        host: '127.0.0.1',
+        port,
+        extra_args: [],
+        start_timeout_secs: 30,
+      },
+    },
+    embeddingService: {
+      ensureStarted: async () => {
+        calls.push(1)
+        return { result: 'started' as const }
+      },
+    },
+  })
+  assert.equal(maybeAutoStartEmbedding(runtime('local_model', true, 'http://127.0.0.1:8090/v1') as never), true)
+  assert.equal(maybeAutoStartEmbedding(runtime('local_model', false, 'http://127.0.0.1:8090/v1') as never), false)
+  assert.equal(maybeAutoStartEmbedding(runtime('local', true, 'http://127.0.0.1:8090/v1') as never), false)
+  assert.equal(maybeAutoStartEmbedding(runtime('local_model', true, 'http://127.0.0.1:9999/v1') as never), false)
+  // A throwing scheduler must not escape into plugin apply().
+  const throwing = {
+    config: runtime('local_model', true, 'http://127.0.0.1:8090/v1').config,
+    embeddingService: {
+      ensureStarted: () => {
+        throw new Error('boom')
+      },
+    },
+  }
+  assert.equal(maybeAutoStartEmbedding(throwing as never), false)
+  // Let the scheduled microtasks settle so the successful call is observed.
+  await new Promise(resolve => setTimeout(resolve, 10))
+  assert.equal(calls.length, 1)
 })

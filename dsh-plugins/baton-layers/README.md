@@ -8,7 +8,8 @@ Baton 三层的**临时 DSH 插件实现**：在独立分支上以 TypeScript �
 - **搜索层**（SearXNG / Tavily / Brave / DuckDuckGo / DeepSeek，查询脱敏、URL 合并去重与来源链）
 - **观察层**（独立监听每次工具结果/参数的疑似 Flag，人工确认或排除；本地 JSON 持久化、事件去重、来源合并）
 - **自动指纹缓存**（`session/event` 维护每个会话的 situation digest；30 秒 ticker 只预热变化 digest；
-  不主动推送，由 `baton_fingerprint_peek` 按需读取；同 digest 命中缓存，过期时同步补算，超时回退 stale）
+  不主动推送，由 `baton_fingerprint_peek` 按需读取；同 digest 命中缓存，过期时同步补算，超时回退 stale；
+  digest 上限 800 字，分段保留 目标≤120 / 最近两条观察各≤150 / 假设尾部≤200，peek 返回实际 `digest`）
 
 同时在 DSH 中提供 **Baton Layers 控制面板**：既可从 **左侧边栏的 Baton Layers 入口** 直接打开（主面板），也在 **设置 → Baton Layers** 中保留入口；warm editorial 风格，不使用大范围蓝绿 hack 配色，用于查看状态、编辑配置、管理本地工具与模型路由、直接调试指纹/搜索/对话，并处理观察层候选 Flag。
 
@@ -21,7 +22,10 @@ Baton 三层的**临时 DSH 插件实现**：在独立分支上以 TypeScript �
 - 工具层的 9 个内置任务类型（`text_analysis`、`inspect`、`shell`、`search`、`fingerprint`、`dialogue`、`model_probe`、`remote_probe`、`read_evidence`）以**目录/元数据**形式出现在 `baton_tools_list` 中；本插件不执行内置任务类型（`baton_tool_run` 只执行本地 CLI 工具）。其中指纹与对话能力通过独立工具 `baton_fingerprint_*` / `baton_dialogue_ask` 提供；通用 shell/文件操作使用 DSH 原生工具。
 - 模型路由移植了 provider/model/pool/role 解析、顺序 failover、超时、OpenAI-compatible chat/embeddings、错误与用量统计；暂未移植模型池 hedge、自动 max_tokens 升级、provider 冷却与自动重试策略。
 - `fingerprint.mode = "local_model"` 沿用 Baton 的外部嵌入端点语义。面板「指纹」页提供**本地嵌入服务**卡：可直接启动/停止 `scripts/fingerprint/serve_embeddings.py`（仅 loopback、只终止本面板启动的进程、启动前先探测端口避免接管外部服务），并显示 PID、健康状态与日志尾部。未配置路径时自动探测 `BATON_FP_PYTHON`/`BATON_FP_SCRIPT` 与本机 fp-venv 布局；也可把服务留在 DSH 之外自行运行。
+- **自动启动嵌入服务**：Web profile 加载插件时，若 `fingerprint.mode = "local_model"`、`embedding_service.enabled/auto_start = true` 且 `fingerprint.base_url` 的 host/port 与 `embedding_service.host/port` 一致，插件会在后台 `ensureStarted`：已有健康服务（外部或已有进程）时 no-op 不接管，启动失败只写入面板状态不抛给宿主，headless profile 不自动启动。面板「指纹」页可关闭 `auto_start`。
+  - 自动启动与面板「启动服务/停止服务」按钮**共享同一个 `EmbeddingServiceSupervisor`**：自动拉起后，面板「指纹 → 本地嵌入服务」会显示 `运行中（本面板托管）`、PID、启动时间与日志；启动过程中显示 `启动中` 并每 1.5 秒自动刷新状态；失败显示 `错误` 与 error/log_tail；面板的「停止服务」也可以停止自动拉起的进程。
 - 搜索层支持 `searxng` / `tavily` / `brave` / `duckduckgo` / `deepseek`，会发起真实网络请求（可能产生费用）；面板调试按钮会直接调用当前配置。
+- 搜索层在 SharePolicy 脱敏之后做确定性 query 清理（`[search] rewrite_query` 默认 true，`event_terms` 默认 `["DASCTF"]`）：剥离当前赛事/赛季/填充词，保护引号短语、CVE/CWE、版本号、文件名、路径/类名/标识符与操作符；剥空则保留原文；DeepSeek 发生改写时把原脱敏 query 作为 `ori_question` 发送；结果返回实际 `query` 与 `query_notes`。默认 `count = 10`、`max_results = 6`，为合并去重留候选余量。
 - `local_model` 保留了与 Rust 版一致的“本地端点”语义（发送 query 前脱敏），但当前未强制 loopback；若配置指向远端地址，请自行确认外发边界（与 Rust 审计报告中的风险一致）。
 - 插件不读写 Baton 的 SQLite/State；配置只从插件配置目录读取。
 
@@ -77,14 +81,14 @@ observer/candidates.json  # 观察层候选 Flag 状态（自动创建，0600）
 
 `config.toml` 还支持：
 
-- `[embedding_service]`：`enabled` / `script_path` / `python_path` / `host`（仅 loopback）/ `port` / `extra_args` / `start_timeout_secs`。
+- `[embedding_service]`：`enabled` / `auto_start` / `script_path` / `python_path` / `host`（仅 loopback）/ `port` / `extra_args` / `start_timeout_secs`。
 - `[guidance]`：`enabled` 与可选 `extra`，控制注入 DSH 系统提示词的分层调用引导。
 
 - 配置中相对路径（如 `kb_path`、`index_path`）**相对配置文件所在目录**解析。
 - `[fingerprint]` 未指定 `kb_path` 时默认使用 `<configDir>/data/knowledge.jsonl`；该文件缺失时回退到插件内嵌的 16 条 KB（`assets/knowledge.jsonl`）。
 - API key 支持 `api_key` 或 `api_key_env`（运行时读取环境变量，不写入日志/错误）。
 - 对话层可直接在 `[dialogue]` 写 legacy 字段 `base_url/api_key/api_key_env/small_model/reasoning_model`，也可使用统一 `[providers/models/pools/roles]` 中的 `dialogue_organizer` / `dialogue_reasoning` 角色。
-- `[search]` 对应 Baton 搜索层（`provider/base_url/api_key/api_key_env/timeout_secs/max_results/count/need_content/ori_question/localization`）。
+- `[search]` 对应 Baton 搜索层（`provider/base_url/api_key/api_key_env/timeout_secs/max_results/count/need_content/rewrite_query/event_terms/ori_question/localization`）。
 - 本机已从 `~/.config/baton` 迁移 `config.toml`（模型/provider/pool/role、fingerprint、search、dialogue）与 `tools.toml` 到 `~/.dsh/config/baton-layers/`，文件权限 0600；其中 `kb_path` / `index_path` 已改写为仓库内数据文件的绝对路径。原有 `~/.config/baton` 保持不变。
 
 ## 注册的工具
@@ -93,10 +97,10 @@ observer/candidates.json  # 观察层候选 Flag 状态（自动创建，0600）
 |---|---|
 | `baton_fingerprint_status` | 指纹层状态/后端/配置检查；本地文件校验，不发起网络请求。 |
 | `baton_fingerprint_match` | 自由文本或材料匹配（`local` / `embedding` / `local_model` + `fusion`），返回候选、分数、来源、匹配字段与固定 KB 引用。 |
-| `baton_fingerprint_peek` | 取回本会话后台预热的指纹快照：同 digest 返回 `source:"cache"`（带 `age_ms`），digest 变化当场补算（≤1.5s），超时返回旧快照并标 `stale:true`；不往对话里推送消息。 |
+| `baton_fingerprint_peek` | 取回本会话后台预热的指纹快照：同 digest 返回 `source:"cache"`（带 `age_ms` 与 `digest`），digest 变化当场补算（≤1.5s），超时返回旧快照并标 `stale:true`；不往对话里推送消息。 |
 | `baton_kb_resolve_reference` | 解析 KB 固定版本历史引用（撤回/授权/归档版本校验，不回退到当前版本）。默认 `authorized=false`；需要读取内容时显式传 `authorized=true`。 |
 | `baton_dialogue_ask` | 两阶段对话咨询，返回建议、依据与每步状态/错误/用量。 |
-| `baton_search` | 调用搜索层查询公开搜索服务，查询按 SharePolicy 脱敏，返回合并来源后的结果与状态（未配置/超时/错误/无结果）。 |
+| `baton_search` | 调用搜索层查询公开搜索服务；按 SharePolicy 脱敏后剥离当前赛事/赛季噪声（保留版本/CVE/引号/标识符），返回实际发送的 `query`、合并来源后的结果与状态（未配置/超时/错误/无结果）。 |
 | `baton_tools_list` | 工具层目录与可用性（内置元数据 + 本地 CLI），含 warnings。 |
 | `baton_tool_run` | 执行 `tools.toml` 中 enabled 且 `scope="local"` 的本地 CLI 工具：按模板渲染、POSIX shell 转义、会话工作目录、干净环境、输出上限与超时。 |
 
@@ -118,8 +122,10 @@ observer/candidates.json  # 观察层候选 Flag 状态（自动创建，0600）
 
 - 插件监听 DSH 的 `tools/result` 事件：每次成功工具调用（包括原生 `bash`、文件工具和 DSH MCP 工具如 `mcp__ida-pro-mcp__*`）的文本结果都会离线扫描 `flag{...}` / `CTF{...}` 等形态；命中后写入候选池并去重。
 - 也监听 `tools/pre-execute` 的工具参数（例如 bash 命令、写入内容），在结果回显前即可记录疑似 Flag；任何异常都被吞掉，不会影响工具调用。
-- 复用 Baton 的检测规则：按行定位、300 字符摘录窗口、跳过 C/C++ `*_t{数字}` 与 `try{...}` / `struct{...}` 等代码构造、标准候选形态不做白名单过滤。
+- 复用 Baton 的检测规则：按行定位、300 字符摘录窗口、跳过 C/C++ `*_t{数字}`、`try{...}` / `struct{...}` / LaTeX / 正则体 / CSS 声明 / 空白与纯点号占位符；引号 `'` 与 `"` 不再作为代码特征（修复 `DASCTF{...'...}` 类漏报）；`0CTF{...}` 这类数字开头前缀按完整值捕获；JSON 转义里的 `\nflag{...}` 还原为 `flag{...}`，不产生 `nflag{...}` 假值。
+- `baton_search` 的查询与结果属于外部不可信参考资料，不进入候选池（避免 Flysystem `AbstractAdapter{}` 一类代码片段误报）；`tools/pre-execute` 来源记为 `kind = "input"`，便于与工具结果区分。
 - **按会话分桶**：每个会话一个独立候选文件 `observer/sessions/<bucket>/candidates.json`（`<bucket>` 为 session id，非法字符会被哈希）；没有 session 归属的事件落入 `_global` 桶。面板读取时按当前选中的 DSH 会话取桶（`?session=`），「全部会话」视图才聚合所有桶；不同会话的候选互不混淆。旧版 `observer/candidates.json` 中有数据时，首次打开会迁移到 `_global` 桶。
+- **跨会话同值合并**：聚合视图按规范化值（candidate id）合并各桶记录，合并 `sources` / `session_ids` / 首末时间，状态优先级 `confirmed > pending > excluded`；聚合视图下的决定应用到所有含该值的桶，单会话视图只改当前桶。
 - 每个候选按规范化值与材料版本分组；同一 `event_id`（工具名 + call_id + 索引）重放不会重复告警；同一值来自不同工具/调用会合并来源；人工决定（`pending`/`confirmed`/`excluded`）持久化且不会被新来源覆盖。
 - 观察层不自动提交、不自动确认、不改写任何事实；候选数据保存在 `<configDir>/observer/candidates.json`（0600，原子写）。
 

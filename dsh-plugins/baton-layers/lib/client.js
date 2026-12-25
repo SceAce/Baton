@@ -558,7 +558,7 @@ function Overview({ data, onTab, onReload, onCopy, reloading, test, onGuidance, 
   )
 }
 
-function FingerprintTab({ data, draft, onChange, onSave, onReset, saving, secret, onSecret, clear, onClear, testText, onTestText, onTest, testing, result, markers, onMarkers, servicePhase, onService, serviceDraft, onServiceDraftChange, onServiceSave, serviceSaving }) {
+function FingerprintTab({ data, draft, onChange, onSave, onReset, saving, secret, onSecret, clear, onClear, testText, onTestText, onTest, testing, result, markers, onMarkers, servicePhase, onService, onServiceRefresh, serviceDraft, onServiceDraftChange, onServiceSave, serviceSaving }) {
   if (!draft) return null
   const set = (key, value) => onChange(Object.assign({}, draft, { [key]: value }))
   const st = data.fingerprint.status || {}
@@ -568,11 +568,12 @@ function FingerprintTab({ data, draft, onChange, onSave, onReset, saving, secret
   const setSvc = (key, value) => onServiceDraftChange(Object.assign({}, svcDraft, { [key]: value }))
   const busy = servicePhase === 'starting' || servicePhase === 'stopping'
   const tone = svc.healthy ? 'ok' : (svc.state === 'error' ? 'err' : 'warn')
+  const stateLabel = svc.healthy ? '运行中' : svc.state === 'starting' ? '启动中' : svc.state === 'stopping' ? '停止中' : svc.state === 'error' ? '错误' : '未运行'
   return h(React.Fragment, null,
     h(Card, {
       title: '本地嵌入服务', icon: 'layers', tint: true,
       subtitle: 'local_model 指纹依赖本地 OpenAI 兼容嵌入端点（serve_embeddings.py）。面板可托管启停；停止时只终止本面板启动的进程。',
-      right: h('div', { className: 'bl-row' }, h(Pill, { tone }, svc.healthy ? '运行中' : (svc.state === 'error' ? '错误' : '未运行')), h(Tag, null, svc.base_url || ('http://' + (svcCfg.host || '127.0.0.1') + ':' + (svcCfg.port || 8090)))),
+      right: h('div', { className: 'bl-row' }, h(Pill, { tone }, stateLabel), h(Tag, null, svc.base_url || ('http://' + (svcCfg.host || '127.0.0.1') + ':' + (svcCfg.port || 8090)))),
     },
       h('dl', { className: 'bl-kv' },
         h('dt', null, '状态'), h('dd', null, (svc.state || 'stopped') + (svc.managed ? '（本面板托管）' : svc.healthy ? '（外部进程）' : '')),
@@ -595,10 +596,13 @@ function FingerprintTab({ data, draft, onChange, onSave, onReset, saving, secret
         h(Field, { label: 'port', hint: '默认 8090；需与指纹 base_url 一致。' },
           h(NumberInput, { value: svcDraft.port, step: 1, min: 1, max: 65535, onChange: v => setSvc('port', v) })),
         h(Field, { label: 'start_timeout_secs', hint: '首次加载模型可能需要数十秒。' },
-          h(NumberInput, { value: svcDraft.start_timeout_secs, step: 5, min: 1, max: 600, onChange: v => setSvc('start_timeout_secs', v) }))),
+          h(NumberInput, { value: svcDraft.start_timeout_secs, step: 5, min: 1, max: 600, onChange: v => setSvc('start_timeout_secs', v) })),
+        h(Field, { label: 'auto_start', hint: 'Web profile 启动时若 8090 不健康则后台拉起；已有外部健康服务时不会接管。', className: 'span-2' },
+          h(Toggle, { checked: svcDraft.auto_start !== false, onChange: v => setSvc('auto_start', v), label: svcDraft.auto_start !== false ? '开启自动启动' : '关闭自动启动' }))),
       h('div', { className: 'bl-actions' },
         h('span', { className: 'bl-field-hint' }, '启动会加载本地模型，CPU 上可能需要数十秒；停止仅作用于面板启动的进程。'),
         h('div', { className: 'bl-row' },
+          h('button', { className: 'bl-btn ghost', onClick: onServiceRefresh, disabled: busy }, '刷新状态'),
           h('button', { className: 'bl-btn ghost', onClick: onServiceSave, disabled: serviceSaving }, serviceSaving ? '保存中…' : '保存服务配置'),
           h('button', { className: 'bl-btn primary', onClick: () => onService('start'), disabled: busy || svc.managed }, busy ? '启动中…' : '启动服务'),
           h('button', { className: 'bl-btn ghost', onClick: () => onService('stop'), disabled: busy || !svc.managed }, servicePhase === 'stopping' ? '停止中…' : '停止服务')))),
@@ -731,10 +735,13 @@ function SearchTab({ data, draft, onChange, onSave, onReset, saving, secret, onS
           h(NumberInput, { value: draft.count, step: 1, min: 0, onChange: v => set('count', v) })),
         h('div', { className: 'bl-field' },
           h('span', { className: 'bl-field-label' }, '选项'),
-          h(Toggle, { checked: draft.need_content, onChange: v => set('need_content', v), label: 'need_content（请求完整内容）' })),
+          h(Toggle, { checked: draft.need_content, onChange: v => set('need_content', v), label: 'need_content（请求完整内容）' }),
+          h(Toggle, { checked: draft.rewrite_query !== false, onChange: v => set('rewrite_query', v), label: 'rewrite_query（剥离当前赛事/赛季噪声与填充词，保留版本/CVE/引号/标识符）' })),
+        h(Field, { label: 'event_terms', hint: '逗号分隔的当前赛事品牌名（如 DASCTF）；只剥离这些赛事名及邻接年份/赛季，历史年份保留。' },
+          h(TextInput, { mono: true, value: (draft.event_terms || []).join(', '), onChange: v => set('event_terms', v.split(/[,，]/).map(s => s.trim()).filter(Boolean)) })),
         h(Field, { label: 'ori_question', hint: '原问题（DeepSeek 可选，发送前脱敏）。' },
           h(TextInput, { value: draft.ori_question || '', onChange: v => set('ori_question', v) })),
-        h(Field, { label: 'localization', hint: '语言/地区提示（DeepSeek 可选，发送前脱敏）。' },
+        h(Field, { label: 'localization', hint: '本地化 IP 地址（DeepSeek 可选，非语言/地区；发送前脱敏）。' },
           h(TextInput, { value: draft.localization || '', onChange: v => set('localization', v) }))),
       h('div', { className: 'bl-actions' },
         h('span', { className: 'bl-field-hint' }, '当前 provider：' + (data.search.provider || '未配置') + ' · ' + (data.search.configured ? '已配置' : '未配置')),
@@ -764,6 +771,9 @@ function SearchResultView({ result }) {
       h(Tag, null, (outcome.duration_ms || 0) + ' ms'),
       h(Tag, null, 'external_calls ' + (outcome.external_calls || 0)),
       outcome.usage && h(Tag, null, '$' + Number(outcome.usage.cost_usd || 0).toFixed(5))),
+    outcome.query && h('div', { className: 'bl-note', style: { marginTop: 8 } },
+      '实际发送 query：', h('span', { className: 'bl-mono' }, outcome.query),
+      outcome.query_changed ? '（已改写：' + (outcome.query_notes || []).join(', ') + '）' : ''),
     outcome.error && h('div', { className: 'bl-note err', style: { marginTop: 8 } }, outcome.error),
     results.length > 0
       ? h('div', { className: 'bl-result-list' },
@@ -1378,11 +1388,34 @@ function BatonPanel() {
     setRoles(prev => (prev && Object.keys(prev).length) ? prev : Object.assign({}, payload.models.roles || {}))
   }, [])
 
+  // Lightweight status refresh used by the service card: re-reads /state
+  // without resetting unsaved drafts on other tabs.
+  const refreshService = useCallback(async () => {
+    try {
+      mergeServerState(await api('/state'))
+    } catch { /* status refresh is best effort */ }
+  }, [mergeServerState])
+
+  // Auto-start runs in the background when the web profile loads. While the
+  // supervisor is starting/stopping (or a managed child is still booting),
+  // poll /state so the panel transitions 启动中 -> 运行中 without a manual
+  // reload; this is the same supervisor/manual buttons, so PID/error/buttons
+  // all reflect the auto-started process.
+  const serviceState = data && data.fingerprint && data.fingerprint.service ? data.fingerprint.service.state : ''
+  const serviceManaged = !!(data && data.fingerprint && data.fingerprint.service && data.fingerprint.service.managed)
+  const serviceHealthy = !!(data && data.fingerprint && data.fingerprint.service && data.fingerprint.service.healthy)
+  useEffect(() => {
+    if (!(serviceState === 'starting' || serviceState === 'stopping' || (serviceManaged && !serviceHealthy))) return
+    const timer = setInterval(refreshService, 1500)
+    return () => clearInterval(timer)
+  }, [serviceState, serviceManaged, serviceHealthy, refreshService])
+
   const saveServiceConfig = useCallback(async () => {
     if (!serviceDraft) return
     setPhase(p => Object.assign({}, p, { service: 'saving' }))
     try {
       const body = { embedding_service: {
+        auto_start: serviceDraft.auto_start !== false,
         host: serviceDraft.host,
         port: serviceDraft.port,
         start_timeout_secs: serviceDraft.start_timeout_secs,
@@ -1524,19 +1557,6 @@ function BatonPanel() {
     reloadObserver()
   }, [observerSessionView, reloadObserver])
 
-  const decideCandidate = useCallback(async (id, status) => {
-    setPhase(p => Object.assign({}, p, { observer: 'busy' }))
-    try {
-      await api('/observer/decision', { method: 'POST', body: { id, status } })
-      await reloadObserver()
-      notify(status === 'confirmed' ? '已确认为 Flag' : status === 'excluded' ? '已排除' : '已恢复待确认')
-    } catch (e) {
-      notify(e instanceof Error ? e.message : String(e), 'error')
-    } finally {
-      setPhase(p => Object.assign({}, p, { observer: '' }))
-    }
-  }, [reloadObserver, notify])
-
   // Resolve the observer target session for a write:
   //   'all'     -> null (aggregate; caller must pass all:true for clear)
   //   'current' -> the selected DSH session (api() injects it)
@@ -1549,6 +1569,24 @@ function BatonPanel() {
     if (observerSessionView === 'current') return liveSession
     return observerSessionView
   }, [observerSessionView, followedSession])
+
+  const decideCandidate = useCallback(async (id, status) => {
+    setPhase(p => Object.assign({}, p, { observer: 'busy' }))
+    try {
+      // The aggregate view has no session target: the server applies the
+      // decision to every bucket holding this normalized value. A pinned or
+      // current-session view passes its explicit bucket.
+      const target = observerTargetSession()
+      const body = target ? { id, status, session_id: target } : { id, status }
+      await api('/observer/decision', { method: 'POST', body, session: target })
+      await reloadObserver()
+      notify(status === 'confirmed' ? '已确认为 Flag' : status === 'excluded' ? '已排除' : '已恢复待确认')
+    } catch (e) {
+      notify(e instanceof Error ? e.message : String(e), 'error')
+    } finally {
+      setPhase(p => Object.assign({}, p, { observer: '' }))
+    }
+  }, [reloadObserver, notify, observerTargetSession])
 
   const clearCandidates = useCallback(async status => {
     setPhase(p => Object.assign({}, p, { observer: 'busy' }))
@@ -1642,7 +1680,7 @@ function BatonPanel() {
       data, draft: fp, onChange: setFp, onSave: saveFp, onReset: () => setFp(data.fingerprint.config), saving: phase.fingerprint === 'saving',
       secret: secrets.fp, onSecret: v => setSecrets(s => Object.assign({}, s, { fp: v })), clear: clears.fp, onClear: v => setClears(c => Object.assign({}, c, { fp: v })),
       testText: fpTestText, onTestText: setFpTestText, onTest: testFingerprint, testing: phase.fp === 'testing', result: fpTestResult, markers, onMarkers: setMarkers,
-      servicePhase: phase.service, onService: controlService,
+      servicePhase: phase.service, onService: controlService, onServiceRefresh: refreshService,
       serviceDraft, onServiceDraftChange: setServiceDraft, onServiceSave: saveServiceConfig, serviceSaving: phase.service === 'saving',
     }),
     tab === 'search' && h(SearchTab, {

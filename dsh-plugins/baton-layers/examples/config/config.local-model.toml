@@ -18,6 +18,7 @@ kb_share_allowed = false
 # 面板里的「本地嵌入服务」卡使用这里；也可手工启动 serve_embeddings.py。
 [embedding_service]
 enabled = true
+auto_start = true
 script_path = "__REPO_DIR__/scripts/fingerprint/serve_embeddings.py"
 python_path = "__FP_PYTHON__"
 host = "127.0.0.1"
@@ -36,8 +37,10 @@ base_url = "https://api.deepseek.com/v1"
 api_key_env = "DEEPSEEK_API_KEY"
 timeout_secs = 20
 max_results = 6
-count = 6
+count = 10
 need_content = false
+rewrite_query = true
+event_terms = ["DASCTF"]
 
 # 对话层（可选）：把下方注释取消并把 KEY 放到环境变量里。
 # [dialogue]

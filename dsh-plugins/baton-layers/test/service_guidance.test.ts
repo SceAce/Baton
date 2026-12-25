@@ -7,6 +7,7 @@ import { join } from 'node:path'
 import {
   defaultEmbeddingServiceConfig,
   normalizeEmbeddingServiceConfig,
+  shouldAutoStart,
   EmbeddingServiceSupervisor,
   type EmbeddingServiceConfig,
 } from '../src/service.ts'
@@ -114,6 +115,10 @@ test('guidance: text carries routing rules and honors the enable switch', () => 
   assert.ok(text.includes('baton_search'))
   assert.ok(text.includes('baton_tool_run'))
   assert.ok(text.includes('baton_kb_resolve_reference'))
+  assert.ok(text.includes('baton_fingerprint_peek'))
+  assert.ok(text.includes('no_match'))
+  assert.ok(text.includes('quotes'))
+  assert.ok(text.includes('web_search'))
   // IDA GUI MCP needs a running IDA; the headless idalib tool is the fallback route.
   assert.ok(text.includes('ida_headless'))
   assert.ok(text.includes('mcp__ida-pro-mcp__*'))
@@ -160,6 +165,7 @@ mode = "local"
 [embedding_service]
 host = "127.0.0.1"
 port = 8091
+auto_start = false
 python_path = "./venv/bin/python"
 script_path = "./serve.py"
 extra_args = ["--device", "cpu"]
@@ -173,6 +179,7 @@ extra = "额外规则"
     assert.equal(loaded.config.embedding_service.port, 8091)
     assert.equal(loaded.config.embedding_service.host, '127.0.0.1')
     assert.equal(loaded.config.embedding_service.start_timeout_secs, 90)
+    assert.equal(loaded.config.embedding_service.auto_start, false)
     assert.deepEqual(loaded.config.embedding_service.extra_args, ['--device', 'cpu'])
     assert.equal(loaded.config.embedding_service.script_path, join(dir, 'serve.py'))
     assert.equal(loaded.config.guidance.enabled, false)
@@ -182,6 +189,7 @@ extra = "额外规则"
     const defaults = loadAppConfig(join(dir, 'empty'))
     assert.equal(defaults.config.embedding_service.port, 8090)
     assert.equal(defaults.config.embedding_service.host, '127.0.0.1')
+    assert.equal(defaults.config.embedding_service.auto_start, true)
     assert.equal(defaults.config.guidance.enabled, true)
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -340,4 +348,72 @@ test('service: a late exit from a timed-out child cannot clear a newer child', a
   const status = supervisor.status(configFor({ script_path: script, python_path: script }), true)
   assert.equal(status.managed, true)
   assert.equal(status.pid, newChild.pid)
+})
+
+test('service: auto_start defaults on and auto-start is gated to local_model + matching loopback endpoint', () => {
+  const defaults = defaultEmbeddingServiceConfig()
+  assert.equal(defaults.auto_start, true)
+  assert.equal(normalizeEmbeddingServiceConfig({ auto_start: false }).auto_start, false)
+  const service = configFor({ auto_start: true, host: '127.0.0.1', port: 8090 })
+  assert.equal(shouldAutoStart({ mode: 'local_model', base_url: 'http://127.0.0.1:8090/v1' }, service), true)
+  assert.equal(shouldAutoStart({ mode: 'local_model', base_url: 'http://localhost:8090/v1' }, service), true)
+  assert.equal(shouldAutoStart({ mode: 'local_model', base_url: 'http://[::1]:8090/v1' }, service), false, 'host must match the configured bind host')
+  assert.equal(shouldAutoStart({ mode: 'local', base_url: 'http://127.0.0.1:8090/v1' }, service), false)
+  assert.equal(shouldAutoStart({ mode: 'embedding', base_url: 'http://127.0.0.1:8090/v1' }, service), false)
+  assert.equal(shouldAutoStart({ mode: 'local_model', base_url: 'http://127.0.0.1:9999/v1' }, service), false)
+  assert.equal(shouldAutoStart({ mode: 'local_model', base_url: 'https://emb.example.com/v1' }, service), false)
+  assert.equal(shouldAutoStart({ mode: 'local_model' }, service), false)
+  assert.equal(shouldAutoStart({ mode: 'local_model', base_url: 'http://127.0.0.1:8090/v1' }, configFor({ auto_start: false })), false)
+  assert.equal(shouldAutoStart({ mode: 'local_model', base_url: 'http://127.0.0.1:8090/v1' }, configFor({ enabled: false })), false)
+})
+
+test('service: ensureStarted is a no-op when healthy, disabled, or already running', async () => {
+  let spawned = 0
+  const healthy = new EmbeddingServiceSupervisor({
+    fetch: async () => new Response('', { status: 200 }),
+    spawn: (() => { spawned += 1; throw new Error('must not spawn') }) as any,
+  })
+  assert.deepEqual(await healthy.ensureStarted(configFor()), { result: 'healthy' })
+  assert.equal(spawned, 0)
+
+  const disabled = new EmbeddingServiceSupervisor({
+    fetch: async () => new Response('', { status: 503 }),
+    spawn: (() => { spawned += 1; throw new Error('must not spawn') }) as any,
+  })
+  assert.deepEqual(await disabled.ensureStarted(configFor({ enabled: false })), { result: 'skipped' })
+  assert.deepEqual(await disabled.ensureStarted(configFor({ auto_start: false })), { result: 'skipped' })
+  assert.equal(spawned, 0)
+})
+
+test('service: ensureStarted records a missing-script failure instead of throwing', async () => {
+  const supervisor = new EmbeddingServiceSupervisor({
+    fetch: async () => new Response('', { status: 503 }),
+    spawn: (() => { throw new Error('must not spawn') }) as any,
+  })
+  const outcome = await supervisor.ensureStarted(configFor({ script_path: '/tmp/definitely-missing/serve.py' }))
+  assert.equal(outcome.result, 'failed')
+  assert.match(outcome.error ?? '', /嵌入服务自动启动失败/)
+  assert.match(supervisor.status(configFor(), false).error ?? '', /serve_embeddings\.py/)
+})
+
+test('service: ensureStarted spawns once and becomes running', async () => {
+  const script = new URL(import.meta.url).pathname
+  const { child } = fakeChild()
+  let spawned = 0
+  let healthy = false
+  const supervisor = new EmbeddingServiceSupervisor({
+    fetch: async () => new Response('', { status: healthy ? 200 : 503 }),
+    spawn: (() => { spawned += 1; return child }) as any,
+  })
+  const pending = supervisor.ensureStarted(configFor({ script_path: script, python_path: script, start_timeout_secs: 5 }))
+  setTimeout(() => { healthy = true }, 250)
+  assert.deepEqual(await pending, { result: 'started' })
+  assert.equal(spawned, 1)
+  // A second ensureStarted while managed is healthy: no second spawn.
+  assert.deepEqual(await supervisor.ensureStarted(configFor({ script_path: script, python_path: script })), { result: 'healthy' })
+  assert.equal(spawned, 1)
+  const exitPromise = supervisor.stop()
+  child.exitCode = 0
+  child.emit('exit', 0, null)
+  await exitPromise
 })

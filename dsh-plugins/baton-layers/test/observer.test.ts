@@ -52,6 +52,30 @@ test('observer detect: skips C++ brace-init and code constructs', () => {
   assert.deepEqual(found.map(c => c.value), ['flag{kept_here}'])
 })
 
+test('observer detect: keeps apostrophes and 0CTF prefixes, skips placeholders and code noise', () => {
+  const text = [
+    "DASCTF{it's_a_demo_flag!}",
+    "CTF2{another'one}",
+    '0CTF{zero_leading_prefix}',
+    'NSSCTF{normal_flag}',
+    'secret:DASCTF{key:value}',
+    'AbstractAdapter{ }',
+    'flag{...}',
+    '\\section{intro} \\mathbf{x} \\limits_{n}',
+    'DASCTF{[A-Za-z0-9_]+}',
+    'div{color:red} .btn{color:red} a:hover{color:red}',
+    'finally{cleanup}',
+    'try{ return 1 } struct{ int x; }',
+  ].join('\n')
+  assert.deepEqual(detectCandidatesInText(text).map(c => c.value), [
+    "DASCTF{it's_a_demo_flag!}",
+    "CTF2{another'one}",
+    '0CTF{zero_leading_prefix}',
+    'NSSCTF{normal_flag}',
+    'DASCTF{key:value}',
+  ])
+})
+
 test('observer detect: long line excerpt windows around match and stays bounded', () => {
   const prefix = 'p'.repeat(500)
   const suffix = 's'.repeat(500)
@@ -256,6 +280,7 @@ test('observer integration: ctx.on tools/result and pre-execute feed candidates'
     const after = new CandidateStore(join(dir, 'observer', 'sessions', 'session-abc', 'candidates.json'))
     assert.equal(after.counts().total, 2)
     assert.ok(after.list().some(c => c.value === 'CTF{input_found}'))
+    assert.equal(after.list().find(c => c.value === 'CTF{input_found}')?.sources[0]?.kind, 'input')
 
     // Error results are ignored.
     resultListener(
@@ -264,6 +289,15 @@ test('observer integration: ctx.on tools/result and pre-execute feed candidates'
     )
     const afterError = new CandidateStore(join(dir, 'observer', 'sessions', 'session-abc', 'candidates.json'))
     assert.equal(afterError.counts().total, 2)
+
+    // baton_search snippets are external reference text; they must not create
+    // candidates (Flysystem `AbstractAdapter{}` / code fragments were noise).
+    resultListener(
+      { name: 'baton_search', callId: 'call-search', agent: { id: 'session-abc' } },
+      { isError: false, content: [{ type: 'text', text: '{"results":[{"summary":"AbstractAdapter{ } and flag{search_noise}"}]}' }] },
+    )
+    const afterSearch = new CandidateStore(join(dir, 'observer', 'sessions', 'session-abc', 'candidates.json'))
+    assert.equal(afterSearch.counts().total, 2)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -295,7 +329,10 @@ test('observer integration: escaped newlines in JSON values do not create nflag 
     // No agent on this call: candidates land in the shared `_global` bucket.
     const store = new CandidateStore(join(dir, 'observer', 'sessions', '_global', 'candidates.json'))
     assert.deepEqual(store.list().map(c => c.value), ['flag{nl_real}'])
-    assert.equal(detectCandidatesInText(JSON.stringify('hello\nflag{x}')).some(c => c.value === 'nflag{x}'), true)
+    // Raw JSON text still yields the real value, never an `nflag{...}` alias.
+    const fromJson = detectCandidatesInText(JSON.stringify('hello\nflag{x}')).map(c => c.value)
+    assert.deepEqual(fromJson, ['flag{x}'])
+    assert.equal(fromJson.includes('nflag{x}'), false)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
@@ -358,6 +395,46 @@ test('observer hub: clearAll clears every bucket, single clear only touches one'
     const removedAll = hub.clearAll()
     assert.equal(removedAll, 2) // session-b + global
     assert.equal(hub.view().counts.total, 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('observer hub: same value across sessions merges in aggregate and decision propagates', async () => {
+  const { ObserverHub } = await import('../src/observer.ts')
+  const dir = mkdtempSync(join(tmpdir(), 'baton-layers-observer-merge-'))
+  try {
+    const hub = new ObserverHub(join(dir, 'observer'))
+    const value = 'DASCTF{same_value_two_sessions}'
+    hub.store('session-a').ingestToolResult({ toolName: 'bash', callId: 'a1', sessionId: 'session-a', text: `found ${value}` })
+    hub.store('session-b').ingestToolResult({ toolName: 'bash', callId: 'b1', sessionId: 'session-b', text: `again ${value}` })
+
+    const all = hub.view()
+    assert.equal(all.counts.total, 1, 'aggregate counts unique values, not per-bucket rows')
+    assert.equal(all.candidates.length, 1)
+    assert.equal(all.candidates[0]?.sources.length, 2)
+    assert.deepEqual(all.candidates[0]?.session_ids?.sort(), ['session-a', 'session-b'])
+    assert.equal(hub.view('session-a').candidates.length, 1)
+    assert.equal(hub.view('session-b').candidates.length, 1)
+
+    const id = all.candidates[0]!.id
+    // Decision from the aggregate view applies to every bucket holding the id.
+    assert.equal(hub.decide(id, 'confirmed', 'aggregate confirm')?.status, 'confirmed')
+    assert.equal(hub.view('session-a').candidates[0]?.status, 'confirmed')
+    assert.equal(hub.view('session-b').candidates[0]?.status, 'confirmed')
+    assert.equal(hub.view().counts.confirmed, 1)
+
+    // A pinned/current-session decision only changes that bucket.
+    assert.equal(hub.decide(id, 'excluded', 'single session reject', 'session-a')?.status, 'excluded')
+    assert.equal(hub.view('session-a').candidates[0]?.status, 'excluded')
+    assert.equal(hub.view('session-b').candidates[0]?.status, 'confirmed')
+    // Aggregate precedence: confirmed wins over excluded.
+    assert.equal(hub.view().candidates[0]?.status, 'confirmed')
+
+    // Excluding from the aggregate view propagates to both buckets.
+    assert.equal(hub.decide(id, 'excluded', 'reject everywhere')?.status, 'excluded')
+    assert.equal(hub.view('session-b').candidates[0]?.status, 'excluded')
+    assert.equal(hub.view().candidates[0]?.status, 'excluded')
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

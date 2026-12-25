@@ -6,7 +6,8 @@ import { FingerprintAutoCache, buildSituationDigest } from './fingerprint/auto.t
 import { resolveReference } from './fingerprint/release.ts'
 import { registerPanelRoutes } from './panel.ts'
 import { defaultSharePolicy, makeSharePolicy } from './privacy.ts'
-import { createRuntimeHolder, type RuntimeHolder } from './runtime.ts'
+import { createRuntimeHolder, type PluginRuntime, type RuntimeHolder } from './runtime.ts'
+import { shouldAutoStart } from './service.ts'
 import { executeLocalCliTool } from './tools.ts'
 import type {
   DialogueRequest,
@@ -56,9 +57,30 @@ function contentText(content: unknown): string {
 function toolResultText(result: unknown): string {
   const record = asRecord(result)
   const parts: string[] = []
-  const content = contentText(record.content)
-  if (content) parts.push(content)
   const value = record.value
+  // DSH tool results usually carry both a rendered `content` (Baton tools
+  // pretty-print JSON) and the raw `value`. When content is exactly the JSON
+  // rendering of value, scanning it would re-read the same strings with JSON
+  // escapes (`\n` glue) and produce `nflag{...}` duplicates; scan value leaves
+  // only in that case.
+  let valueJson: string | undefined
+  if (value !== undefined) {
+    try {
+      valueJson = JSON.stringify(value)
+    } catch {
+      valueJson = undefined
+    }
+  }
+  let content = contentText(record.content)
+  if (content && valueJson !== undefined) {
+    try {
+      const parsed = JSON.parse(content) as unknown
+      if (JSON.stringify(parsed) === valueJson) content = ''
+    } catch {
+      // Not JSON (or mixed prose): scan it as plain text.
+    }
+  }
+  if (content) parts.push(content)
   if (value !== undefined) {
     collectStringLeaves(value, parts)
   }
@@ -90,6 +112,24 @@ function collectStringLeaves(value: unknown, out: string[], depth = 0): void {
 export interface BatonLayersConfig {
   /** Plugin config directory; defaults to `$DSH_HOME/config/baton-layers`. */
   configDir?: string
+}
+
+/**
+ * Schedule the local embedding service when the fingerprint backend needs it.
+ * Returns whether a start attempt was scheduled; never throws or blocks.
+ */
+export function maybeAutoStartEmbedding(
+  runtime: Pick<PluginRuntime, 'config' | 'embeddingService'>,
+): boolean {
+  try {
+    if (!shouldAutoStart(runtime.config.fingerprint, runtime.config.embedding_service)) return false
+    void runtime.embeddingService
+      .ensureStarted(runtime.config.embedding_service)
+      .catch(() => undefined)
+    return true
+  } catch {
+    return false
+  }
 }
 
 interface ToolDefinitionLike {
@@ -226,6 +266,10 @@ export function apply(ctx: Context, rawConfig: BatonLayersConfig = {}): void {
           if (asRecord(result).isError === true) return
           const execRecord = asRecord(exec)
           const toolName = typeof execRecord.name === 'string' ? execRecord.name : 'tool'
+          // Public search snippets are external, untrusted reference text (and
+          // frequently contain code such as `AbstractAdapter{}`); they are not
+          // evidence of a challenge flag, so keep them out of the candidate pool.
+          if (toolName === 'baton_search') return
           const callId = typeof execRecord.callId === 'string' ? execRecord.callId : undefined
           const sessionId = sessionIdFromAgent(execRecord.agent)
           const text = toolResultText(result)
@@ -241,13 +285,21 @@ export function apply(ctx: Context, rawConfig: BatonLayersConfig = {}): void {
         try {
           const execRecord = asRecord(exec)
           const toolName = typeof execRecord.name === 'string' ? execRecord.name : 'tool'
-          const callId = typeof execRecord.callId === 'string' ? execRecord.callId : undefined
-          const sessionId = sessionIdFromAgent(execRecord.agent)
-          const leaves: string[] = []
-          collectStringLeaves(execRecord.arguments ?? {}, leaves)
-          const text = leaves.join('\n')
-          if (text && text.length <= 200_000 && detectCandidatesInText(text).length) {
-            rt().observer.store(sessionId).ingestToolResult({ toolName, callId: callId ? `${callId}:input` : undefined, sessionId, text })
+          if (toolName !== 'baton_search') {
+            const callId = typeof execRecord.callId === 'string' ? execRecord.callId : undefined
+            const sessionId = sessionIdFromAgent(execRecord.agent)
+            const leaves: string[] = []
+            collectStringLeaves(execRecord.arguments ?? {}, leaves)
+            const text = leaves.join('\n')
+            if (text && text.length <= 200_000 && detectCandidatesInText(text).length) {
+              rt().observer.store(sessionId).ingestToolResult({
+                toolName,
+                callId: callId ? `${callId}:input` : undefined,
+                sessionId,
+                text,
+                kind: 'input',
+              })
+            }
           }
         } catch {
           // ignore observer failures
@@ -327,6 +379,10 @@ export function apply(ctx: Context, rawConfig: BatonLayersConfig = {}): void {
     if (typeof injectFn === 'function') {
       injectFn.call(ctx, ['webServer'], (webCtx: unknown) => {
         registerPanelRoutes(webCtx, holder)
+        // The web profile owns the long-lived DSH process; bring the local
+        // embedding endpoint up in the background when the fingerprint backend
+        // needs it. Never blocks plugin load and never throws into the host.
+        maybeAutoStartEmbedding(rt())
       })
     }
   } catch {
@@ -447,7 +503,7 @@ export function apply(ctx: Context, rawConfig: BatonLayersConfig = {}): void {
   register(
     makeTool(
       'baton_fingerprint_peek',
-      '取回本会话后台预热的指纹匹配快照。后台每 30 秒把当前情况摘要成指纹并缓存（不推送消息）；本工具按需返回：缓存命中直接给（含 age_ms），状态变了就当场补算（≤1.5s）；过期只标 stale 不阻塞。',
+      '取回本会话后台预热的指纹匹配快照。后台每 30 秒把当前情况摘要成指纹并缓存（不推送消息）；本工具按需返回：缓存命中直接给（含 age_ms 与 digest），状态变了就当场补算（≤1.5s）；过期只标 stale 不阻塞。',
       {},
       async (_args, exec) => {
         const sessionId = sessionIdFromAgent(asRecord(exec).agent)
@@ -536,7 +592,7 @@ export function apply(ctx: Context, rawConfig: BatonLayersConfig = {}): void {
   register(
     makeTool(
       'baton_search',
-      '调用 Baton 搜索层查询公开搜索服务，返回合并重复来源后的摘要与原始链接；查询会按 SharePolicy 脱敏，区分未配置、超时、错误与无结果。',
+      '调用 Baton 搜索层查询公开搜索服务，返回合并重复来源后的摘要与原始链接；查询会按 SharePolicy 脱敏，并自动剥离当前赛事/赛季噪声与填充词（保留版本/CVE/引号/附件名/标识符，详细保留可配 event_terms，改写后原文会作为 DeepSeek ori_question）。返回实际发送的 query 与改写说明，区分未配置、超时、错误与无结果。',
       {
         query: { type: 'string', required: true, description: '可公开搜索的查询词（发送前会脱敏）' },
         private_markers: {

@@ -301,6 +301,20 @@ export function loadAppConfig(configDirInput?: string): LoadedAppConfig {
     if (b === undefined) throw new Error('search.need_content 必须是布尔值')
     searchConfig.need_content = b
   }
+  if (searchRaw.rewrite_query !== undefined) {
+    const b = bool(searchRaw.rewrite_query)
+    if (b === undefined) throw new Error('search.rewrite_query 必须是布尔值')
+    searchConfig.rewrite_query = b
+  }
+  if (searchRaw.event_terms !== undefined) {
+    if (!Array.isArray(searchRaw.event_terms)) throw new Error('search.event_terms 必须是字符串数组')
+    const terms: string[] = []
+    for (const item of searchRaw.event_terms) {
+      if (typeof item !== 'string') throw new Error('search.event_terms 必须是字符串数组')
+      if (item.trim()) terms.push(item.trim())
+    }
+    searchConfig.event_terms = terms
+  }
   if (searchRaw.ori_question !== undefined) searchConfig.ori_question = str(searchRaw.ori_question)
   if (searchRaw.localization !== undefined) searchConfig.localization = str(searchRaw.localization)
   config.search = searchConfig
@@ -315,6 +329,7 @@ export function loadAppConfig(configDirInput?: string): LoadedAppConfig {
   const rawScript = str(serviceRaw.script_path)
   const serviceConfig = normalizeEmbeddingServiceConfig({
     enabled: bool(serviceRaw.enabled) ?? serviceDefaults.enabled,
+    auto_start: bool(serviceRaw.auto_start) ?? serviceDefaults.auto_start,
     // Explicit paths resolve against the plugin config dir; env defaults stay as-is.
     python_path: rawPython ? resolveConfigPath(configDir, rawPython, rawPython) : undefined,
     script_path: rawScript ? resolveConfigPath(configDir, rawScript, rawScript) : undefined,

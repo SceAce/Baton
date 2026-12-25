@@ -9,8 +9,10 @@ export const MAX_LOG_LINES = 20_000
 /** Maximum number of bytes read from one attempt/log file. */
 export const MAX_LOG_BYTES = 4 * 1024 * 1024
 
-/** Flag-like token: 2..=32 ASCII identifier chars, then a braced body. */
-const CANDIDATE_RE = /[A-Za-z][A-Za-z0-9_]{1,31}\{[^{}\r\n]{1,240}\}/g
+/** Flag-like token: 2..=32 ASCII identifier chars, then a braced body.
+ *  A digit may lead the prefix so `0CTF{...}` is captured whole instead of
+ *  being truncated to `CTF{...}`; `scanText` still requires a letter inside. */
+const CANDIDATE_RE = /[A-Za-z0-9][A-Za-z0-9_]{1,31}\{[^{}\r\n]{1,240}\}/g
 
 export interface TextCandidate {
   value: string
@@ -95,17 +97,51 @@ const CODE_KEYWORDS = new Set([
   'signed', 'static', 'constexpr', 'template', 'typename', 'operator', 'sizeof', 'alignof',
   'decltype', 'noexcept', 'override', 'final', 'public', 'private', 'protected', 'virtual',
   'inline', 'extern', 'volatile', 'mutable', 'friend', 'explicit', 'register', 'thread_local',
-  'goto', 'break', 'continue',
+  'goto', 'break', 'continue', 'finally', 'interface', 'impl', 'match',
 ])
 
+const HTML_TAGS = new Set([
+  'a', 'body', 'button', 'code', 'div', 'footer', 'form', 'h1', 'h2', 'h3', 'h4', 'h5', 'h6',
+  'header', 'html', 'img', 'input', 'label', 'li', 'main', 'nav', 'ol', 'p', 'pre', 'section',
+  'select', 'span', 'style', 'script', 'table', 'td', 'textarea', 'th', 'tr', 'ul',
+])
+
+/** JSON escapes that can glue a letter onto a flag when scanning raw JSON text. */
+const JSON_ESCAPE_LETTERS = new Set(['n', 'r', 't', 'b', 'f'])
+
 /** Source-code constructs that merely look like `identifier{...}`. */
-function isCodeConstruct(value: string): boolean {
+function isCodeConstruct(value: string, line = '', matchStart = -1): boolean {
   const open = value.indexOf('{')
   if (open <= 0 || !value.endsWith('}')) return false
+  const rawPrefix = value.slice(0, open)
+  if (!/[A-Za-z]/.test(rawPrefix)) return true
   const prefix = value.slice(0, open).toLowerCase()
   if (CODE_KEYWORDS.has(prefix)) return true
   const inner = value.slice(open + 1, -1)
-  return /["'();\\]/.test(inner)
+  // Empty / whitespace-only / ellipsis bodies are placeholders or CSS blocks,
+  // never a flag. `AbstractAdapter{ }` (Flysystem snippet) is caught here.
+  if (!inner.trim()) return true
+  if (/^[.\s…]+$/.test(inner)) return true
+  // C++/Rust single-quoted brace-init (`Foo{'a'}`) stays code; a quoted flag
+  // value (the EasyVEH apostrophe case) is kept because `'` is allowed inside.
+  if (/^(?:'(?:[^'\\]|\\.)*'\s*,?\s*)+$/.test(inner)) return true
+  // LaTeX command argument: `\section{intro}`, `\mathbf{x}`, `\limits_{n}`.
+  if (matchStart > 0 && line[matchStart - 1] === '\\') return true
+  // Regex/template bodies: `DASCTF{[A-Za-z0-9_]+}`, `flag{[^}]*}`, `flag{%s}`.
+  if (/(?:\\[dwsbDWSB]|\[\^?[^\]]*\]|\(\?:|\.\*|\.\+|\.\?|%[sdvifx])/.test(inner)) return true
+  // CSS declarations (`div{color:red}`, `.btn{...}`, `a:hover{...}`). Only when
+  // the body is a plain property list and the context is clearly CSS.
+  if (
+    /^\s*[a-z-]+\s*:\s*[^;{}]+(?:\s*;\s*[a-z-]+\s*:\s*[^;{}]+)*\s*$/.test(inner) &&
+    (HTML_TAGS.has(prefix) ||
+      /^(?:hover|focus|active|before|after|first-child|last-child)$/.test(prefix) ||
+      (matchStart > 0 && '.#'.includes(line[matchStart - 1] as string)))
+  ) {
+    return true
+  }
+  // Remaining code-ish characters stay filtered, but stop at the apostrophe
+  // so ordinary flags containing `'` are not lost.
+  return /["();\\]/.test(inner)
 }
 
 function scanText(text: string, maxLines?: number): TextCandidate[] {
@@ -117,10 +153,21 @@ function scanText(text: string, maxLines?: number): TextCandidate[] {
     const re = new RegExp(CANDIDATE_RE.source, 'g')
     let match: RegExpExecArray | null
     while ((match = re.exec(line)) !== null) {
-      const value = match[0].trim()
+      let value = match[0].trim()
+      let start = match.index
+      // Raw JSON text (`"hello\nflag{...}"`) makes the regex start at the
+      // escape letter, yielding `nflag{...}`. Strip it when the match is
+      // immediately preceded by a backslash and another letter remains.
+      if (start > 0 && line[start - 1] === '\\' && JSON_ESCAPE_LETTERS.has(value[0] as string)) {
+        const stripped = value.slice(1)
+        if (stripped.length >= 3 && /^[A-Za-z0-9][A-Za-z0-9_]{1,31}\{/.test(stripped)) {
+          value = stripped
+          start += 1
+        }
+      }
       if (!value) continue
-      if (isCodeTypeNumericConstructor(value) || isCodeConstruct(value)) continue
-      out.push({ value, excerpt: excerptForMatch(line, match.index, match.index + match[0].length), line: index + 1 })
+      if (isCodeTypeNumericConstructor(value) || isCodeConstruct(value, line, start)) continue
+      out.push({ value, excerpt: excerptForMatch(line, start, match.index + match[0].length), line: index + 1 })
     }
   }
   return out
@@ -186,6 +233,8 @@ export interface CandidateRecord {
   value: string
   status: CandidateStatus
   sources: CandidateSource[]
+  /** Sessions that reported this value (populated on the aggregate view). */
+  session_ids?: string[]
   first_seen_at: string
   updated_at: string
   decided_at?: string
@@ -388,14 +437,17 @@ export class CandidateStore {
     callId?: string
     sessionId?: string
     text: string
+    /** Where the text came from: `tool` result (default) or `input` arguments. */
+    kind?: string
   }): CandidateIngestResult[] {
     const detections = detectCandidatesInText(input.text)
     if (detections.length === 0) return []
+    const kind = input.kind ?? 'tool'
     return this.ingest(
       detections.map((found, index) => ({
         event_id: `tool:${input.callId ?? input.toolName}:${index}:${sha256Hex(found.value).slice(0, 12)}`,
         value: found.value,
-        kind: 'tool',
+        kind,
         tool_name: input.toolName,
         call_id: input.callId,
         session_id: input.sessionId,
@@ -544,9 +596,14 @@ export class ObserverHub {
       const store = this.store(sessionId)
       return { session_id: bucketNameForSession(sessionId), counts: store.counts(), candidates: store.list(), buckets }
     }
-    const counts: CandidateStoreCounts = { total: all.length, pending: 0, confirmed: 0, excluded: 0 }
-    for (const candidate of all) counts[candidate.status] += 1
-    return { counts, candidates: all, buckets }
+    // The same value reported by two sessions shares one candidate id (the id
+    // is derived from the normalized value). /state and the panel aggregate
+    // view therefore merge same-id records instead of showing duplicates or
+    // counting them twice; per-session views stay isolated.
+    const merged = mergeCandidateRecords(all)
+    const counts: CandidateStoreCounts = { total: merged.length, pending: 0, confirmed: 0, excluded: 0 }
+    for (const candidate of merged) counts[candidate.status] += 1
+    return { counts, candidates: merged, buckets }
   }
 
   /** Clear candidates in every bucket (used by the aggregate "全部会话" view). */
@@ -567,6 +624,89 @@ export class ObserverHub {
     }
     return undefined
   }
+
+  /**
+   * Apply a human decision. With an explicit session id only that bucket is
+   * touched; from the aggregate view an id may exist in several buckets, so
+   * the decision is applied to every bucket that contains it (otherwise the
+   * same value would stay pending in another session and re-appear as such).
+   */
+  decide(
+    candidateId: string,
+    status: CandidateStatus,
+    note?: string,
+    sessionId?: string,
+  ): CandidateRecord | undefined {
+    if (sessionId !== undefined && sessionId !== '') {
+      return this.store(sessionId).decide(candidateId, status, note)
+    }
+    let first: CandidateRecord | undefined
+    for (const bucket of this.buckets()) {
+      const store = this.store(bucket === GLOBAL_BUCKET ? undefined : bucket)
+      if (!store.list().some(candidate => candidate.id === candidateId)) continue
+      const updated = store.decide(candidateId, status, note)
+      if (updated && !first) first = updated
+    }
+    return first
+  }
+}
+
+function sourceIdentity(source: CandidateSource): string {
+  return [
+    source.kind,
+    source.tool_name ?? '',
+    source.call_id ?? '',
+    source.line ?? '',
+    source.session_id ?? '',
+    source.excerpt ?? '',
+  ].join('\u0000')
+}
+
+/** Merge per-bucket records that share a normalized value/id for aggregate reads. */
+function mergeCandidateRecords(records: CandidateRecord[]): CandidateRecord[] {
+  const byId = new Map<string, CandidateRecord>()
+  for (const record of records) {
+    const existing = byId.get(record.id)
+    if (!existing) {
+      const merged: CandidateRecord = {
+        ...record,
+        sources: record.sources.map(source => ({ ...source })),
+        session_ids: [...new Set(record.sources.map(source => source.session_id).filter(Boolean) as string[])],
+      }
+      byId.set(record.id, merged)
+      continue
+    }
+    for (const source of record.sources) {
+      const key = sourceIdentity(source)
+      if (!existing.sources.some(item => sourceIdentity(item) === key)) {
+        existing.sources.push({ ...source })
+      }
+    }
+    existing.session_ids = [
+      ...new Set([
+        ...(existing.session_ids ?? []),
+        ...record.sources.map(source => source.session_id).filter(Boolean) as string[],
+      ]),
+    ]
+    if (record.first_seen_at < existing.first_seen_at) existing.first_seen_at = record.first_seen_at
+    if (record.updated_at > existing.updated_at) existing.updated_at = record.updated_at
+    // Human decision precedence: confirmed > pending > excluded.
+    if (record.status === 'confirmed' && existing.status !== 'confirmed') {
+      existing.status = 'confirmed'
+      existing.decided_at = record.decided_at ?? existing.decided_at
+      existing.decision_note = record.decision_note ?? existing.decision_note
+    } else if (existing.status === 'excluded' && record.status === 'pending') {
+      existing.status = 'pending'
+      delete existing.decided_at
+      delete existing.decision_note
+    } else if (existing.status === 'excluded' && record.status === 'excluded') {
+      if (record.updated_at >= existing.updated_at) {
+        existing.decided_at = record.decided_at ?? existing.decided_at
+        existing.decision_note = record.decision_note ?? existing.decision_note
+      }
+    }
+  }
+  return [...byId.values()]
 }
 
 /** Read at most MAX_LOG_BYTES from a workspace-relative log path; rejects traversal and symlinks. */

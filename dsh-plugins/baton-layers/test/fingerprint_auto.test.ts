@@ -43,6 +43,7 @@ test('auto fingerprint: tick pre-warms only a new digest; peek returns cached wi
   const first = await auto.peek('s1')
   assert.equal(first.source, 'cache')
   assert.equal(first.age_ms, 10_000)
+  assert.equal(first.digest, 'digest one')
   assert.equal(first.candidates[0].title, 'digest one')
   assert.equal(calls, 1)
 
@@ -117,4 +118,18 @@ test('auto fingerprint: digest helpers are whitespace-stable and bounded', () =>
   assert.ok(a.includes('[目标]'))
   assert.ok(a.length <= 400)
   assert.equal(normalizeAutoDigest('a   b\n c'), 'a b c')
+})
+
+test('auto fingerprint: digest keeps goal, recent observations and the latest hypothesis', () => {
+  const goal = `目标是分析这个 Windows 驱动并找到 flag。${'说明'.repeat(80)}`
+  const obs1 = `第一条观察 ${'a'.repeat(300)}`
+  const obs2 = `第二条观察 ${'b'.repeat(300)}`
+  const hypothesis = `${'旧假设内容'.repeat(60)}最新的关键假设：EAX 被异常处理器改写，下一步检查 handler 的 mov 指令。`
+  const digest = buildSituationDigest({ goal, observations: [obs1, obs2], hypothesis })
+  assert.ok(digest.length <= 800)
+  assert.ok(digest.includes('目标'))
+  assert.ok(digest.includes('第二条观察'), 'most recent observation survives')
+  assert.ok(digest.includes('第一条观察'), 'both recent observations survive')
+  assert.ok(digest.includes('最新的关键假设'), 'hypothesis tail is kept')
+  assert.ok(digest.includes('EAX'))
 })

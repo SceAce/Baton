@@ -259,6 +259,10 @@ export interface SearchConfig {
   max_results: number
   count: number
   need_content: boolean
+  /** Strip current-event/season noise and filler before searching. */
+  rewrite_query: boolean
+  /** Brand names treated as current-event noise (e.g. DASCTF). */
+  event_terms: string[]
   ori_question?: string
   localization?: string
 }
@@ -282,6 +286,12 @@ export interface SearchOutcome {
   status: ModuleStatus
   results: SearchResult[]
   provider: string
+  /** Query actually sent to the provider (after sanitization + rewrite). */
+  query?: string
+  /** Whether query cleanup changed the sanitized query. */
+  query_changed?: boolean
+  /** Why the query changed (e.g. removed_noise / compressed_to_budget). */
+  query_notes?: string[]
   error?: string
   duration_ms: number
   usage?: ModelUsage
@@ -295,6 +305,7 @@ export interface SearchRequest {
 
 export interface EmbeddingServiceConfig {
   enabled: boolean
+  auto_start: boolean
   python_path?: string
   script_path?: string
   host: string

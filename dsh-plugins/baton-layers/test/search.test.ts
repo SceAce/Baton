@@ -11,6 +11,7 @@ import {
   providerEndpoint,
   queryIsEffectivelyEmpty,
 } from '../src/search.ts'
+import { rewriteSearchQuery } from '../src/search_query.ts'
 import { makeSharePolicy } from '../src/privacy.ts'
 import type { SearchConfig } from '../src/types.ts'
 
@@ -323,6 +324,81 @@ test('search: error and no-result statuses are distinct', async () => {
     assert.equal(error.status, 'error')
     assert.ok(error.error?.includes('HTTP 429'))
     assert.equal(error.external_calls, 1)
+  } finally {
+    await mock.close()
+  }
+})
+
+test('search query rewrite: strips current event/season noise, keeps evidence and is idempotent', () => {
+  const cases: Array<[string, string]> = [
+    ['DASCTF 2026 冬季赛 MISC Water 题解 writeup', 'MISC Water 题解 writeup'],
+    ['CipherNeuron DASCTF 2026 冬季赛 AI 赛道 MLP 隐藏层 信息隐藏 剪枝 黑盒查询', 'CipherNeuron MLP 隐藏层 信息隐藏 剪枝 黑盒查询'],
+    ['DASCTF CKKS 同态加密 pcap 流量分析 writeup 2024', 'CKKS 同态加密 pcap 流量分析 writeup 2024'],
+    ['"归档摘要" "处置规范" "夹带指令性文本" 运维变更管理平台 14行诗 DASCTF', '"归档摘要" "处置规范" "夹带指令性文本" 运维变更管理平台 14行诗'],
+    ['题目：PowerShell 混淆 脚本 分析', 'PowerShell 混淆 脚本 分析'],
+    ['DASCTF2025冬季赛 逆向 算法', '逆向 算法'],
+  ]
+  for (const [input, expected] of cases) {
+    const plan = rewriteSearchQuery(input)
+    assert.equal(plan.query, expected, input)
+    assert.equal(plan.changed, true, input)
+    const again = rewriteSearchQuery(plan.query)
+    assert.equal(again.query, plan.query, 'rewrite must be idempotent')
+    assert.equal(again.changed, false, 'second pass must not change the query')
+  }
+})
+
+test('search query rewrite: preserves protected evidence, quotes, operators and falls back when emptied', () => {
+  const protectedQueries = [
+    'ThinkPHP 6.0.0RC4 CVE-2022-47945 反序列化 POP 链 league/flysystem-cached-adapter 利用',
+    'CVE-2024-43204 Apache 403 利用',
+    '"Don\'t_believe_me!!!"',
+    'site:example.com OR lang:zh,en after:2024 -"广告" -CTF',
+    '"小明遇到了一道难题" "图片" "看不出端倪" CTF Water MISC',
+  ]
+  for (const q of protectedQueries) {
+    const plan = rewriteSearchQuery(q)
+    assert.equal(plan.query, q, q)
+    assert.equal(plan.changed, false, q)
+  }
+  // Stripping would empty the query: keep the original instead of sending nothing.
+  const eventOnly = 'DASCTF 2026 冬季赛 圣诞夺旗夜 AI Agent 赛道'
+  const fallback = rewriteSearchQuery(eventOnly)
+  assert.equal(fallback.query, eventOnly)
+  assert.equal(fallback.changed, false)
+  assert.ok(fallback.notes.includes('kept_original_empty'))
+  // Configured event terms work beyond DASCTF; other brands are untouched.
+  const custom = rewriteSearchQuery('N1CTF 2025 冬季赛 pwn menu', { eventTerms: ['N1CTF'] })
+  assert.equal(custom.query, 'pwn menu')
+  const otherBrand = rewriteSearchQuery('DASCTF pwn menu', { eventTerms: ['N1CTF'] })
+  assert.equal(otherBrand.query, 'DASCTF pwn menu')
+})
+
+test('search: deepseek rewrite sends cleaned query and original as ori_question; query is returned', async () => {
+  const mock = await startMock(request => {
+    const body = JSON.parse(request.body) as Record<string, unknown>
+    if (String(body.query).includes('Water')) {
+      assert.equal(body.query, 'MISC Water 题解 writeup')
+      assert.equal(body.ori_question, 'DASCTF 2026 冬季赛 MISC Water 题解 writeup')
+    } else {
+      assert.equal(body.query, 'plain query')
+      assert.equal(body.ori_question, undefined)
+    }
+    return { body: JSON.stringify({ results: [] }) }
+  })
+  try {
+    const service = new SearchService(config({
+      provider: 'deepseek',
+      base_url: `${mock.url}/v1`,
+      api_key: 'secret-key',
+    }))
+    const rewritten = await service.search({ query: 'DASCTF 2026 冬季赛 MISC Water 题解 writeup' })
+    assert.equal(rewritten.query, 'MISC Water 题解 writeup')
+    assert.equal(rewritten.query_changed, true)
+    assert.ok(rewritten.query_notes?.includes('removed_noise'))
+    const plain = await service.search({ query: 'plain query' })
+    assert.equal(plain.query, 'plain query')
+    assert.equal(plain.query_changed, false)
   } finally {
     await mock.close()
   }

@@ -18,7 +18,12 @@ import type { FingerprintCandidate, FingerprintResult } from '../types.ts'
 
 export const DEFAULT_AUTO_INTERVAL_MS = 30_000
 export const DEFAULT_PEEK_TIMEOUT_MS = 1_500
-export const DEFAULT_DIGEST_MAX_CHARS = 400
+/** Must fit goal + two observations + hypothesis without silently dropping the newest evidence. */
+export const DEFAULT_DIGEST_MAX_CHARS = 800
+export const DIGEST_GOAL_MAX_CHARS = 120
+export const DIGEST_OBSERVATION_MAX_CHARS = 150
+export const DIGEST_OBSERVATION_LIMIT = 2
+export const DIGEST_HYPOTHESIS_MAX_CHARS = 200
 
 export interface FingerprintAutoDeps {
   match: (digest: string) => Promise<FingerprintResult>
@@ -49,6 +54,8 @@ export interface AutoPeekResult {
   stale: boolean
   age_ms: number | null
   digest_hash: string | null
+  /** The normalized situation digest that produced this snapshot. */
+  digest: string | null
   status: FingerprintResult['status'] | 'no_state'
   candidates: FingerprintCandidate[]
   error?: string
@@ -163,7 +170,7 @@ export class FingerprintAutoCache {
   async peek(sessionId: string): Promise<AutoPeekResult> {
     const state = this.states.get(sessionId)
     if (!state) {
-      return { source: 'none', stale: false, age_ms: null, digest_hash: null, status: 'no_state', candidates: [] }
+      return { source: 'none', stale: false, age_ms: null, digest_hash: null, digest: null, status: 'no_state', candidates: [] }
     }
     const snap = this.snapshots.get(sessionId)
     if (snap && snap.digestHash === state.digestHash) {
@@ -178,12 +185,12 @@ export class FingerprintAutoCache {
     } catch (error) {
       if (snap) return { ...this.fromSnapshot(snap, 'stale'), stale: true, error: String((error as Error)?.message ?? error) }
       return {
-        source: 'none', stale: false, age_ms: null, digest_hash: state.digestHash,
+        source: 'none', stale: false, age_ms: null, digest_hash: state.digestHash, digest: state.digest,
         status: 'error', candidates: [], error: String((error as Error)?.message ?? error),
       }
     }
     if (snap) return { ...this.fromSnapshot(snap, 'stale'), stale: true }
-    return { source: 'none', stale: false, age_ms: null, digest_hash: state.digestHash, status: 'no_state', candidates: [] }
+    return { source: 'none', stale: false, age_ms: null, digest_hash: state.digestHash, digest: state.digest, status: 'no_state', candidates: [] }
   }
 
   private fromSnapshot(snap: AutoSnapshot, source: AutoPeekSource): AutoPeekResult {
@@ -192,6 +199,7 @@ export class FingerprintAutoCache {
       stale: source === 'stale',
       age_ms: Math.max(0, this.now() - snap.producedAt),
       digest_hash: snap.digestHash,
+      digest: snap.digest,
       status: snap.result.status,
       candidates: snap.result.candidates,
     }
@@ -217,8 +225,18 @@ export function buildSituationDigest(parts: {
   hypothesis?: string
 }): string {
   const out: string[] = []
-  if (parts.goal?.trim()) out.push(`[目标] ${parts.goal.trim()}`)
-  if (parts.observations?.length) out.push(`[观察] ${parts.observations.filter(Boolean).join(' | ')}`)
-  if (parts.hypothesis?.trim()) out.push(`[假设] ${parts.hypothesis.trim()}`)
+  const goal = parts.goal?.trim()
+  if (goal) out.push(`[目标] ${goal.slice(0, DIGEST_GOAL_MAX_CHARS)}`)
+  const observations = (parts.observations ?? [])
+    .map(item => item.trim())
+    .filter(Boolean)
+    .slice(-DIGEST_OBSERVATION_LIMIT)
+  if (observations.length) {
+    out.push(`[观察] ${observations.map(item => item.slice(0, DIGEST_OBSERVATION_MAX_CHARS)).join(' | ')}`)
+  }
+  const hypothesis = parts.hypothesis?.trim()
+  // The latest hypothesis is usually the most actionable signal; keep its
+  // tail (where the newest reasoning sits) rather than the oldest prefix.
+  if (hypothesis) out.push(`[假设] ${hypothesis.slice(-DIGEST_HYPOTHESIS_MAX_CHARS)}`)
   return normalizeAutoDigest(out.join('\n'))
 }

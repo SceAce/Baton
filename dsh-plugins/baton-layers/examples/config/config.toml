@@ -40,6 +40,7 @@ timeout_secs = 60
 # BATON_FP_PYTHON，然后查找本机 fp-venv 布局（见 scripts/fingerprint/README.md）。
 [embedding_service]
 # enabled = true
+# auto_start = true
 # 绝对路径优先；相对路径相对本配置文件目录解析。
 # script_path = "../Baton/scripts/fingerprint/serve_embeddings.py"
 # python_path = "/path/to/fp-venv/bin/python"
@@ -63,8 +64,11 @@ base_url = "https://api.deepseek.com/v1"
 api_key_env = "DEEPSEEK_API_KEY"
 timeout_secs = 20
 max_results = 6
-count = 6
+count = 10
 need_content = false
+# 剥离当前赛事/赛季噪声与填充词；event_terms 为当前赛事品牌名（历史年份与其它赛事默认保留）
+rewrite_query = true
+# event_terms = ["DASCTF"]
 # ori_question = ""
 # localization = ""
 

@@ -304,7 +304,7 @@ test('panel: updateConfig persists [guidance] and [embedding_service] sections',
   try {
     const next = await updateConfig(holder, {
       guidance: { enabled: false, extra: '项目内优先 angr' },
-      embedding_service: { host: 'localhost', port: 8091, script_path: '/tmp/serve.py', python_path: '/tmp/python', start_timeout_secs: 30 },
+      embedding_service: { host: 'localhost', port: 8091, auto_start: false, script_path: '/tmp/serve.py', python_path: '/tmp/python', start_timeout_secs: 30 },
     })
     const text = readFileSync(join(dir, 'config.toml'), 'utf8')
     assert.ok(text.includes('[guidance]'))
@@ -312,9 +312,11 @@ test('panel: updateConfig persists [guidance] and [embedding_service] sections',
     assert.ok(text.includes('项目内优先 angr'))
     assert.ok(text.includes('[embedding_service]'))
     assert.ok(text.includes('port = 8091'))
+    assert.ok(text.includes('auto_start = false'))
     assert.equal(holder.runtime.config.guidance.enabled, false)
     assert.equal(holder.runtime.config.guidance.extra, '项目内优先 angr')
     assert.equal(holder.runtime.config.embedding_service.port, 8091)
+    assert.equal(holder.runtime.config.embedding_service.auto_start, false)
     assert.equal(holder.runtime.config.embedding_service.host, 'localhost')
     assert.equal(next.guidance.enabled, false)
     assert.equal(next.fingerprint.service_config.port, 8091)
@@ -327,6 +329,79 @@ test('panel: updateConfig persists [guidance] and [embedding_service] sections',
       () => updateConfig(holder, { embedding_service: { host: '0.0.0.0' } }),
       /loopback/,
     )
+  } finally {
+    cleanup()
+  }
+})
+
+test('panel: observer aggregate view merges duplicate values and decision propagates', async () => {
+  const { holder, cleanup } = makeHolder()
+  try {
+    let route: { handler: (req: any, res: any, peer?: any) => Promise<void> } | undefined
+    const webCtx = {
+      effect(fn: () => () => void) { return fn() },
+      webServer: {
+        register(r: { handler: (req: any, res: any, peer?: any) => Promise<void> }) {
+          route = r
+          return () => {}
+        },
+      },
+    }
+    registerPanelRoutes(webCtx, holder)
+    assert.ok(route)
+    function invoke(method: string, url: string, peer: unknown, body?: unknown) {
+      return new Promise<{ status: number; body: Record<string, unknown> }>((resolve, reject) => {
+        const req: any = new EventEmitter()
+        req.method = method
+        req.url = url
+        req.headers = body !== undefined ? { 'content-type': 'application/json' } : {}
+        const res: any = {
+          statusCode: 200,
+          headers: {},
+          setHeader(k: string, v: string) { this.headers[k] = v },
+          end(data: string) {
+            try { resolve({ status: this.statusCode, body: JSON.parse(data) }) } catch (error) { reject(error) }
+          },
+        }
+        const promise = route!.handler(req, res, peer)
+        if (body !== undefined) req.emit('data', Buffer.from(JSON.stringify(body)))
+        req.emit('end')
+        void promise
+      })
+    }
+    const owner = { principal: { kind: 'owner' } }
+    const value = 'DASCTF{panel_shared_value}'
+    for (const session of ['sess-a', 'sess-b']) {
+      const ingest = await invoke('POST', '/baton-layers/api/observer/ingest', owner, { text: `found ${value}`, session_id: session })
+      assert.equal(ingest.status, 200)
+      assert.equal((ingest.body.counts as { total: number }).total, 1)
+    }
+    const all = await invoke('GET', '/baton-layers/api/observer', owner)
+    assert.equal(all.status, 200)
+    assert.equal((all.body.counts as { total: number }).total, 1)
+    const candidates = all.body.candidates as Array<{ id: string; status: string; sources: unknown[] }>
+    assert.equal(candidates.length, 1)
+    assert.equal(candidates[0]?.sources.length, 2)
+    const id = candidates[0]!.id
+
+    // Aggregate decision (no session) confirms both buckets.
+    const decided = await invoke('POST', '/baton-layers/api/observer/decision', owner, { id, status: 'confirmed' })
+    assert.equal(decided.status, 200)
+    assert.equal((decided.body.counts as { confirmed: number }).confirmed, 1)
+    const viewA = await invoke('GET', '/baton-layers/api/observer?session=sess-a', owner)
+    const viewB = await invoke('GET', '/baton-layers/api/observer?session=sess-b', owner)
+    assert.equal((viewA.body.candidates as Array<{ status: string }>)[0]?.status, 'confirmed')
+    assert.equal((viewB.body.candidates as Array<{ status: string }>)[0]?.status, 'confirmed')
+
+    // Pinned decision only changes the named bucket.
+    const pinned = await invoke('POST', '/baton-layers/api/observer/decision?session=sess-a', owner, {
+      id, status: 'excluded', session_id: 'sess-a',
+    })
+    assert.equal(pinned.status, 200)
+    const afterA = await invoke('GET', '/baton-layers/api/observer?session=sess-a', owner)
+    const afterB = await invoke('GET', '/baton-layers/api/observer?session=sess-b', owner)
+    assert.equal((afterA.body.candidates as Array<{ status: string }>)[0]?.status, 'excluded')
+    assert.equal((afterB.body.candidates as Array<{ status: string }>)[0]?.status, 'confirmed')
   } finally {
     cleanup()
   }
