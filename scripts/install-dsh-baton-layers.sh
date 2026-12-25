@@ -255,7 +255,7 @@ if [[ "$CHECK_ONLY" == 0 ]]; then
     FP_PYTHON="$FP_DIR/bin/python"
   else
     warn "no fp Python found (set BATON_FP_PYTHON or omit --skip-venv); the embedding service will not start"
-    FP_PYTHON="python3"
+    FP_PYTHON="$(command -v python3)"
   fi
 fi
 
