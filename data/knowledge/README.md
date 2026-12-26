@@ -1,22 +1,23 @@
 # Baton CTF 知识库
 
-> 生成时间：2026-12-20T05:31:37Z ｜ 最近扩充：2026-12-25 ｜ 版本化来源清单见 [`sources_lock.json`](./sources_lock.json) ｜ 统计见 [`kb_stats.json`](./kb_stats.json)
+> 生成时间：2026-12-26 ｜ 最近扩充：2026-12-26（Trap + v2 + 2023–2026 WP + P0/playbook） ｜ 版本化来源清单见 [`sources_lock.json`](./sources_lock.json) ｜ 统计见 [`kb_stats.json`](./kb_stats.json)
 
 本目录是 Baton 的离线 CTF 知识库，由公开的 CTF-Wiki 中文文档与 ljagiello/ctf-skills 技能库经“结构化脚本抽取 + 本地 Qwen4 摘要/分类/关键词/材料指纹增强”构建而成。它面向后续的本地材料指纹匹配与 0.6B embedding 检索/训练实验；**不修改**仓库根目录下既有的 `data/knowledge.jsonl`（16 条旧知识库，现有测试与本地匹配器依赖）。
 
 ## 概览
 
-- **条目总数**：**2069**（2026-12-25 新增 112 张 `tech:` 卡：2 张早期试点 + 82 张 qwen4 技法卡 + 28 张人工审校 Java/PHP gadget 链卡）
-- **命名空间**：`ctfwiki:` 318、`ctfskill:` 194、`wp:` 272、`cve:` 1122、`tech:` **163**
-- **来源**：CTF-Wiki（318）、ljagiello/ctf-skills（194）、赛事 writeup 提炼（272，含 2025/2026 大赛与工控/车联网专项；已合并强网杯 2026 多来源重复题 118→38 条，并回填 OpenHarmony 16、NCO 13、energyCTF 1）、CVE 条目（1122，trickest/NVD + 经典手工条目）、工控/车联网通用技术资料（51）与 2026-12-25 通用技法/gadget 链卡（112）
-- **生成方式**：既有 1957 条统计见 `kb_stats.json`；2026-12-25 新增 112 张（2 张人工试点、82 张 qwen4、28 张人工审校 gadget 链）
-- **类别覆盖**：`pwn` 1136、`web` 247、`crypto` 153、`reverse` 123、`misc` 275、`forensics` 68、`android` 20、`blockchain` 24、`ai-ml` 15、`osint` 8
-- **语言**：`zh` 1873、`en` 196
-- **关键词**：平均每条 13.59 个，去重 16541 个；740 条带 `commands`
-- **CVE 年份**：2020 107、2021 171、2022 214、2023 196、2024 217、2025 88、2026 120，另有 2014–2019 经典条目 9 条
-- **技术资料**：`tech:` **163** 条 = iov 32、ics 19 + 通用技法/gadget 112（web/php/java/crypto/misc/pwn/rev/...）
-- **评测集**：`eval_queries.jsonl`（160 条，详见下文）
-- **数据文件**：`ctf_kb.jsonl`（UTF-8 JSONL）、`kb_stats.json`、`sources_lock.json`、`eval_queries.jsonl`、`README.md`
+- **条目总数**：**2124**（2026-12-26 新增：7 张 Trap 卡 + 28 张 2023–2026 高难 WP 卡 + 19 张 P0/playbook 卡 + 1 张 ret2text 补卡 + 3 张高频旧卡 v2 补全；此前 2026-12-25 已有 163 张 `tech:` 卡）
+- **命名空间**：`ctfwiki:` 318、`ctfskill:` 194、`wp:` 300、`cve:` 1122、`tech:` **190**
+- **来源**：CTF-Wiki（318）、ljagiello/ctf-skills（194）、赛事 writeup 提炼（300，覆盖 2023–2026；含 2025/2026 大赛与工控/车联网专项；2026-12-26 起补 2023/2024 高难 WP）、CVE 条目（1122，trickest/NVD + 经典手工条目）、工控/车联网通用技术资料（51）与通用技法/gadget/trap/playbook 卡（139）
+- **生成方式**：`local-qwen4` 587、`script` 1418、`manual-curated` 38、其他 81
+- **类别覆盖**：`pwn` 1150、`web` 255、`crypto` 159、`reverse` 131、`misc` 280、`forensics` 76、`android` 21、`blockchain` 26、`ai-ml` 18、`osint` 8
+- **语言**：`zh` 1928、`en` 196
+- **关键词**：平均每条 13.71 个，去重 16633 个（casefold 口径；exact 17178）；795 条带 `commands`
+- **v2 卡片字段**：schema v2 全量 2124 条；`difficulty` hard 114 / medium 2010 / entry 0；`pitfalls` 非空 58 条、`negative_result_checks` 58、`trap_tags` 58；`review_status` reviewed 27 / draft 31 / legacy 2066；`tech_kind` = trap 7 / playbook 4
+- **CVE 年份**：2020 107、2021 171、2022 214、2023 196、2024 217、2025 88、2026 120
+- **技术资料**：`tech:` **190** 条 = iov 32、ics 19 + 通用技法/gadget（含 7 张 `trap`、4 张 `playbook`、15 张 P0 技法卡与 1 张 ret2text 补卡；iov/ics 主题计数见 `kb_stats.tech_by_topic`）
+- **评测集**：`eval_queries.jsonl`（160 条）；新增 Trap 回放 `eval/trap_cases.jsonl`（14 条，7 smoke）与 `eval/trap_baseline.json`
+- **数据文件**：`ctf_kb.jsonl`、`kb_stats.json`、`sources_lock.json`、`trap_registry.jsonl`、`eval/`、`eval_queries.jsonl`、`README.md`
 
 > 说明：本文件最初由 `scripts/knowledge/build_kb.py` 生成；2026-12-24 的 WP / CVE / 工控车联网扩充由 `scrape/` 下的采集与合并脚本完成（`scrape/` 为本地研究数据，不入库），上表统计已同步更新。CVE 标题已按子组件+版本增强（1122 条标题全部唯一），`affected` 为空的条目从 386 降至 114，并进一步通过 CVE AWG/NVD 回填降至 **1**（CVE-2020-16884 官方无版本范围）；强网杯 2026 多来源重复 writeup 已合并（118→38 条）；OpenHarmony/NCO/energyCTF 覆盖回填 30 条。原始 CTF-Wiki / ctf-skills 来源与许可证信息保持不变。
 
@@ -46,36 +47,38 @@
 | [CTF-Wiki/CTF-Wiki](https://github.com/CTF-Wiki/CTF-Wiki) | **CC BY-NC-SA 4.0**（Creative Commons Attribution-NonCommercial-ShareAlike 4.0 International，见仓库 `LICENSE`） | 版权归 CTF-Wiki 及各位贡献者所有。本知识库中的 CTF-Wiki 条目摘要、摘录、关键词与结构化改编属于衍生内容，按 **CC BY-NC-SA 4.0** 相同方式共享，**不得用于商业目的**；再分发需署名、注明修改并保持相同许可证。许可证全文：<https://creativecommons.org/licenses/by-nc-sa/4.0/> |
 | [ljagiello/ctf-skills](https://github.com/ljagiello/ctf-skills) | **MIT License**（见仓库 `LICENSE`） | Copyright (c) 2026 Lukasz Jagiello。MIT 允许使用、复制、修改、合并、发布、分发、再许可及销售，但需在副本/实质部分中保留版权声明与许可声明。 |
 
+> **扩展来源（`license: "see-sources"`）**：WP、CVE、通用技法/工控/车联网与 trap/playbook 卡片来自公开写题报告、NVD/Trickest 数据与公开文档；每条在 `sources[]` 与 `source` 中保留原始 URL。多数 WP 仓库未声明许可证，因此统一标记 `see-sources`（不擅自判定许可），对外分发前需按 `sources[]` 逐仓库确认；`sources_lock.json` 仅对 CTF-Wiki / ctf-skills 做版本化锁定，并在 `extended_sources` 中记录扩展来源计数。CVE 条目仅用于组件/版本与漏洞形态匹配，不替代官方公告。
+
 **合规提示**：CTF-Wiki 的 CC BY-NC-SA 4.0 带有非商业（NC）与相同方式共享（SA）条款。若将本知识库用于商业产品、商业服务或商业分发，需先取得 CTF-Wiki 权利人的许可，或从混合数据集中移除/替换 CTF-Wiki 衍生条目。本文件不构成法律意见。`scripts/knowledge/` 下的构建脚本为 Baton 项目新编写，不包含上述仓库的代码拷贝；Markdown 示例代码片段仅在条目摘录/命令中按原许可证引用。
 
 ## 条目数量与类别统计
 
 | 类别 | 说明 | 条目数 |
 | --- | --- | ---: |
-| `pwn` | 二进制利用 (Pwn) | 1136 |
-| `web` | Web 安全 | 247 |
-| `reverse` | 逆向工程 (Reverse) | 123 |
-| `crypto` | 密码学 (Crypto) | 153 |
-| `misc` | 杂项 (Misc) | 275 |
-| `forensics` | 取证与隐写 (Forensics) | 68 |
+| `pwn` | 二进制利用 (Pwn) | 1150 |
+| `web` | Web 安全 | 255 |
+| `reverse` | 逆向工程 (Reverse) | 131 |
+| `crypto` | 密码学 (Crypto) | 159 |
+| `misc` | 杂项 (Misc) | 280 |
+| `forensics` | 取证与隐写 (Forensics) | 76 |
 | `osint` | 开源情报 (OSINT) | 8 |
-| `blockchain` | 区块链与智能合约 | 24 |
-| `ai-ml` | AI / ML 安全 | 15 |
-| `android` | Android 逆向 | 20 |
+| `blockchain` | 区块链与智能合约 | 26 |
+| `ai-ml` | AI / ML 安全 | 18 |
+| `android` | Android 逆向 | 21 |
 
 | language | 条目数 |
 | --- | --- |
 | `en` | 196 |
-| `zh` | 1873 |
+| `zh` | 1928 |
 
 | 来源仓库 | 条目数 | Qwen4 摘要 | 脚本抽取 | 许可证 |
 | --- | --- | --- | --- | --- |
 | `CTF-Wiki/CTF-Wiki` | 318 | 126 | 192 | CC-BY-NC-SA-4.0 |
 | `ljagiello/ctf-skills` | 194 | 90 | 104 | MIT |
 
-- 关键词：平均每条 13.59 个；共 16541 个去重关键词；740 条带 `commands`（工具/命令/语法提示）。
-- 来源列表 `sources` 平均每条 3.97 个（主站点/GitHub 源文件/锁定版本/仓库 + 文内参考链接）。
-- 生成方式统计：既有 1957 条的历史口径见 `kb_stats.json`；2026-12-25 新增 112 张 `tech:` 卡（2 张人工试点 + 82 张 qwen4 + 28 张人工审校 gadget 链）。完整 `kb_stats.json` 仍对应 1957 条基线，新增卡片的统计见 `docs/reports/`。
+- 关键词：平均每条 13.71 个；共 16633 个去重关键词（casefold 口径；exact 17178）；795 条带 `commands`（工具/命令/语法提示）。
+- 来源列表 `sources` 平均每条 3.82 个；其中 1763 条有 ≥2 个来源。
+- 生成方式统计：见 `kb_stats.json` 的 `generated_by` 与 `v2_fields`；2026-12-26 新增 7 张 Trap（人工审校）、28 张 2023–2026 WP 卡（local-qwen4 提炼）、19 张 P0/playbook（local-qwen4 按人工大纲+证据生成后审校）、1 张 ret2text 补卡（人工）并对 `tech:php-deser-thinkphp`/`tech:pwn-ret2libc`/`tech:crypto-rsa-common-attacks` 三张高频旧卡补全 v2 字段。schema v2 字段、难度、审核状态与填充率见 `kb_stats.json`。
 
 ## 分类概述
 
@@ -184,7 +187,10 @@ _来源条目数：14；概述生成：local-qwen4_
 `ctf_kb.jsonl` 每行一个 UTF-8 JSON 对象，字段兼容 Baton 现有知识库解析器（`id`, `title`, `summary`, `source`, `keywords`, `excerpt`），并保留扩展字段：
 
 - **兼容必填**：`id`（稳定唯一：`ctfwiki:<相对路径>` / `ctfskill:<路径>`）、`title`、`summary`、`source`（主 URL，HTTPS）、`keywords`（非空、去重字符串数组）、`excerpt`（原文摘录/要点，已脱敏）。
-- **扩展字段**：`sources`（多个 `{title, url}`，保留全部出处）、`category`（10 类之一）、`tags`、`language`（`zh`/`en`）、`commands`（命令/工具/语法提示）、`source_repo`、`source_path`、`license`、`generated_by`（`local-qwen4` / `script`）、`updated_at`（ISO-8601 UTC）、`source_commit`（锁定提交 SHA）、`fingerprints`（面向材料指纹检索的改写短语）、`highlights`（中文要点）。
+- **扩展字段**：`sources`（多个 `{title, url}`，保留全部出处）、`category`（10 类之一）、`tags`、`language`（`zh`/`en`）、`commands`（命令/工具/语法提示）、`source_repo`、`source_path`、`license`、`generated_by`（`local-qwen4` / `script` / `manual-curated`）、`updated_at`（ISO-8601 UTC）、`source_commit`（锁定提交 SHA）、`fingerprints`（面向材料指纹检索的改写短语）、`highlights`（中文要点）。
+- **v2 卡片字段（2026-12-26 起，全部 2xxx 条对齐）**：`schema_version`（=2）、`difficulty`（`entry`/`medium`/`hard`）、`when`（适用条件/触发信号）、`steps`（可执行步骤）、`verify`（验证命令/预期）、`pitfalls`（常见坑）、`negative_result_checks`（工具说没有/失败时的复核清单）、`trap_tags`（陷阱短标签）、`evidence_wp`（支撑该卡的 WP/证据条目 id，需存在于 KB）、`review_status`（`legacy`/`draft`/`reviewed`）、`tech_kind`（`technique`/`tool`/`gadget`/`guide`/`overview`/`trap`/`playbook` 等）。
+
+> **v2 字段与向量**：`build_kb_text` 仍使用 v1 约定（title/summary/keywords/fingerprints/excerpt/category/commands，800 字、320 token），v2 字段**不进入向量文本**，而是由插件在 `baton_fingerprint_match` 候选中原样返回（`when/steps/verify/pitfalls/negative_result_checks/commands/highlights/trap_tags/difficulty/tech_kind/evidence_wp/review_status`）。这样旧的 2069 条向量继续有效，新增卡片只需增量编码；详见 `scripts/fingerprint/build_index.py --reuse-index` 与 `doc_text_version=kbtext-v1` 校验。
 
 示例（仅字段演示）：
 
@@ -230,6 +236,8 @@ _来源条目数：14；概述生成：local-qwen4_
 ```
 
 ## 生成方式
+
+> **2026-12-26 扩展流程（不要直接重跑 `build_kb.py`）**：旧的 `build_kb.py` 只读取 512 行 `candidates.jsonl`，直接运行会把已扩展的知识库覆盖回 512 条。当前扩展数据通过以下脚本维护：`migrate_kb_v2.py`（schema v2 + 元数据回填）、`import_cards.py`（trap/P0/playbook 卡片）、`extract_wp_v2.py`（2023–2026 hard WP 提炼）、`generate_cards_v2.py`（P0/playbook 卡片）、`enrich_card_v2.py`（旧卡补 pitfalls/负结果复核）、`refresh_artifacts.py`（刷新 `kb_stats.json`/`sources_lock.json` + 完整性校验）。索引统一用 `scripts/fingerprint/build_index.py --reuse-index` 增量更新；`build_kb_text` 不变，因此旧向量可复用。详见 `scripts/knowledge/README.md`。
 
 1. **抓取/缓存**（`fetch_sources.py`）：以 `--depth 1 --filter=blob:none` 浅克隆 + `--no-cone` sparse-checkout 将两个来源检出到仓库外缓存目录，记录提交 SHA、提交时间、稀疏规则与许可证；不下载图片大文件，仓库内只保留小型锁定清单 `sources_lock.json`。
 2. **结构化抽取**（`extract_candidates.py`）：解析 Markdown 标题、章节、首段/摘要、代码块命令、参考链接、frontmatter（ctf-skills 的 description/tags/platform/arch）与脚本 docstring；过滤 CTF-Wiki 空/占位 stub 与维护页；按目录映射类别，并对每个类别用“轮转分组 + 内容评分”挑选代表性模型目标；按类别配额挑选 ctf-skills 的代表性 references（全部 SKILL.md 必选）。CTF-Wiki 共 82 篇空/占位/元页面记录为跳过。

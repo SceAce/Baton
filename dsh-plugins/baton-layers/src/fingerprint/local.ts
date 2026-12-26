@@ -16,6 +16,19 @@ export interface KbEntry {
   keywords: string[]
   excerpt: string
   normalized_keywords: string[]
+  // Optional v2 card details; legacy KB entries simply omit them.
+  when?: string
+  highlights: string[]
+  steps: string[]
+  verify: string[]
+  pitfalls: string[]
+  negative_result_checks: string[]
+  commands: string[]
+  trap_tags: string[]
+  difficulty?: string
+  tech_kind?: string
+  evidence_wp: string[]
+  review_status?: string
   identity?: FingerprintIdentity
 }
 
@@ -24,6 +37,27 @@ interface RawKbMeta {
   release_id?: unknown
   revision?: unknown
   content_sha256?: unknown
+}
+
+function optionalStringArray(value: unknown, maxItems = 8, maxChars = 240): string[] {
+  if (!Array.isArray(value)) return []
+  const out: string[] = []
+  for (const item of value) {
+    if (typeof item !== 'string') continue
+    const trimmed = item.trim()
+    if (!trimmed) continue
+    const clipped = trimmed.length > maxChars ? `${trimmed.slice(0, maxChars - 1)}…` : trimmed
+    out.push(clipped)
+    if (out.length >= maxItems) break
+  }
+  return out
+}
+
+function optionalString(value: unknown, maxChars = 240): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  if (!trimmed) return undefined
+  return trimmed.length > maxChars ? `${trimmed.slice(0, maxChars - 1)}…` : trimmed
 }
 
 /** Parse and strictly validate JSONL KB text (port of local.rs::parse_kb_str). */
@@ -123,10 +157,48 @@ export function parseKbStr(raw: string): KbEntry[] {
       keywords,
       excerpt,
       normalized_keywords: normalizedKeywords,
+      when: optionalString(parsed.when, 240),
+      highlights: optionalStringArray(parsed.highlights, 6, 240),
+      steps: optionalStringArray(parsed.steps, 8, 240),
+      verify: optionalStringArray(parsed.verify, 4, 240),
+      pitfalls: optionalStringArray(parsed.pitfalls, 6, 240),
+      negative_result_checks: optionalStringArray(parsed.negative_result_checks, 6, 240),
+      commands: optionalStringArray(parsed.commands, 4, 240),
+      trap_tags: optionalStringArray(parsed.trap_tags, 10, 80),
+      difficulty: optionalString(parsed.difficulty, 32),
+      tech_kind: optionalString(parsed.tech_kind, 32),
+      evidence_wp: optionalStringArray(parsed.evidence_wp, 12, 200),
+      review_status: optionalString(parsed.review_status, 32),
       identity,
     })
   }
   return entries
+}
+
+/** Copy v2 card details onto a candidate, keeping the tool output bounded. */
+export function attachCardDetails(candidate: FingerprintCandidate, entry: KbEntry): FingerprintCandidate {
+  const list = (value: string[] | undefined): string[] => (Array.isArray(value) ? value : [])
+  const trapTags = list(entry.trap_tags)
+  const steps = list(entry.steps)
+  const highlights = list(entry.highlights)
+  const verify = list(entry.verify)
+  const pitfalls = list(entry.pitfalls)
+  const negativeChecks = list(entry.negative_result_checks)
+  const commands = list(entry.commands)
+  if (entry.when) candidate.when = entry.when
+  if (entry.difficulty) candidate.difficulty = entry.difficulty
+  if (entry.tech_kind) candidate.tech_kind = entry.tech_kind
+  if (typeof entry.review_status === 'string' && entry.review_status) candidate.review_status = entry.review_status
+  const evidence = list(entry.evidence_wp)
+  if (evidence.length) candidate.evidence_wp = evidence.slice(0, 8)
+  if (trapTags.length) candidate.trap_tags = trapTags.slice(0, 8)
+  if (steps.length) candidate.steps = steps.slice(0, 6)
+  if (highlights.length) candidate.highlights = highlights.slice(0, 4)
+  if (verify.length) candidate.verify = verify.slice(0, 3)
+  if (pitfalls.length) candidate.pitfalls = pitfalls.slice(0, 5)
+  if (negativeChecks.length) candidate.negative_result_checks = negativeChecks.slice(0, 5)
+  if (commands.length) candidate.commands = commands.slice(0, 3)
+  return candidate
 }
 
 /** Load the configured KB (release/legacy/embedded) with revoked filtering and identity rules. */
@@ -324,14 +396,14 @@ export function scoreCandidates(
     if (filenameHit) matchedFields.push('filename')
     if (kindHit) matchedFields.push('kind')
     if (contentHit) matchedFields.push('content')
-    const candidate: FingerprintCandidate = {
+    const candidate: FingerprintCandidate = attachCardDetails({
       kb_id: entry.id,
       title: entry.title,
       score,
       source: entry.source,
       excerpt: entry.excerpt,
       matched_fields: matchedFields,
-    }
+    }, entry)
     if (input.material_id !== undefined) candidate.material_version_id = input.material_id
     if (entry.identity) candidate.kb_ref = entry.identity
     candidates.push(candidate)
@@ -361,14 +433,14 @@ export function scoreTextCandidates(
     if (hits === 0) continue
     const score = Math.min(1, (WEIGHT_CONTENT * hits) / SCORE_DENOMINATOR)
     if (score + FLOAT_EPSILON < minScore) continue
-    const candidate: FingerprintCandidate = {
+    const candidate: FingerprintCandidate = attachCardDetails({
       kb_id: entry.id,
       title: entry.title,
       score,
       source: entry.source,
       excerpt: entry.excerpt,
       matched_fields: ['content'],
-    }
+    }, entry)
     if (entry.identity) candidate.kb_ref = entry.identity
     candidates.push(candidate)
   }

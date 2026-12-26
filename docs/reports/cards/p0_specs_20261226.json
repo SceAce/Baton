@@ -1,0 +1,943 @@
+[
+  {
+    "id": "tech:kernel-heap-uaf-modern",
+    "category": "pwn",
+    "tech_kind": "technique",
+    "difficulty": "hard",
+    "title": "Linux 内核堆 UAF 现代利用：msg_msg / pipe_buffer / cross-cache",
+    "topic": "Linux kernel heap UAF exploitation (2023-2026)",
+    "outline": [
+      "识别题目环境：内核版本、SLUB/SLAB、CONFIG_SLAB_FREELIST_HARDENED/RANDOM、SMAP/SMEP、KASLR、usercopy、init_on_alloc/free、userfaultfd/io_uring 限制。",
+      "梳理漏洞原语：UAF/double-free/OOB/race；用 pahole/vmlinux 查对象大小与缓存归属，确定可复用对象（msg_msg、pipe_buffer、seq_operations、tty_struct、sk_buff、file、cred 等）。",
+      "跨缓存策略：同 cache 复用→freelist 污染→cross-cache（释放整页给 buddy 再占回）；以 msg_msg 进行任意读/写（msg_msgseg）与 pipe_buffer 页面复用。",
+      "泄露与提权：用 msg_msg/pipe_buffer 泄露 kernel base/heap；modprobe_path/core_pattern 或 commit_creds(prepare_kernel_cred(0)) + swapgs_restore_regs_and_return_to_usermode，或 dirty pipe/文件写。",
+      "绕过现代加固：freelist 指针编码、random kmalloc caches、CONFIG_INIT_ON_FREE、SMAP/SMEP/KPTI、KASLR；注意 CPU 亲和、namespace 与容器限制。",
+      "本地复现与验证：用 qemu 启动同版本内核 + initramfs，gdb 调试；写 exploit 分阶段验证泄露→任意写→提权；远端控制超时与稳定性。",
+      "常见坑：对象大小/对齐错误、cache 合并失败、KASLR 泄露不稳定、usercopy 检查、释放顺序、CPU 迁移、内核日志被隐藏。"
+    ],
+    "sources": [
+      {
+        "title": "CTF-Wiki: Linux Kernel Pwn 基础与堆利用",
+        "url": "https://ctf-wiki.org/pwn/linux/kernel-mode/exploitation/heap/heap_overview/"
+      },
+      {
+        "title": "CTF-Wiki: kernel UAF",
+        "url": "https://ctf-wiki.org/pwn/linux/kernel-mode/exploitation/heap/slub/uaf/"
+      },
+      {
+        "title": "CTF-Wiki: cross-cache overflow / page UAF",
+        "url": "https://ctf-wiki.org/pwn/linux/kernel-mode/exploitation/heap/buddy/cross-cache-overflow/"
+      },
+      {
+        "title": "ctf-skills: Pwn Advanced Exploits Part 2 (io_uring UAF 等)",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-pwn/advanced-exploits-2.md"
+      }
+    ],
+    "evidence_keywords": [
+      "kernel",
+      "UAF",
+      "msg_msg",
+      "pipe_buffer",
+      "cross-cache",
+      "SLUB",
+      "modprobe_path"
+    ],
+    "trap_tags": [
+      "kernel",
+      "heap-uaf",
+      "cross-cache",
+      "modprobe"
+    ]
+  },
+  {
+    "id": "tech:kernel-io-uring-ebpf-nftables",
+    "category": "pwn",
+    "tech_kind": "technique",
+    "difficulty": "hard",
+    "title": "内核攻击面：io_uring / eBPF verifier / nftables 的 UAF 与提权",
+    "topic": "Linux kernel attack surfaces: io_uring, eBPF, nftables",
+    "outline": [
+      "判断攻击面：题目是否暴露 io_uring_setup/enter、bpf() syscall、nftables netlink（unshare user+net ns）、或加载内核模块；确认内核版本与已知 CVE/补丁状态。",
+      "io_uring：注册/提交队列、fixed buffers/files、poll/uring_cmd；常见 UAF 来自异步请求与释放竞态/引用计数；用 msg_msg/pipe_buffer 占回；注意 IOSQE_IO_LINK、timeout 与 task work。",
+      "eBPF：区分 verifier 逻辑漏洞（map/btf/refcount/指针算术）与 JIT 漏洞；先拿 verifier 日志，构造可读写的 map/arbitrary read-write；绕过 KASLR 后改 cred/modprobe_path。",
+      "nftables：netlink 消息构造（libmnl/libnftnl 或 python）；对象生命周期/事务回滚导致 UAF；利用 chain/rule/expr 对象占位与 set element 泄露。",
+      "通用提权收尾：任意读写→cred 或 modprobe_path；或内核 ROP + KPTI trampoline；检查 SMAP/SMEP、usercopy、CONFIG_STATIC_USERMODEHELPER。",
+      "验证：本地 qemu 同版本内核；dmesg/panic 日志、gdb 断点；分阶段验证对象复用/泄露/提权。"
+    ],
+    "sources": [
+      {
+        "title": "ctf-skills: Pwn Advanced Exploits Part 2",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-pwn/advanced-exploits-2.md"
+      },
+      {
+        "title": "CTF-Wiki: Linux Kernel Pwn 基础知识",
+        "url": "https://ctf-wiki.org/pwn/linux/kernel-mode/basic-knowledge/"
+      },
+      {
+        "title": "Linux kernel io_uring 文档",
+        "url": "https://kernel.dk/io_uring.pdf"
+      },
+      {
+        "title": "eBPF verifier 文档",
+        "url": "https://docs.kernel.org/bpf/verifier.html"
+      }
+    ],
+    "evidence_keywords": [
+      "io_uring",
+      "eBPF",
+      "nftables",
+      "verifier",
+      "kernel",
+      "UAF"
+    ],
+    "trap_tags": [
+      "io-uring",
+      "ebpf",
+      "nftables",
+      "kernel-uaf"
+    ]
+  },
+  {
+    "id": "tech:v8-jit-modern",
+    "category": "pwn",
+    "tech_kind": "technique",
+    "difficulty": "hard",
+    "title": "V8/JIT 现代利用：指针压缩、Maglev/TurboFan 与 WASM 原语",
+    "topic": "V8/JIT exploitation: pointer compression, Maglev/TurboFan, WASM",
+    "outline": [
+      "信息收集：确认 V8 版本/commit、沙箱（V8 sandbox）、指针压缩、WASM 是否开启、JIT 漏洞还是 API 逻辑漏洞；d8 与浏览器环境差异。",
+      "从漏洞到原语：OOB（越界数组/typed array）→ addrof/fakeobj；或用 `%DebugPrint`/`d8` 的调试输出确认对象布局、map/元素类型。",
+      "把任意读写升级为代码执行：WASM RWX 页（旧版）、JIT 代码页（`--jitless` 检查）、Wasm 实例/导入函数表、Code pointer table/sandbox 逃逸；或伪造 JSFunction/ArrayBuffer。",
+      "指针压缩细节：cage base、压缩指针解引用、addrof/fakeobj 的偏移与 32 位截断；大数组/对象内联属性布局；map 转换与元素种类变化。",
+      "稳定性：GC、优化/去优化、JIT 时机；用 `%PrepareFunctionForOptimization`/`%OptimizeFunctionOnNextCall` 或循环触发；避免在 GC 时保留悬挂指针。",
+      "验证：本地 d8 同版本复现；分步打印对象地址；最终 shellcode 读/写文件或调用 system；远端注意沙箱/文件路径/回显。"
+    ],
+    "sources": [
+      {
+        "title": "CTF-Wiki: V8 架构与 TurboFan",
+        "url": "https://ctf-wiki.org/pwn/browser/chrome/js-engine/v8/"
+      },
+      {
+        "title": "CTF-Wiki: TurboFan JIT Compiler",
+        "url": "https://ctf-wiki.org/pwn/browser/chrome/js-engine/turbofan/"
+      },
+      {
+        "title": "ctf-skills: Pwn Advanced Exploits Part 3 (JIT 逃逸)",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-pwn/advanced-exploits-3.md"
+      },
+      {
+        "title": "V8 官方博客",
+        "url": "https://v8.dev/blog"
+      }
+    ],
+    "evidence_keywords": [
+      "v8",
+      "turbofan",
+      "jit",
+      "wasm",
+      "browser",
+      "oob"
+    ],
+    "trap_tags": [
+      "v8",
+      "jit",
+      "wasm",
+      "pointer-compression"
+    ]
+  },
+  {
+    "id": "tech:custom-vm-bytecode",
+    "category": "reverse",
+    "tech_kind": "technique",
+    "difficulty": "medium",
+    "title": "自研 VM / 字节码题逆向：结构识别、指令还原与约束求解",
+    "topic": "Custom VM/bytecode reversing and pwn",
+    "outline": [
+      "识别 VM：从 main 的 dispatch 循环（switch/if-chain/函数指针表）、opcode fetch、pc/栈/寄存器结构、字节码数据区/文件格式入手。",
+      "还原指令集：静态反汇编 + 动态 trace（gdb/unicorn/qemu）对照；写脚本自动提取 opcode 语义（基于 handler 地址或 switch case）；注意自定义编码/加密 opcode。",
+      "还原程序/flag 校验：把字节码翻译成伪 C/LLVM/表达式；识别 check 结构（逐字节比较、方程、状态机、魔改算法）。",
+      "求解：z3 约束、angr 符号执行、unicorn 模拟、补丁/爆破；若 VM 执行慢，先逆出算法再写求解器。",
+      "WASM/LLVM/寄存器 VM 变体：用 wasm2wat/wasm-decompile、llvm-mctoll/retdec；注意控制流平坦化、SMC 与反调试。",
+      "验证：用已知输入/输出验证翻译器；把求解结果回代到原 VM 得到正确输出。"
+    ],
+    "sources": [
+      {
+        "title": "ctf-skills: CTF Misc - Games and VMs",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-misc/games-and-vms.md"
+      },
+      {
+        "title": "CTF-Wiki: Unicorn Engine",
+        "url": "https://ctf-wiki.org/reverse/tools/simulate-execution/unicorn/"
+      },
+      {
+        "title": "ctf-skills: Reverse SKILL",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-reverse/SKILL.md"
+      },
+      {
+        "title": "angr 文档",
+        "url": "https://docs.angr.io/"
+      }
+    ],
+    "evidence_keywords": [
+      "自定义 VM",
+      "字节码",
+      "opcode",
+      "WASM",
+      "unicorn",
+      "angr",
+      "VM"
+    ],
+    "trap_tags": [
+      "vm",
+      "bytecode",
+      "obfuscation",
+      "constraint"
+    ]
+  },
+  {
+    "id": "tech:glibc-fsop-house-of",
+    "category": "pwn",
+    "tech_kind": "technique",
+    "difficulty": "hard",
+    "title": "glibc 现代堆与 FSOP：largebin/tcache、House of Apple/Orange、exit_funcs",
+    "topic": "Modern glibc heap and FSOP",
+    "outline": [
+      "先定 libc 版本与保护：`libc.so.6` 版本/符号、`__free_hook/__malloc_hook` 是否移除、tcache key/safe-linking、`_IO_2_1_stdout_`/`_IO_list_all`、`__exit_funcs`、`_dl_fini`。",
+      "堆布局：菜单/分配大小/编辑/释放；用 tcache poisoning、largebin attack、unsorted bin、house of botcake/iorn/kiwi；处理 safe-linking 编码与 tcache counts。",
+      "泄露：unsorted bin fd/bk→libc、largebin→heap、stdout 结构；确认泄漏值与 libc 偏移匹配（用 libc database / build id）。",
+      "FSOP：构造 `_IO_FILE_plus`/`_IO_wide_data`/vtable，或覆盖 `_IO_list_all`/`__exit_funcs`/`rtld_global`；注意 glibc 2.34+ vtable 校验、2.35+ 指针加密与 `_IO_wfile_jumps` 链。",
+      "替代收尾：`setcontext+XX` 的 SROP/ROP、`environ` 栈迁移、`__malloc_hook`（旧版）、`exit_funcs` 的 `__pointer_chk_guard` 泄露。",
+      "本地/远程一致性：patchelf + 同版本 ld/libc，关 ASLR 调试；远程两次连接稳定性；验证 shell 与回显。"
+    ],
+    "sources": [
+      {
+        "title": "CTF-Wiki: tcache attack",
+        "url": "https://ctf-wiki.org/pwn/linux/user-mode/heap/ptmalloc2/tcache-attack/"
+      },
+      {
+        "title": "CTF-Wiki: largebin attack",
+        "url": "https://github.com/shellphish/how2heap"
+      },
+      {
+        "title": "ctf-skills: Pwn Advanced Exploits",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-pwn/advanced-exploits.md"
+      }
+    ],
+    "evidence_keywords": [
+      "FSOP",
+      "largebin",
+      "tcache",
+      "house of",
+      "setcontext",
+      "_IO_",
+      "heap"
+    ],
+    "trap_tags": [
+      "glibc",
+      "fsop",
+      "largebin",
+      "tcache",
+      "exit-funcs"
+    ]
+  },
+  {
+    "id": "tech:qemu-kvm-gvisor-escape",
+    "category": "pwn",
+    "tech_kind": "technique",
+    "difficulty": "hard",
+    "title": "虚拟化/沙箱逃逸：QEMU 设备、KVM、gVisor 与容器边界",
+    "topic": "QEMU/KVM/gVisor/container escape",
+    "outline": [
+      "确认边界：题目是 QEMU 设备（virtio/pci/串口/网卡）、KVM、gVisor/runsc、还是容器（namespace/capabilities/seccomp/mount）；查 `/proc`、设备节点、启动参数与内核日志。",
+      "QEMU 设备：逆设备 MMIO/PIO 配置、DMA 缓冲区、virtqueue 描述符；常见 OOB/UAF/整数溢出；用 qemu 源码/版本 diff 找漏洞，构造 guest→host 读/写或代码执行。",
+      "gVisor/KVM：理解 syscall 转发/平台层/沙箱文件系统；从 syscall 差异、竞争、refcount 或 verifier 找突破口；验证 flag 是否在 host/其他容器。",
+      "容器逃逸：capabilities（CAP_SYS_ADMIN/PTRACE）、/proc/self/status、cgroup release_agent、core_pattern、docker.sock、/proc/sysrq-trigger、host 挂载；区分“题目预期逃逸”与误判。",
+      "利用链：泄露 host 地址/绕 ASLR（QEMU 常用 PIE+ASLR）、伪造对象、ROP 或调用 system；多阶段验证（guest 内→host 文件/flag）。",
+      "调试：qemu 启动参数、gdbserver、内核日志、`-d` trace；记录设备版本与固件；注意超时与稳定性。"
+    ],
+    "sources": [
+      {
+        "title": "CTF-Wiki: 虚拟化技术简介",
+        "url": "https://ctf-wiki.org/pwn/virtualization/basic-knowledge/basic-knowledge/"
+      },
+      {
+        "title": "CTF-Wiki: QEMU 搭建内核环境",
+        "url": "https://ctf-wiki.org/pwn/linux/kernel-mode/environment/qemu-emulate/"
+      },
+      {
+        "title": "ctf-skills: Pwn Advanced Exploits Part 3",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-pwn/advanced-exploits-3.md"
+      },
+      {
+        "title": "QEMU 文档",
+        "url": "https://www.qemu.org/docs/master/"
+      }
+    ],
+    "evidence_keywords": [
+      "QEMU",
+      "KVM",
+      "gVisor",
+      "virtio",
+      "hypervisor",
+      "container escape"
+    ],
+    "trap_tags": [
+      "qemu",
+      "kvm",
+      "gvisor",
+      "escape"
+    ]
+  },
+  {
+    "id": "tech:windows-kernel-driver-xnu",
+    "category": "pwn",
+    "tech_kind": "technique",
+    "difficulty": "hard",
+    "title": "Windows 驱动 / XNU 内核漏洞：对象、IOCTL 与提权利用",
+    "topic": "Windows kernel driver and XNU exploitation",
+    "outline": [
+      "先确定目标：Windows 驱动（`.sys` + IOCTL）、Win32k、还是 XNU/kext；检查版本、KASLR/SMEP、PatchGuard、Driver Signature、HVCI；使用 `file`/`dumpbin`/Ghidra/IDA 分析 DriverEntry 与 IRP_MJ_DEVICE_CONTROL。",
+      "攻击面：IOCTL 参数校验、锁/竞态、对象引用计数、任意读写/物理内存映射、MDL/用户缓冲、句柄/回调；XNU 则看 kext/IOKit 用户客户端、Mach port/VM 对象。",
+      "信息泄露：内核地址、对象地址、指针；用 `NtQuerySystemInformation`、`EnumDeviceDrivers`、`DeviceIoControl` 输出或侧信道；注意 SMAP/SMEP 与用户态页表。",
+      "提权：任意写→token/EPROCESS/cred、回调/驱动对象、`x86` 下 KiSystemCall 或 `win32k` 的 tagWND；XNU→cred/task/kauth；绕 KPTI/PatchGuard 时优先数据攻击而非 hook。",
+      "验证：本地 Windows VM（启用测试签名/关闭 HVCI）复现；蓝屏日志、WinDbg 调试；分阶段验证读/写/提权；避免对真实主机操作。",
+      "常见坑：用户缓冲地址未探测、IOCTL 长度/对齐、对象类型混淆、版本偏移错误、PatchGuard 触发；只信静态反汇编不看实际 IRP 参数。"
+    ],
+    "sources": [
+      {
+        "title": "ctf-skills: Forensics Windows",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-forensics/windows.md"
+      },
+      {
+        "title": "ctf-skills: Pwn Advanced Exploits",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-pwn/advanced-exploits.md"
+      },
+      {
+        "title": "Microsoft: IOCTL 与驱动安全",
+        "url": "https://learn.microsoft.com/en-us/windows-hardware/drivers/kernel/"
+      },
+      {
+        "title": "CTF-Wiki: PE 导出表/可执行格式",
+        "url": "https://ctf-wiki.org/executable/pe/pe-export-table/"
+      }
+    ],
+    "evidence_keywords": [
+      "windows",
+      "driver",
+      "win32k",
+      "xnu",
+      "kernel",
+      "EPROCESS",
+      "token"
+    ],
+    "trap_tags": [
+      "windows-driver",
+      "xnu",
+      "ioctl",
+      "kernel-exploit"
+    ]
+  },
+  {
+    "id": "tech:java-framework-rce",
+    "category": "web",
+    "tech_kind": "technique",
+    "difficulty": "hard",
+    "title": "Java 非反序列化框架 RCE：Spring/SpEL、Fastjson/Jackson、Log4j/JNDI、Shiro",
+    "topic": "Java framework RCE beyond classic deserialization",
+    "outline": [
+      "先识别框架与依赖：`pom.xml`/`build.gradle`、报错页、`/actuator`、`/error`、静态资源、JAR 版本；区分反序列化链与表达式/模板/JNDI/数据绑定/文件上传等入口。",
+      "Spring/SpEL：`@RequestMapping` 参数绑定、SpEL 注入（`#{...}`/`T(java.lang.Runtime)`）、Actuator env/heapdump、`spring.cloud.function`、`DataBinder` 自动绑定（class.module.classLoader）；检查版本与 CVE。",
+      "Fastjson/Jackson：autoType 开关/黑名单绕过、`@type`/`@class` 多态、`TemplatesImpl`、`JdbcRowSetImpl`；Jackson 多态类型/`enableDefaultTyping` 与 getter 链；用对应版本 gadget 验证。",
+      "Log4j/JNDI：lookup（`${jndi:ldap://...}`）版本与 `formatMsgNoLookups`/JNDI 限制；构造本地 LDAP/RMI 回连验证；注意 Java 版本 trustURLCodebase/序列化过滤。",
+      "Shiro/Thymeleaf/模板：Shiro rememberMe 密钥爆破→反序列化；Thymeleaf 片段表达式→SpEL；SSTI 的上下文与表达式沙箱；区分“框架 RCE”与“模板注入”。",
+      "验证与收尾：本地搭同版本依赖/Docker 复现；把回连/回显/延时作为证据；写文件/命令执行后确认权限与 flag 位置。"
+    ],
+    "sources": [
+      {
+        "title": "ctf-skills: Web Server-Side Deserialization & Execution",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-web/server-side-deser.md"
+      },
+      {
+        "title": "ctf-skills: Web Server-Side Execution Part 2",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-web/server-side-exec-2.md"
+      },
+      {
+        "title": "ctf-skills: Web Auth & Access Control",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-web/auth-and-access.md"
+      },
+      {
+        "title": "CTF-Wiki: PHP/Web 代码审计",
+        "url": "https://ctf-wiki.org/web/php/php/"
+      }
+    ],
+    "evidence_keywords": [
+      "Java",
+      "Spring",
+      "SpEL",
+      "Fastjson",
+      "Jackson",
+      "Log4j",
+      "JNDI",
+      "Shiro",
+      "Thymeleaf",
+      "SSTI"
+    ],
+    "trap_tags": [
+      "java",
+      "spring",
+      "fastjson",
+      "log4j",
+      "shiro",
+      "ssti"
+    ]
+  },
+  {
+    "id": "tech:oauth-oidc-attacks",
+    "category": "web",
+    "tech_kind": "technique",
+    "difficulty": "hard",
+    "title": "OAuth/OIDC/SAML 认证攻击：redirect_uri、PKCE、JWT 与 SSO 配置错误",
+    "topic": "OAuth/OIDC/SAML/JWT/SSO attacks",
+    "outline": [
+      "梳理 OAuth 流程与角色：client_id、redirect_uri、state、scope、code/token、issuer、audience、JWKS；画出登录/回调/刷新链路；区分授权码/隐式/客户端凭证/PKCE。",
+      "redirect_uri 绕过：开放重定向、路径/子域/通配符、`@`/`#`/编码/参数污染、`localhost`/自定义 scheme、postMessage/opener；确认 code/token 是否泄露到可控域。",
+      "授权码/令牌攻击：code 重放/绑定不足、PKCE 降级/缺失、state 固定/CSRF、mix-up（多 IdP）、token 泄露/audience 校验缺失；用两个账号/两个 client 交叉验证。",
+      "JWT/JWK：alg=none/HS-RS 混淆、kid 注入/路径穿越、jku/x5u 注入、弱密钥、JWKS 缓存/SSRF、claim 校验缺失（aud/iss/exp/nbf/sub）。",
+      "SAML/SSO：XML 签名包裹（XSW）、签名验证/注释、NameID/属性注入、ACS URL、IdP 元数据信任；SSO 配置错误（默认账号/域信任/邮箱后缀）。",
+      "验证：本地搭 IdP/SP 或用靶场；记录 token/cookie/重定向链；不要对真实第三方服务测试；区分“登录成功”与“拿到目标权限”。"
+    ],
+    "sources": [
+      {
+        "title": "ctf-skills: OAuth/SAML 认证攻击与基础设施凭据泄露",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-web/auth-infra.md"
+      },
+      {
+        "title": "ctf-skills: JWT & JWE Token Attacks",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-web/auth-jwt.md"
+      },
+      {
+        "title": "ctf-skills: Web Auth & Access Control (Part 2)",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-web/auth-and-access-2.md"
+      },
+      {
+        "title": "PortSwigger OAuth 研究",
+        "url": "https://portswigger.net/web-security/oauth"
+      }
+    ],
+    "evidence_keywords": [
+      "OAuth",
+      "OIDC",
+      "JWT",
+      "SAML",
+      "SSO",
+      "PKCE",
+      "redirect_uri"
+    ],
+    "trap_tags": [
+      "oauth",
+      "oidc",
+      "jwt",
+      "saml",
+      "sso"
+    ]
+  },
+  {
+    "id": "tech:windows-auth-forensics",
+    "category": "forensics",
+    "tech_kind": "technique",
+    "difficulty": "hard",
+    "title": "Windows 认证与域取证：NTLM/Kerberos/DPAPI/EVTX 与流量解密",
+    "topic": "Windows authentication traffic forensics",
+    "outline": [
+      "先定证据类型：pcap（NTLMv2/Kerberos/SMB/RDP/LDAP）、EVTX 事件日志、注册表/DPAPI、内存镜像（LSASS）、AD 数据库/AD CS；确认时间线与主机/域。",
+      "NTLM：从 SMB/RDP 流量提取 NTLMv2 challenge/response，离线哈希格式转换（hashcat 5600/5500），或结合 NetNTLMv2/中继；检查 SMB 签名与加密（会话密钥恢复）。",
+      "Kerberos：AS-REQ/AS-REP/TGS-REQ/TGS-REP；提取 hashcat 13100/19600/18200；检查 Kerberoasting/AES 密钥、票据时间/SPN、PAC；解密需要密钥或口令。",
+      "DPAPI/凭据：从注册表/文件/内存取 DPAPI masterkey/credential，结合用户口令/SID 解密；LSASS dump 提 NTLM hash 或明文；注意版本/保护（Credential Guard）。",
+      "EVTX/AD：4624/4625/4768/4769/4662/5136 等事件、登录类型、来源 IP、PowerShell/Sysmon；AD CS ESC1-ESC8、ACL/委派、GPO；用 EvtxECmd/Chainsaw/plaso 与时间线交叉。",
+      "流量解密：SMB/RDP/Kerberos 会话密钥恢复、TLS 密钥日志/私钥、DPAPI 解密；先证明密钥/口令来源，再解 payload；注意时区/时钟偏差。",
+      "验证：每条结论对应原始证据（pcap 流/日志记录/注册表项）；不要只凭工具摘要；区分“提取到哈希”与“恢复出口令/flag”。"
+    ],
+    "sources": [
+      {
+        "title": "ctf-skills: Forensics Windows (EVTX/Registry/Anti-Forensics)",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-forensics/windows.md"
+      },
+      {
+        "title": "ctf-skills: Forensics Network Advanced (NTLMv2/RC4/dnscat2)",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-forensics/network-advanced.md"
+      },
+      {
+        "title": "ctf-skills: Forensics Disk and Memory",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-forensics/disk-and-memory.md"
+      },
+      {
+        "title": "Wireshark 文档",
+        "url": "https://www.wireshark.org/docs/"
+      }
+    ],
+    "evidence_keywords": [
+      "NTLM",
+      "Kerberos",
+      "DPAPI",
+      "EVTX",
+      "Active Directory",
+      "ADCS",
+      "SMB",
+      "lsass",
+      "Windows"
+    ],
+    "trap_tags": [
+      "windows-forensics",
+      "ntlm",
+      "kerberos",
+      "dpapi",
+      "evtx"
+    ]
+  },
+  {
+    "id": "tech:hardware-rf-iot",
+    "category": "misc",
+    "tech_kind": "technique",
+    "difficulty": "hard",
+    "title": "硬件/RF/IoT 题：SDR 信号、总线协议、固件提取与侧信道",
+    "topic": "Hardware, RF, IoT and firmware CTF workflow",
+    "outline": [
+      "识别材料与接口：`.bin/.hex`、SDR 捕获（IQ/wav）、逻辑分析仪（sigrok）、CAN/UART/SPI/I2C/JTAG、固件镜像、蓝牙/Zigbee/Sub-GHz；查设备型号/FCC ID/芯片丝印。",
+      "RF/SDR：用 inspectrum/gnuradio/URH 看瀑布图/频谱/调制；识别 OOK/FSK/ASK/PSK、波特率、前导码/同步字；解调后做位流/字节对齐，校验 CRC/长度。",
+      "总线/固件：逻辑分析仪抓 UART/SPI/I2C/CAN；识别帧格式（CAN ID/DLC/大小端）、重放/注入；`binwalk`/`unblob`/`firmware-mod-kit` 解包固件，找文件系统与配置。",
+      "硬件侧信道/故障：功耗/电磁/时序（ChipWhisperer、示波器 CSV）、DFA/电压毛刺；先对齐 trace、做相关功耗分析（CPA）或模板攻击；注意采样率/触发。",
+      "协议/逻辑：重放、校验和/CRC 绕过、回滚/降级、硬编码密钥、调试接口（JTAG/UART）读取 flag；结合 MQTT/CoAP/Modbus 等应用层。",
+      "验证：在 mock/本地仿真/授权设备上验证；保存原始 IQ/逻辑采样；不要干扰真实无线电/生产设备；区分“解调到数据”与“解出 flag”。"
+    ],
+    "sources": [
+      {
+        "title": "CTF-Wiki: ICS CTF 考察点与协议",
+        "url": "https://ctf-wiki.org/ics/ctfs/"
+      },
+      {
+        "title": "ctf-skills: Reverse Platforms & Hardware",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-reverse/platforms-hardware.md"
+      },
+      {
+        "title": "sigrok / PulseView 文档",
+        "url": "https://sigrok.org/wiki/Main_Page"
+      }
+    ],
+    "evidence_keywords": [
+      "CAN",
+      "RF",
+      "SDR",
+      "UART",
+      "JTAG",
+      "firmware",
+      "IoT",
+      "蓝牙",
+      "Zigbee",
+      "Modbus"
+    ],
+    "trap_tags": [
+      "hardware",
+      "rf",
+      "sdr",
+      "iot",
+      "firmware",
+      "side-channel"
+    ]
+  },
+  {
+    "id": "tech:ai-agent-rag-mcp",
+    "category": "ai-ml",
+    "tech_kind": "technique",
+    "difficulty": "hard",
+    "title": "AI Agent / RAG / MCP 攻击：提示注入、工具滥用与数据外泄",
+    "topic": "AI agent, RAG and MCP security",
+    "outline": [
+      "明确系统边界：模型（system prompt/工具列表/记忆/RAG）、Agent 循环（ReAct/plan-execute）、工具（文件/HTTP/数据库/MCP）、输出通道；区分直接注入、间接注入（网页/文档/工具结果）与数据外泄。",
+      "提示注入：指令覆盖/角色扮演/编码混淆（base64/rot13/零宽/多语言）/上下文截断；把恶意内容藏在 RAG 文档、工具返回值、文件名/日志；观察 Agent 是否执行越权工具。",
+      "工具滥用：参数注入（路径穿越/命令拼接/SQL）、SSRF/文件读取/MCP 工具链、工具返回值伪造（工具输出被当作指令）；检查权限/沙箱/确认机制。",
+      "RAG 攻击：文档投毒、检索结果注入、向量库越权、元数据泄露、分块边界/长上下文；测试“检索到恶意文档→高优先级指令”的链路。",
+      "MCP：工具描述投毒、tool name/参数混淆、OAuth/凭据泄露、stdio/HTTP transport 命令注入、resources/root 越权；检查 MCP server 的信任边界。",
+      "验证：本地 mock agent/工具与 RAG 索引；保留对话/工具调用证据；不要对真实第三方系统注入；区分“模型说了 flag”与“工具实际读到 flag”。"
+    ],
+    "sources": [
+      {
+        "title": "CTF-Wiki: Agent Loop 简介",
+        "url": "https://ctf-wiki.org/ai/ai-for-security/agent/agent-loop/intro/"
+      },
+      {
+        "title": "CTF-Wiki: ReAct Agent Loop",
+        "url": "https://ctf-wiki.org/ai/ai-for-security/agent/agent-loop/patterns/react/"
+      },
+      {
+        "title": "CTF-Wiki: Multi-Agent Knowledge Sharing",
+        "url": "https://ctf-wiki.org/ai/ai-for-security/agent/multi-agent-orchestration/knowledge-sharing/introduction/"
+      },
+      {
+        "title": "ctf-skills: AI/ML SKILL",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-ai-ml/SKILL.md"
+      }
+    ],
+    "evidence_keywords": [
+      "LLM",
+      "agent",
+      "RAG",
+      "MCP",
+      "prompt injection",
+      "提示注入",
+      "tool",
+      "AI"
+    ],
+    "trap_tags": [
+      "ai-agent",
+      "rag",
+      "mcp",
+      "prompt-injection"
+    ]
+  },
+  {
+    "id": "tech:lattice-hnp-lwe-ntru-pqc",
+    "category": "crypto",
+    "tech_kind": "technique",
+    "difficulty": "hard",
+    "title": "格攻击实战：HNP、LWE、NTRU、Coppersmith 与 PQC 格基",
+    "topic": "Lattice attacks: HNP/LWE/NTRU/Coppersmith/PQC",
+    "outline": [
+      "识别数学结构：模数/维度/误差界/样本数；HNP（nonce 偏差/ECDSA/DSA）、LWE（含误差）、NTRU（多项式环）、Coppersmith（小根/已知高位）、背包/子集和；确认是否可建格。",
+      "建模：写出方程/矩阵（q-ary 格、Kannan 嵌入、Babai/CVP、embedding）；确定目标向量与权重/缩放；注意模数大小、维度与 LLL/BKZ 参数。",
+      "HNP：`d_i = (k_i - h_i d) mod n`，用 `(t_i, a_i)` 建格；检查偏差位数与样本数是否足够；Sage 实现 LLL/BKZ 并验证恢复私钥。",
+      "LWE/NTRU：构造 q-ary 格或 primal/dual 攻击；估计所需样本/维数；用 fpylll/Sage；确认误差分布与边界；NTRU 可先尝试已知明文/格基约简。",
+      "Coppersmith/RSA 变体：小根、已知高位/低位、共模、Wiener/Boneh-Durfee；用 Sage `small_roots`，注意界与多项式次数；PQC（Kyber/Dilithium）先判断是密钥恢复还是实现侧信道。",
+      "验证：在本地小规模实例上验证格约简结果，再放大；检查恢复的私钥是否满足原方程；记录维度/时间；不要只凭 LLL 输出猜测。"
+    ],
+    "sources": [
+      {
+        "title": "CTF-Wiki: 格基础/CVP/LLL",
+        "url": "https://ctf-wiki.org/crypto/asymmetric/lattice/introduction/"
+      },
+      {
+        "title": "CTF-Wiki: 格基规约",
+        "url": "https://ctf-wiki.org/crypto/asymmetric/lattice/lattice-reduction/"
+      },
+      {
+        "title": "CTF-Wiki: RSA 侧信道",
+        "url": "https://ctf-wiki.org/crypto/asymmetric/rsa/rsa_side_channel/"
+      },
+      {
+        "title": "ctf-skills: Crypto SKILL",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-crypto/SKILL.md"
+      }
+    ],
+    "evidence_keywords": [
+      "lattice",
+      "LLL",
+      "LWE",
+      "HNP",
+      "NTRU",
+      "Coppersmith",
+      "Kyber",
+      "Dilithium",
+      "格"
+    ],
+    "trap_tags": [
+      "lattice",
+      "hnp",
+      "lwe",
+      "ntru",
+      "coppersmith",
+      "pqc"
+    ]
+  },
+  {
+    "id": "tech:sidechannel-whitebox-dfa",
+    "category": "crypto",
+    "tech_kind": "technique",
+    "difficulty": "hard",
+    "title": "侧信道 / 白盒 / DFA：功耗、时序、缓存、故障注入与白盒密码分析",
+    "topic": "Side-channel, white-box cryptography and DFA",
+    "outline": [
+      "区分类型：时序/缓存/功耗/电磁（CPA/DPA）、故障注入（DFA/电压/时钟毛刺）、白盒（查找表/编码/混合变换）、实现缺陷（short-circuit/错误码/分支）。",
+      "时序/缓存：测量多次请求/操作时间差，分析分支/查表/提前返回；cache 攻击看访问模式/Prime+Probe/Flush+Reload；统计与对齐（去噪、中位数/均值）。",
+      "功耗/电磁：先找触发/对齐点（明文/密文/固定输入），采集 trace；CPA 用汉明重量/汉明距离模型猜 Sbox 子密钥；检查 SNR 与泄露点。",
+      "DFA：在倒数 1-2 轮注入故障（电压/时钟/激光/软件模拟），比较正确/错误密文差分，按 Sbox 差分分布恢复最后一轮密钥；注意故障位置/模型/多次采样。",
+      "白盒：识别查找表（T-box/Type I-V）、外部编码/内部编码、混合变换；做 BGE/代数攻击/差分分析或代码插桩提取中间值；检查是否可绕过整体编码。",
+      "验证：本地仿真/开发板/示波器；记录采样参数与 trace 文件；用剩余密钥验证解密；区分“统计相关”与“真实密钥恢复”。"
+    ],
+    "sources": [
+      {
+        "title": "CTF-Wiki: RSA 侧信道攻击",
+        "url": "https://ctf-wiki.org/crypto/asymmetric/rsa/rsa_side_channel/"
+      },
+      {
+        "title": "CTF-Wiki: Prefetch 侧信道（KASLR/SMAP）",
+        "url": "https://ctf-wiki.org/pwn/hardware/cpu/side-channel/prefetch/"
+      },
+      {
+        "title": "ctf-skills: Crypto SKILL",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-crypto/SKILL.md"
+      },
+      {
+        "title": "ctf-skills: Reverse Hardware/Platforms",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-reverse/platforms-hardware.md"
+      }
+    ],
+    "evidence_keywords": [
+      "侧信道",
+      "side channel",
+      "white-box",
+      "白盒",
+      "DFA",
+      "fault",
+      "timing",
+      "power",
+      "cache"
+    ],
+    "trap_tags": [
+      "side-channel",
+      "white-box",
+      "dfa",
+      "fault",
+      "timing"
+    ]
+  },
+  {
+    "id": "tech:harmonyos-arkts",
+    "category": "android",
+    "tech_kind": "technique",
+    "difficulty": "hard",
+    "title": "HarmonyOS / OpenHarmony 逆向：HAP、ArkTS/ABC、HSP 与原生库",
+    "topic": "HarmonyOS/OpenHarmony/ArkTS reverse engineering",
+    "outline": [
+      "拆包：HAP 即 zip，含 `module.json`、`ets/modules.abc`（Ark 字节码）、`resources.index`、`libs/<abi>/*.so`、`entry.pb`；HSP/HAR 类似；先看签名/证书与配置。",
+      "ArkTS/ABC 逆向：用 `abc-decompiler`/`ark_disasm`/`ohre`/`bm` 等解析 ABC；定位 `onClick`/`aboutToAppear`/路由/网络请求；识别字符串混淆、资源索引与 `resources` 映射。",
+      "Native 层：`libs/arm64-v8a/*.so` 用 Ghidra/IDA；JNI/NAPI 注册表、`RegisterNatives`、`napi_module_register`；对比 ArkTS 调用与 native 导出；注意符号剥离和混淆。",
+      "动态：真机/模拟器 `hdc shell`、`bm dump`、`aa start`、frida/ohos hook；查看 `/data/app`、沙箱、Preferences/数据库/文件；检查证书校验/反调试/加壳。",
+      "资源/配置：`module.json5` 权限、ability 路由、`resources.index` 中的字符串/颜色；ProtoBuf（`entry.pb`）用 `protoc --decode_raw`；hpack/资源混淆。",
+      "验证：重打包/签名（`hvigor`/`hap-sign-tool`）或 patch 后运行；抓包/日志确认校验绕过；分清“静态字符串”与“运行时解密”。"
+    ],
+    "sources": [
+      {
+        "title": "ctf-skills: Android SKILL",
+        "url": "https://ctf-wiki.org/android/basic_reverse/static/java-example/"
+      },
+      {
+        "title": "OpenHarmony 官方文档",
+        "url": "https://docs.openharmony.cn/"
+      },
+      {
+        "title": "ctf-skills: Reverse Mobile Platforms",
+        "url": "https://ctf-wiki.org/android/basic_operating_mechanism/java_layer/dex/dex/"
+      }
+    ],
+    "evidence_keywords": [
+      "HarmonyOS",
+      "OpenHarmony",
+      "ArkTS",
+      "HAP",
+      "ABC",
+      "hpack",
+      "鸿蒙"
+    ],
+    "trap_tags": [
+      "harmonyos",
+      "arkts",
+      "hap",
+      "abc",
+      "mobile"
+    ]
+  },
+  {
+    "id": "tech:playbook-web-recon-to-rce",
+    "category": "web",
+    "tech_kind": "playbook",
+    "difficulty": "hard",
+    "title": "Web 全链 playbook：入口侦察 → 源码/配置泄露 → 入口利用 → 权限/flag",
+    "topic": "Web end-to-end playbook",
+    "outline": [
+      "阶段 0 基线与信息：随机不存在路径、robots/sitemap/favicon/JS/注释/响应头、登录/上传/API/隐藏参数；记录技术栈/版本/中间件。",
+      "阶段 1 泄露：备份/源码（www.zip、.git、.env、composer.lock、Swagger/Actuator）、目录/参数/接口；用原始字节与软404基线复核。",
+      "阶段 2 入口：认证/授权（JWT/OAuth/SSO）、注入（SQL/命令/SSTI/SSRF/XXE）、文件（上传/包含/反序列化）、依赖 CVE；按入口选最小验证 payload。",
+      "阶段 3 利用：从入口到 RCE/任意读/越权；优先回显/回连/DNS 外带；记录失败分支与版本限制；不要因一个 payload 无回显就判死。",
+      "阶段 4 提权/横向/flag：读配置/环境变量/数据库/会话，找 flag 路径；容器内看挂载/capabilities/SUID；确保证据可复现。",
+      "复盘：把每阶段证据、负结果条件、下一步写入结果；清理临时 payload；不对非靶标测试。"
+    ],
+    "sources": [
+      {
+        "title": "ctf-skills: Web SKILL",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-web/SKILL.md"
+      },
+      {
+        "title": "ctf-skills: Web Field Notes",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-web/field-notes.md"
+      },
+      {
+        "title": "CTF-Wiki: Web 安全",
+        "url": "https://ctf-wiki.org/web/php/php/"
+      }
+    ],
+    "evidence_keywords": [
+      "web",
+      "源码泄露",
+      "备份",
+      "SSRF",
+      "SQLi",
+      "RCE",
+      "反序列化",
+      "SSTI",
+      "OAuth"
+    ],
+    "trap_tags": [
+      "playbook",
+      "web",
+      "recon",
+      "rce"
+    ]
+  },
+  {
+    "id": "tech:playbook-pwn-triage-to-exploit",
+    "category": "pwn",
+    "tech_kind": "playbook",
+    "difficulty": "hard",
+    "title": "Pwn 全链 playbook：分诊 → 漏洞定位 → 泄露 → 利用 → 远程稳定性",
+    "topic": "Pwn end-to-end playbook",
+    "outline": [
+      "阶段 0 分诊：file/readelf/checksec/ldd/运行/交互；确认架构、保护、libc/ld、静态/动态、输入输出；用 readelf 复核 checksec。",
+      "阶段 1 定位：菜单/协议/输入点；反编译/反汇编找越界、UAF、格式化串、整数溢出、栈/堆、逻辑；用差分/patch/复现确认。",
+      "阶段 2 原语：泄露（PIE/libc/heap/stack）、任意读写、栈迁移；确定 gadget/one_gadget/seccomp；先本地验证偏移。",
+      "阶段 3 利用：栈/ROP/SROP、堆（tcache/largebin/FSOP）、格式化串、沙箱绕过；写 exp 分阶段打印；处理 ASLR/对齐/IO。",
+      "阶段 4 远程：连接稳定性、超时、重试；flag 读取/shell 回显；记录本地/远程差异；清理监听。",
+      "复盘：把保护/版本/偏移/失败假设写清；负结果用正交通道复核。"
+    ],
+    "sources": [
+      {
+        "title": "ctf-skills: Pwn SKILL",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-pwn/SKILL.md"
+      },
+      {
+        "title": "ctf-skills: Pwn Advanced Exploits",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-pwn/advanced-exploits.md"
+      },
+      {
+        "title": "CTF-Wiki: Pwn",
+        "url": "https://ctf-wiki.org/pwn/linux/user-mode/heap/ptmalloc2/tcache-attack/"
+      },
+      {
+        "title": "pwntools 文档",
+        "url": "https://docs.pwntools.com/en/stable/"
+      }
+    ],
+    "evidence_keywords": [
+      "pwn",
+      "checksec",
+      "heap",
+      "ROP",
+      "FSOP",
+      "seccomp",
+      "libc",
+      "堆",
+      "泄露"
+    ],
+    "trap_tags": [
+      "playbook",
+      "pwn",
+      "triage",
+      "exploit"
+    ]
+  },
+  {
+    "id": "tech:playbook-crypto-oracle-to-key",
+    "category": "crypto",
+    "tech_kind": "playbook",
+    "difficulty": "hard",
+    "title": "Crypto 全链 playbook：原始字节 → oracle/编码 → 数学建模 → 密钥/明文恢复",
+    "topic": "Crypto end-to-end playbook",
+    "outline": [
+      "阶段 0 归一化：输入输出按 raw bytes/hex/base64/自定义编码还原；确认分组/模数/长度/随机性；多次采样对照。",
+      "阶段 1 分类：RSA/离散对数/ECC/格/分组/流密码/PRNG/oracle/侧信道；先做便宜初筛（gcd、重复 nonce、块重复、小指数、已知高位）。",
+      "阶段 2 oracle：区分错误类型/长度/时间/连接状态；写脚本批量采样建立统计；确定可区分位与查询预算。",
+      "阶段 3 建模：公式/方程/格/HNP/LWE；小规模验证→Sage/z3/LLL；核对误差界与样本数；记录失败假设。",
+      "阶段 4 恢复：解出密钥/明文后回代验证；写脚本自动化解密；注意 padding/编码/字节序。",
+      "复盘：记录每步参数/样本/假设；避免只凭一次 oracle 或直觉断言不可解。"
+    ],
+    "sources": [
+      {
+        "title": "ctf-skills: Crypto SKILL",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-crypto/SKILL.md"
+      },
+      {
+        "title": "CTF-Wiki: Crypto",
+        "url": "https://ctf-wiki.org/crypto/asymmetric/rsa/rsa_side_channel/"
+      },
+      {
+        "title": "CTF-Wiki: 格基础",
+        "url": "https://ctf-wiki.org/crypto/asymmetric/lattice/introduction/"
+      }
+    ],
+    "evidence_keywords": [
+      "crypto",
+      "oracle",
+      "RSA",
+      "lattice",
+      "HNP",
+      "PRNG",
+      "padding",
+      "encoding"
+    ],
+    "trap_tags": [
+      "playbook",
+      "crypto",
+      "oracle",
+      "lattice"
+    ]
+  },
+  {
+    "id": "tech:playbook-forensics-timeline",
+    "category": "forensics",
+    "tech_kind": "playbook",
+    "difficulty": "hard",
+    "title": "取证全链 playbook：证据保全 → 多源解析 → 时间线 → 隐藏数据 → 结论",
+    "topic": "Forensics end-to-end playbook",
+    "outline": [
+      "阶段 0 保全：原件 hash/副本；file/binwalk/foremost 识别类型、覆盖层、嵌套、尾部数据；记录工具版本。",
+      "阶段 1 多源：流量（全部端口/流/协议）、磁盘/内存（分区/进程/注册表/日志）、文件（元数据/ADS/压缩包）、Windows（EVTX/DPAPI/NTLM/LSASS）、移动端/硬件。",
+      "阶段 2 时间线：统一时区/时钟，关联登录/文件/进程/网络事件；用 plaso/EvtxECmd/Chainsaw/Volatility 交叉；标记异常点。",
+      "阶段 3 隐藏数据：非标准端口/自定义协议/伪加密/分卷/注释/隐写/编码层叠/文件尾；每层保留原始字节并递归检查。",
+      "阶段 4 还原：解密/解包/解码后得到 flag 或关键证据；回代校验 hash/长度/上下文一致。",
+      "复盘：结论必须对应原始证据；区分“工具默认视图无结果”与“确实不存在”；记录负结果条件。"
+    ],
+    "sources": [
+      {
+        "title": "ctf-skills: Forensics SKILL",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-forensics/SKILL.md"
+      },
+      {
+        "title": "ctf-skills: Forensics Disk and Memory",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-forensics/disk-and-memory.md"
+      },
+      {
+        "title": "ctf-skills: Forensics Network Advanced",
+        "url": "https://github.com/ljagiello/ctf-skills/blob/main/ctf-forensics/network-advanced.md"
+      },
+      {
+        "title": "CTF-Wiki: 磁盘/内存取证",
+        "url": "https://ctf-wiki.org/misc/disk-memory/introduction/"
+      }
+    ],
+    "evidence_keywords": [
+      "forensics",
+      "timeline",
+      "pcap",
+      "memory",
+      "disk",
+      "registry",
+      "EVTX",
+      "NTLM",
+      "伪加密"
+    ],
+    "trap_tags": [
+      "playbook",
+      "forensics",
+      "timeline",
+      "evidence"
+    ]
+  }
+]

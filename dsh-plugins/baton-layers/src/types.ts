@@ -32,6 +32,19 @@ export interface FingerprintCandidate {
   score: number
   source: string
   excerpt: string
+  /** Actionable card details (v2 schema; omitted when the KB entry has none). */
+  when?: string
+  highlights?: string[]
+  steps?: string[]
+  verify?: string[]
+  pitfalls?: string[]
+  negative_result_checks?: string[]
+  commands?: string[]
+  trap_tags?: string[]
+  difficulty?: string
+  tech_kind?: string
+  evidence_wp?: string[]
+  review_status?: string
   material_version_id?: string
   matched_fields: string[]
   kb_ref?: FingerprintIdentity

@@ -18,7 +18,7 @@ import { sanitizeText } from '../privacy.ts'
 import { charCount } from '../util.ts'
 import { poolLimit } from './fusion.ts'
 import type { KbEntry } from './local.ts'
-import { describeKind } from './local.ts'
+import { attachCardDetails, describeKind } from './local.ts'
 
 export const MAX_LOCAL_TEXT_CHARS = 8000
 
@@ -335,14 +335,14 @@ async function matchEmbeddingQuery(
   entries.forEach((entry, offset) => {
     const score = cosineSimilarity(queryVector, vectors[offset + 1] as number[])
     if (score + 1e-12 < config.min_score) return
-    const candidate: FingerprintCandidate = {
+    const candidate: FingerprintCandidate = attachCardDetails({
       kb_id: entry.id,
       title: entry.title,
       score,
       source: entry.source,
       excerpt: entry.excerpt,
       matched_fields: ['embedding'],
-    }
+    }, entry)
     if (materialVersionId !== undefined) candidate.material_version_id = materialVersionId
     if (entry.identity) candidate.kb_ref = entry.identity
     candidates.push(candidate)

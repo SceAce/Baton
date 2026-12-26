@@ -36,6 +36,7 @@ from common import (  # noqa: E402
     EMBED_DIM,
     INDEX_ROUND_DECIMALS,
     INDEX_VERSION,
+    KB_TEXT_VERSION,
     MODEL_ID,
     QUERY_INSTRUCTION,
     RESULTS_DIR,
@@ -81,6 +82,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("--decimals", type=int, default=INDEX_ROUND_DECIMALS)
     parser.add_argument("--min-score", type=float, default=None, help="calibrated min_score to record in meta (optional)")
     parser.add_argument("--base-only", action="store_true", help="ignore merged/adapter and use the base model")
+    parser.add_argument(
+        "--reuse-index",
+        action="store_true",
+        help="reuse vectors from an existing index whose entry_doc_hashes still match; only encode new/changed KB docs",
+    )
+    parser.add_argument(
+        "--reuse-meta",
+        default=None,
+        help="previous embeddings.meta.json to compare doc hashes with (default: --meta)",
+    )
     args = parser.parse_args(argv)
 
     import torch
@@ -111,46 +122,116 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     max_chars = args.max_chars or KB_TEXT_MAX_CHARS
     doc_texts = [build_kb_text(entry, max_chars=max_chars) for entry in entries]
+    entry_hashes: Dict[str, str] = {
+        entry["id"]: sha256_text(doc_texts[i]) for i, entry in enumerate(entries)
+    }
+
+    # Optional incremental mode: reuse old vectors for ids whose doc text did
+    # not change. Metadata-only KB migrations (new card fields that are not
+    # part of build_kb_text) then cost seconds instead of a full re-encode.
+    reused: Dict[str, List[float]] = {}
+    old_meta: Dict[str, Any] = {}
+    if args.reuse_index:
+        old_meta_path = Path(args.reuse_meta).expanduser() if args.reuse_meta else meta_path
+        if old_meta_path.exists() and output_path.exists():
+            old_meta = json.loads(old_meta_path.read_text(encoding="utf-8"))
+            old_version = old_meta.get("doc_text_version") or "kbtext-v1"
+            reuse_reason = ""
+            if old_version != KB_TEXT_VERSION:
+                reuse_reason = f"doc_text_version {old_version} != {KB_TEXT_VERSION}"
+            elif old_meta.get("max_length") != args.max_length:
+                reuse_reason = f"max_length {old_meta.get('max_length')} != {args.max_length}"
+            elif old_meta.get("doc_text_max_chars") != max_chars:
+                reuse_reason = f"doc_text_max_chars {old_meta.get('doc_text_max_chars')} != {max_chars}"
+            elif old_meta.get("index_sha256") and old_meta["index_sha256"] != sha256_file(output_path):
+                reuse_reason = "existing index sha256 does not match old meta"
+            if reuse_reason:
+                print(f"[index] disable reuse: {reuse_reason}; full re-encode required")
+                old_meta = {}
+        if old_meta:
+            old_hashes = old_meta.get("entry_doc_hashes") or {}
+            old_vectors: Dict[str, List[float]] = {}
+            with output_path.open(encoding="utf-8") as fh:
+                for line in fh:
+                    line = line.strip()
+                    if not line:
+                        continue
+                    row = json.loads(line)
+                    if (
+                        isinstance(row, dict)
+                        and isinstance(row.get("kb_id"), str)
+                        and row.get("model") == args.model_name
+                        and isinstance(row.get("vector"), list)
+                    ):
+                        old_vectors[row["kb_id"]] = row["vector"]
+            for entry in entries:
+                eid = entry["id"]
+                if old_hashes.get(eid) == entry_hashes[eid] and eid in old_vectors:
+                    reused[eid] = old_vectors[eid]
+            print(f"[index] reuse: {len(reused)}/{len(entries)} vectors unchanged (old meta {old_meta_path})")
+
+    pending = [i for i, entry in enumerate(entries) if entry["id"] not in reused]
+    if args.reuse_index and not pending:
+        print("[index] all document hashes unchanged; no model encode needed")
+        matrix_rows: List[List[float]] = [reused[entry["id"]] for entry in entries]
+        dim = len(matrix_rows[0]) if matrix_rows else 0
+        encode_seconds = 0.0
+        dim = int(dim)
+    else:
+        t0 = time.time()
+        tokenizer, model = load_embedding_model(
+            model_path,
+            adapter_path=adapter_path,
+            device=device,
+            dtype=args.dtype,
+            merge_adapter=True,
+        )
+        pending_texts = [doc_texts[i] for i in pending]
+        encode_seconds = 0.0
+        encoded_pending = None
+        if pending_texts:
+            t_start = time.time()
+            encoded_pending = encode_texts(
+                model,
+                tokenizer,
+                pending_texts,
+                device=device,
+                max_length=args.max_length,
+                batch_size=args.batch_size,
+                normalize=True,
+                show_progress=True,
+                sort_by_length=True,
+            )
+            encode_seconds = time.time() - t_start
+        matrix_rows = []
+        pending_map: Dict[int, int] = {idx: pos for pos, idx in enumerate(pending)}
+        if encoded_pending is not None:
+            pending_matrix = encoded_pending.numpy()
+            if pending_matrix.ndim != 2 or pending_matrix.shape[0] != len(pending):
+                raise SystemExit(f"unexpected embedding matrix shape: {pending_matrix.shape}")
+        for i, entry in enumerate(entries):
+            if i in pending_map and encoded_pending is not None:
+                matrix_rows.append(pending_matrix[pending_map[i]].tolist())
+            else:
+                matrix_rows.append(reused[entry["id"]])
+        dim = len(matrix_rows[0]) if matrix_rows else 0
     print(
         f"[index] KB={kb_path} entries={len(entries)} model={model_path}"
         + (f" adapter={adapter_path}" if adapter_path else "")
         + f" device={device} threads={threads} max_length={args.max_length} max_chars={max_chars}"
+        + (f" reused={len(reused)} encoded={len(pending)}" if args.reuse_index else "")
     )
-
-    t0 = time.time()
-    tokenizer, model = load_embedding_model(
-        model_path,
-        adapter_path=adapter_path,
-        device=device,
-        dtype=args.dtype,
-        merge_adapter=True,
-    )
-    embeddings = encode_texts(
-        model,
-        tokenizer,
-        doc_texts,
-        device=device,
-        max_length=args.max_length,
-        batch_size=args.batch_size,
-        normalize=True,
-        show_progress=True,
-        sort_by_length=True,
-    )
-    encode_seconds = time.time() - t0
-    matrix = embeddings.numpy()
-    if matrix.ndim != 2 or matrix.shape[0] != len(entries) or matrix.shape[1] <= 0:
-        raise SystemExit(f"unexpected embedding matrix shape: {matrix.shape}")
-    dim = int(matrix.shape[1])
+    if not matrix_rows or dim <= 0:
+        raise SystemExit("unexpected empty embedding matrix")
     if dim != EMBED_DIM:
         print(f"[index] warning: embedding dim {dim} != expected {EMBED_DIM}", file=sys.stderr)
 
     output_path.parent.mkdir(parents=True, exist_ok=True)
     tmp_path = output_path.with_suffix(output_path.suffix + ".tmp")
-    entry_hashes: Dict[str, str] = {}
     total_bytes = 0
     with open(tmp_path, "w", encoding="utf-8") as fh:
         for i, entry in enumerate(entries):
-            vector = format_vector(matrix[i].tolist(), args.decimals)
+            vector = format_vector(matrix_rows[i], args.decimals)
             # Sanity: rounding must not zero out the vector.
             norm = sum(v * v for v in vector) ** 0.5
             if norm <= 0.0:
@@ -193,10 +274,12 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "kb_sha256": sha256_file(kb_path),
         "kb_entries": len(entries),
         "doc_text_max_chars": max_chars,
+        "doc_text_version": KB_TEXT_VERSION,
         "max_length": args.max_length,
         "doc_text_convention": (
-            "raw KB document text (no instruction): title, summary, keywords, "
-            "fingerprints, highlights, excerpt, category, commands, tags; see common.build_kb_text"
+            f"{KB_TEXT_VERSION}: raw KB document text (no instruction): title, summary, "
+            "keywords(<=20), fingerprints(<=6), excerpt(if distinct), category, commands(<=2); "
+            "see common.build_kb_text"
         ),
         "query_convention": (
             "serve_embeddings.py prepends QUERY_INSTRUCTION to raw query inputs by default "
@@ -207,6 +290,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "training_config_sha256": sha256_file(training_cfg_path) if training_cfg_path else None,
         "entry_doc_hashes": entry_hashes,
         "encode_seconds": round(encode_seconds, 2),
+        "reused_vectors": len(reused),
+        "encoded_entries": len(pending),
     }
     write_json(meta_path, meta)
     # Also keep a small copy under scripts/fingerprint/results for reproducibility.

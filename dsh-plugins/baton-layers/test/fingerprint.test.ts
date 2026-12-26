@@ -174,6 +174,69 @@ test('fingerprint local: KB parser validates entries and duplicate ids', () => {
   assert.throws(() => parseKbStr('{"id":"a","title":"t","summary":"s","source":"s","keywords":[]}'), /keywords/)
 })
 
+test('fingerprint local: v2 card fields are parsed and forwarded on candidates', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'baton-layers-fp-v2-'))
+  try {
+    const kbPath = join(dir, 'kb.jsonl')
+    const v2 = {
+      ...kbEntry('trap-demo', {
+        summary: 'fuzz 扫不到 www.zip 备份文件，软404 与二进制 200 的核查',
+        keywords: ['www.zip', '软404', '备份文件', '二进制'],
+        excerpt: '先取基线再扫描；不要用 -fl/-fw 过滤二进制。',
+      }),
+      schema_version: 2,
+      when: '目录扫描无结果或全 200 时',
+      steps: ['先取随机路径基线', '不要用 -fl 1 过滤 zip', '用 xxd 看 PK 魔数'],
+      verify: ['xxd -l 4 /tmp/www.zip 输出 504b0304'],
+      pitfalls: ['-fl 1 会误杀 1 行 1 词的 zip', 'gobuster 软404 默认 exit 1'],
+      negative_result_checks: ['检查是否被 -fl/-fw 过滤', '检查是否非零退出/截断'],
+      commands: ['curl -o /tmp/www.zip http://TARGET/www.zip && file /tmp/www.zip'],
+      highlights: ['基线优先', '二进制响应单独保留'],
+      trap_tags: ['soft-404', 'binary-200'],
+      difficulty: 'hard',
+      tech_kind: 'trap',
+      evidence_wp: ['wp:demo-1'],
+      review_status: 'reviewed',
+      sources: [{ title: 'demo', url: 'https://example.invalid/demo' }, { title: 'demo2', url: 'https://example.invalid/demo2' }],
+      tags: ['trap'],
+      category: 'web',
+      language: 'zh',
+      license: 'see-sources',
+      source_repo: 'curated',
+      source_path: 'demo',
+      source_commit: 'unspecified',
+      generated_by: 'manual-curated',
+      updated_at: '2026-12-26T00:00:00Z',
+    }
+    writeJsonl(kbPath, [v2])
+    const parsed = parseKbStr(readFileSync(kbPath, 'utf8'))
+    assert.equal(parsed[0]?.when, '目录扫描无结果或全 200 时')
+    assert.equal(parsed[0]?.steps?.length, 3)
+    assert.equal(parsed[0]?.pitfalls?.length, 2)
+    assert.deepEqual(parsed[0]?.trap_tags, ['soft-404', 'binary-200'])
+    assert.equal(parsed[0]?.difficulty, 'hard')
+    assert.deepEqual(parsed[0]?.evidence_wp, ['wp:demo-1'])
+    assert.equal(parsed[0]?.review_status, 'reviewed')
+
+    const service = new FingerprintService(localConfig(kbPath))
+    const result = await service.matchText('www.zip 备份文件 软404 二进制', defaultSharePolicy())
+    const candidate = result.candidates[0]
+    assert.equal(candidate?.kb_id, 'trap-demo')
+    assert.equal(candidate?.when, '目录扫描无结果或全 200 时')
+    assert.deepEqual(candidate?.steps?.slice(0, 1), ['先取随机路径基线'])
+    assert.equal(candidate?.pitfalls?.length, 2)
+    assert.equal(candidate?.negative_result_checks?.length, 2)
+    assert.deepEqual(candidate?.trap_tags, ['soft-404', 'binary-200'])
+    assert.deepEqual(candidate?.evidence_wp, ['wp:demo-1'])
+    assert.equal(candidate?.verify?.length, 1)
+    assert.equal(candidate?.commands?.length, 1)
+    // highlights must not be silently hidden when they overlap steps.
+    assert.ok(Array.isArray(candidate?.highlights) && candidate.highlights.length > 0)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('fingerprint local: keyword matching respects ASCII word boundaries and CJK substrings', () => {
   assert.equal(containsKeyword(normalizeMatchText('self.txt'), 'elf'), false)
   assert.equal(containsKeyword(normalizeMatchText('chall.elf'), 'elf'), true)
@@ -512,7 +575,12 @@ test('fingerprint local_model: index-based matching and metadata validation', as
     )
     writeFileSync(
       `${indexBase}.meta.json`,
-      JSON.stringify({ count: 2, kb_sha256: sha256Hex(readFileSync(kbPath)) }),
+      JSON.stringify({
+        count: 2,
+        kb_sha256: sha256Hex(readFileSync(kbPath)),
+        doc_text_version: 'kbtext-v1',
+        max_length: 320,
+      }),
     )
     const mock = await startEmbeddingMock(_text => [1, 0])
     try {
@@ -541,6 +609,13 @@ test('fingerprint local_model: index-based matching and metadata validation', as
       const failed = await broken.matchText('query', defaultSharePolicy())
       assert.equal(failed.status, 'error')
       assert.ok(failed.error?.includes('条目数量'))
+
+      // A different document-text representation must fail closed as well.
+      writeFileSync(`${indexBase}.meta.json`, JSON.stringify({ doc_text_version: 'kbtext-v0' }))
+      const stale = new FingerprintService(config)
+      const staleResult = await stale.matchText('query', defaultSharePolicy())
+      assert.equal(staleResult.status, 'error')
+      assert.ok(staleResult.error?.includes('文本表示版本'))
     } finally {
       await mock.close()
     }

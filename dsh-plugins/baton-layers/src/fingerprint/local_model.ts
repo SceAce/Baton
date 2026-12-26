@@ -17,9 +17,12 @@ import {
 } from '../llm.ts'
 import { buildQueryText, cosineSimilarity, sanitizeQueryText } from './embedding.ts'
 import { poolLimit } from './fusion.ts'
-import type { KbEntry } from './local.ts'
+import { attachCardDetails, type KbEntry } from './local.ts'
 import { kbSha256ForIndexCheck } from './release.ts'
 import { sha256Hex } from '../util.ts'
+
+/** Must match scripts/fingerprint/common.py::KB_TEXT_VERSION. */
+export const EXPECTED_DOC_TEXT_VERSION = 'kbtext-v1'
 
 export interface IndexEntry {
   kb_id: string
@@ -155,6 +158,14 @@ function validateIndexMeta(
   }
   if (typeof meta.count === 'number' && meta.count !== entries.length) {
     throw new Error(`索引条目数量与元数据不一致（元数据 ${meta.count}，实际 ${entries.length}）`)
+  }
+  if (typeof meta.doc_text_version === 'string' && meta.doc_text_version !== EXPECTED_DOC_TEXT_VERSION) {
+    throw new Error(
+      `索引文本表示版本不一致（索引 ${meta.doc_text_version}，插件要求 ${EXPECTED_DOC_TEXT_VERSION}；请重新构建索引）`,
+    )
+  }
+  if (meta.max_length !== undefined && (typeof meta.max_length !== 'number' || meta.max_length <= 0)) {
+    throw new Error(`索引元数据 max_length 非法：${String(meta.max_length)}`)
   }
   if (typeof meta.kb_sha256 === 'string') {
     const actual = kbSha256ForIndexCheck(config)
@@ -331,14 +342,14 @@ async function matchLocalModelQuery(
     if (!kbEntry) continue
     const score = cosineSimilarity(vector, item.vector)
     if (score + 1e-12 < config.min_score) continue
-    const candidate: FingerprintCandidate = {
+    const candidate: FingerprintCandidate = attachCardDetails({
       kb_id: kbEntry.id,
       title: kbEntry.title,
       score,
       source: kbEntry.source,
       excerpt: kbEntry.excerpt,
       matched_fields: ['local-model'],
-    }
+    }, kbEntry)
     if (materialVersionId !== undefined) candidate.material_version_id = materialVersionId
     if (kbEntry.identity) candidate.kb_ref = kbEntry.identity
     candidates.push(candidate)

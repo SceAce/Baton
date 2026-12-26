@@ -4,13 +4,13 @@
 `dsh-baton-layers`。插件提供工具层、指纹/KB 层、搜索层、对话层、观察层、自动指纹缓存与 Web 控制面板。
 
 - 仓库分支：`feat/dsh-baton-layers`（GitHub `SceAce/Baton`）
-- 当前 Release：`v0.2.0-dsh-layers-kb2069`
-- 当前 KB：**2069 条**（含 82 张 qwen4 技法卡 + 28 张 Java/PHP gadget 链卡）
+- 当前 Release：`v0.2.1-dsh-layers-kb2124`
+- 当前 KB：**2124 条**（含 7 张 Trap 卡、28 张 2023–2026 WP 卡、19 张 P0/playbook 卡；旧 163 张 tech 与 1122 CVE 保留；v2 字段全量对齐）
 - 嵌入模型资产：沿用 `v0.1.0-state-v2-kb-v2` 的 `baton-embedding-0.6b-ctf-model.tar.zst`（未变更，不重复上传）
 
 ## 1. 一键安装
 
-> 仓库目前为 private；先确认 `gh auth status` 可用，或让有权限的人下载 release 资产。
+> 仓库现已为 public；安装器优先用 `gh release download`，未登录 `gh` 时回退 `curl` 直链并校验 `SHA256SUMS`。也可手动下载后用 `--kb-archive` / `--model-archive`。
 
 ```bash
 git clone -b feat/dsh-baton-layers https://github.com/SceAce/Baton.git
@@ -21,7 +21,7 @@ cd Baton
 脚本会：
 
 1. `dsh plugin --profile <profile> add <repo>/dsh-plugins/baton-layers`，并确认 `--dump-config` 出现插件；
-2. 若 `data/knowledge` 缺失则从 Release 下载 `baton-knowledge-data-v3.tar.zst`；
+2. 若 `data/knowledge` 缺失则从 Release 下载 `baton-knowledge-data-v4.tar.zst`；已有旧 KB 时加 `--refresh-kb` 强制刷新（会覆盖本地 KB/索引/meta/README/stats/trap_registry/eval）；
 3. 若 `models/fingerprint/qwen3-embedding-0.6b-ctf` 缺失则从
    `v0.1.0-state-v2-kb-v2` 下载 `baton-embedding-0.6b-ctf-model.tar.zst`；
 4. 自动探测 `fp-venv`（`BATON_FP_PYTHON`、`~/Tools/Model/fp-venv`、`<repo>/.venv-fp` 等）；
@@ -30,8 +30,7 @@ cd Baton
 6. 生成 `tools.toml`：`scripts/install/configure_tools.py` 按本机实际存在的 CLI 自动发现 38 个候选工具，
    并为 nmap/patchelf/seccomp-tools 生成参数/环境包装器；找不到的工具跳过；
 7. 若 `127.0.0.1:8090` 没有健康服务则后台启动 `serve_embeddings.py` 并等待 `/health`；
-8. 校验：profile 组合、KB/索引/meta 计数与哈希、tools.toml 解析、embedding `/health`、
-   指纹 smoke（Java CC6 查询）、插件单测（可 `--skip-tests`）。
+8. 校验：profile 组合、KB/索引/meta 计数与哈希（`kb_sha256` + `index_sha256` + `doc_text_version=kbtext-v1` + `max_length=320` + `doc_text_max_chars=800` + `entry_doc_hashes` + `kb_stats.total_entries`）、tools.toml 解析、embedding `/health`、指纹 smoke（Java CC6 + Trap `www.zip/软404` 卡且带 v2 字段）、Trap 回放 smoke、插件单测（可 `--skip-tests`）。
 
 常用参数：
 
@@ -39,6 +38,7 @@ cd Baton
 ./scripts/install-dsh-baton-layers.sh --profile web --skip-service --skip-tests
 ./scripts/install-dsh-baton-layers.sh --profile web --skip-model --skip-venv
 ./scripts/install-dsh-baton-layers.sh --check-only --profile web
+./scripts/install-dsh-baton-layers.sh --profile web --refresh-kb
 ./scripts/install-dsh-baton-layers.sh --dry-run --profile web
 ```
 
@@ -59,10 +59,10 @@ dsh web --host <host> --port 3080
 
 | 资产 | 内容 | 用途 |
 |---|---|---|
-| `baton-source-v0.2.0-dsh-layers.tar.gz` | 该 tag 对应 commit 的 tracked 源码（含 KB/embeddings/docs/installer） | 离线源码包 |
-| `baton-dsh-plugin-v0.2.0.tar.gz` | `dsh-plugins/baton-layers/`（插件独立包） | 只更新插件 |
-| `baton-knowledge-data-v3.tar.zst` | `ctf_kb.jsonl`、`embeddings.jsonl`、`embeddings.meta.json`、README/eval/sources | 恢复 2069 条 KB 与索引 |
-| `baton-reports-and-cards-20261225.tar.gz` | `docs/reports/` 复盘、审查报告、82+28 张候选卡片 JSON | 审计/复盘/复用卡片 |
+| `baton-source-v0.2.1-dsh-layers-kb2124.tar.gz` | 该 tag 对应 commit 的 tracked 源码（含 KB/embeddings/docs/installer） | 离线源码包 |
+| `baton-dsh-plugin-v0.2.1.tar.gz` | `dsh-plugins/baton-layers/`（插件独立包） | 只更新插件 |
+| `baton-knowledge-data-v4.tar.zst` | `ctf_kb.jsonl`、`embeddings.jsonl`、`embeddings.meta.json`、README/eval/sources/kb_stats/trap_registry/eval（trap 基线） | 恢复 2124 条 KB 与索引 |
+| `baton-reports-and-cards-20261226.tar.gz` | `docs/reports/` 复盘、审查报告、Trap/P0/hardwp/CTF2 实测与卡片 | 审计/复盘/复用卡片 |
 | `baton-embedding-0.6b-ctf-model.tar.zst`（`v0.1.0-state-v2-kb-v2`） | 合并后的 embedding 模型（~953 MB） | 指纹 `local_model` |
 | `SHA256SUMS` | 资产校验和 | 下载后校验 |
 
@@ -80,6 +80,7 @@ dsh web --host <host> --port 3080
   - `[dialogue]` 需要用户自己的模型/Key；可在面板「模型」页配置。
 - `tools.toml`：由 `configure_tools.py` 生成；缺失的本地工具（例如未安装 IDA 时的 `ida_headless`）
   不会写入，但可稍后安装并用面板「工具」页添加。
+- **Trap 防坑协议 / v2 卡片**：`[guidance]` 包含 false-negative traps 协议；`baton_fingerprint_match` 候选返回 `when/steps/verify/pitfalls/negative_result_checks/commands/highlights/trap_tags/difficulty/tech_kind/evidence_wp/review_status`；`baton_tool_run` 在非零/超时/截断/Web scanner 空结果时返回 `hints`；`tech:trap-*` 卡与 `data/knowledge/eval/trap_cases.jsonl` 回放配套。
 - 本地嵌入服务：面板「指纹 → 本地嵌入服务」可启动/停止；Web profile 加载插件时，若 `fingerprint.mode = "local_model"`、
   `embedding_service.enabled/auto_start = true` 且 `fingerprint.base_url` 指向与 `embedding_service.host/port` 一致的
   loopback 地址，插件会在后台自动 `ensureStarted`（已有健康服务时 no-op，不接管外部进程；失败写面板状态）。
@@ -101,7 +102,7 @@ dsh web --host <host> --port 3080
 仓库与版本：
 - 仓库：SceAce/Baton，分支 feat/dsh-baton-layers。
   若本机已有可用 checkout 就使用它；否则 clone 到合适目录（需要 GitHub 访问权限）。
-- Release：v0.2.0-dsh-layers-kb2069；模型资产在 v0.1.0-state-v2-kb-v2。
+- Release：v0.2.1-dsh-layers-kb2124；模型资产在 v0.1.0-state-v2-kb-v2。
 - 先阅读：README.md、docs/DSH_BATON_LAYERS_INSTALL.md、dsh-plugins/baton-layers/README.md。
 
 执行步骤：
@@ -113,7 +114,7 @@ dsh web --host <host> --port 3080
    的 kb/index/model/embedding_service 正确；确认 tools.toml 只包含本机真实存在的工具；
    没有的工具用 configure_tools.py 重新发现或明确列出缺失，不要伪造可用。
 4. 重启 DSH 并用新 session 实际调用工具验证（至少包含）：
-   - baton_fingerprint_status：entries 应为 2069；
+   - baton_fingerprint_status：entries 应为 2124（并含 trap/v2 字段）；
    - baton_fingerprint_match：用 "Java 反序列化 CommonsCollections6 TiedMapEntry LazyMap HashSet" 验证 top 候选；
    - baton_tools_list：读取工具数量/warnings；
    - baton_tool_run：用一个无害 scratch 文件调用 file/checksec 或对应工具，确认 exit_code=0；
@@ -129,9 +130,11 @@ dsh web --host <host> --port 3080
 ## 5. 验收清单
 
 - [ ] `dsh --profile <p> --dump-config` 含 `dsh-baton-layers`
-- [ ] `baton_fingerprint_status` → entries **2069**，index/meta 哈希一致
-- [ ] `baton_fingerprint_match` 对 Java/PHP gadget 查询返回对应 `tech:*` 卡
-- [ ] `baton_tools_list` 能列出本机工具；`baton_tool_run` 执行成功（checksec/file 等）
+- [ ] `baton_fingerprint_status` → entries 与 `embeddings.meta.json` 的 `count` 一致；KB/index/meta 哈希与 `doc_text_version` 校验通过
+- [ ] `baton_fingerprint_match` 对 Java/PHP gadget 查询返回对应 `tech:*` 卡；对 `fuzz 扫不到 www.zip 备份 软404` 返回 `tech:trap-web-backup-source-recon` 且带 `steps/pitfalls/negative_result_checks/commands`
+- [ ] `baton_tools_list` 能列出本机工具；`baton_tool_run` 执行成功（checksec/file 等）；失败/截断时返回 `hints`
+- [ ] `python3 scripts/eval/run_trap_eval.py --tier smoke` 通过（7/7）
+- [ ] `baton_fingerprint_peek` 返回 digest 缓存；`baton_kb_resolve_reference` 不回归
 - [ ] `baton_search`、`baton_dialogue_ask` 已配置则成功；未配置明确 `unconfigured`
 - [ ] `baton_fingerprint_peek` 返回缓存（后台预热的 digest 缓存）或至少正常返回
 - [ ] 8090 `/health` 正常；重启后若失效，面板可启动
@@ -140,8 +143,8 @@ dsh web --host <host> --port 3080
 
 ## 6. 常见问题
 
-- **private repo 下载 release 失败**：`gh auth status` 未登录或 token 无 `repo` 权限；手动下载资产并用
-  `--kb-archive/--model-archive` 指向本地文件，或把 `BATON_GH_TOKEN` 配好。
+- **release 下载失败**：仓库为 public，安装器优先 `gh`，失败时用 `curl` 直链；也可手动下载资产并用
+  `--kb-archive/--model-archive` 指向本地文件；已有旧 KB 时用 `--refresh-kb` 更新。
 - **重启后 8090 没起**：确认 `[embedding_service]` 的 `enabled = true`、`auto_start = true`，且
   `[fingerprint] base_url` 的 host/port 与 `embedding_service.host/port` 一致（默认 `http://127.0.0.1:8090/v1`）；
   自动启动失败时到面板「指纹 → 本地嵌入服务」查看 error/log_tail 并手动启动，或执行

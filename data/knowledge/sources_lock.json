@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "generated_at": "2026-12-20T05:31:37Z",
+  "generated_at": "2026-12-26T03:25:45Z",
   "kb_file": "ctf_kb.jsonl",
-  "total_entries": 512,
+  "total_entries": 2124,
   "generator": {
     "pipeline": "scripts/knowledge",
     "prompt_version": "kb-enrich-v1",
@@ -84,5 +84,21 @@
         ]
       }
     }
+  },
+  "extended_sources": {
+    "note": "WP/CVE/tech/trap 卡片来自外部公开来源，license=see-sources；仅 ctf-wiki/ctf-skills 有版本化锁。",
+    "by_namespace": {
+      "ctfskill": 194,
+      "ctfwiki": 318,
+      "cve": 1122,
+      "tech": 190,
+      "wp": 300
+    },
+    "by_license": {
+      "CC-BY-NC-SA-4.0": 318,
+      "MIT": 194,
+      "see-sources": 1612
+    },
+    "additional_source_repos": 83
   }
 }

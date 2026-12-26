@@ -197,6 +197,16 @@ def build_entry(
         "source_commit": candidate["source_commit"],
         "fingerprints": fingerprints,
         "highlights": highlights,
+        "schema_version": k.KB_SCHEMA_VERSION,
+        "difficulty": "hard" if category in ("pwn", "reverse") and "final" in source_repo.lower() else "medium",
+        "when": (summary or excerpt or title)[:160],
+        "steps": highlights[:5],
+        "verify": commands[:2],
+        "pitfalls": [],
+        "negative_result_checks": [],
+        "trap_tags": [],
+        "evidence_wp": [],
+        "review_status": "draft",
     }
     # Belt-and-braces: clean all string/list values once more.
     entry = sanitize_entry(entry)
@@ -213,6 +223,21 @@ def sanitize_entry(entry: dict[str, Any]) -> dict[str, Any]:
     out["commands"] = k.clean_list(out.get("commands"), max_items=12, max_len=240, min_len=2)
     out["fingerprints"] = k.clean_list(out.get("fingerprints"), max_items=14, max_len=100, min_len=2)
     out["highlights"] = k.clean_list(out.get("highlights"), max_items=5, max_len=200, min_len=4)
+    out["schema_version"] = k.KB_SCHEMA_VERSION
+    for field in ("when", "difficulty", "review_status"):
+        out[field] = k.clean_text(out.get(field), max_len=160)
+    out["difficulty"] = out["difficulty"].lower() if out["difficulty"] else "medium"
+    if out["difficulty"] not in k.ALLOWED_DIFFICULTIES:
+        out["difficulty"] = "medium"
+    out["review_status"] = out["review_status"].lower() if out["review_status"] else "draft"
+    if out["review_status"] not in k.ALLOWED_REVIEW_STATUSES:
+        out["review_status"] = "draft"
+    out["steps"] = k.clean_list(out.get("steps"), max_items=10, max_len=300, min_len=2)
+    out["verify"] = k.clean_list(out.get("verify"), max_items=6, max_len=300, min_len=2)
+    out["pitfalls"] = k.clean_list(out.get("pitfalls"), max_items=8, max_len=300, min_len=2)
+    out["negative_result_checks"] = k.clean_list(out.get("negative_result_checks"), max_items=8, max_len=300, min_len=2)
+    out["trap_tags"] = k.clean_list(out.get("trap_tags"), max_items=12, max_len=80, min_len=1)
+    out["evidence_wp"] = k.clean_list(out.get("evidence_wp"), max_items=12, max_len=200, min_len=1)
     clean_sources: list[dict[str, str]] = []
     seen: set[str] = set()
     for item in out.get("sources", []):
@@ -575,6 +600,11 @@ def main() -> int:
     parser.add_argument("--out-dir", type=Path, default=k.DEFAULT_OUT_DIR)
     parser.add_argument("--checkpoint", type=Path, default=None)
     parser.add_argument("--build-time", default="", help="Override updated_at/generated_at (ISO UTC)")
+    parser.add_argument(
+        "--allow-overwrite",
+        action="store_true",
+        help="Allow replacing a much larger existing KB with the candidate set (legacy 512 pipeline only; normally use refresh_artifacts/import_cards instead)",
+    )
     args = parser.parse_args()
 
     cache_dir = args.cache_dir.expanduser().resolve()
@@ -588,6 +618,18 @@ def main() -> int:
         print(f"error: {candidates_path} missing; run extract_candidates.py first", file=sys.stderr)
         return 2
     candidates = k.load_jsonl(candidates_path)
+    existing_kb = out_dir / "ctf_kb.jsonl"
+    if existing_kb.exists() and not args.allow_overwrite:
+        existing_count = sum(1 for line in existing_kb.read_text(encoding="utf-8").splitlines() if line.strip())
+        if existing_count > len(candidates) + max(50, int(len(candidates) * 0.25)):
+            print(
+                f"error: refusing to overwrite {existing_count}-entry {existing_kb} with only "
+                f"{len(candidates)} candidates. The expanded KB is maintained via migrate_kb_v2/"
+                f"import_cards/extract_wp_v2/refresh_artifacts; pass --allow-overwrite only if you "
+                f"really intend the legacy 512-candidate rebuild.",
+                file=sys.stderr,
+            )
+            return 3
     checkpoint_path = (args.checkpoint or (work_dir / "qwen_entries.jsonl")).expanduser().resolve()
     cp_records = k.load_jsonl(checkpoint_path) if checkpoint_path.exists() else []
     # Latest record per key (append-only checkpoint may contain retried keys).

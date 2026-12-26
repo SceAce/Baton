@@ -124,6 +124,12 @@ test('guidance: text carries routing rules and honors the enable switch', () => 
   assert.ok(text.includes('mcp__ida-pro-mcp__*'))
   assert.ok(text.includes('absolute paths'))
   assert.ok(text.includes('Concrete trigger'))
+  // False-negative trap protocol: one empty/non-zero/filtered result is not absence.
+  assert.ok(text.includes('False-negative traps'))
+  assert.ok(text.includes('soft 404'))
+  assert.ok(text.includes('binary responses'))
+  assert.ok(text.includes('partial stdout') || text.includes('Partial stdout'))
+  assert.ok(text.includes('exit_code') && text.includes('truncated'))
   // The fingerprint layer is a standing, whole-solve capability, not one-shot intake.
   assert.ok(/standing capability|not a one-shot/i.test(text))
   assert.ok(text.includes('whole solve') || text.includes('stay available'))

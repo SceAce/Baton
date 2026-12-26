@@ -173,7 +173,17 @@ export function renderCommandTemplate(template: string, input: Record<string, un
       const value = input[inner]
       if (typeof value !== 'string') {
         if (value === undefined || value === null) throw new Error(`缺少必填字段：input.${inner}`)
-        throw new Error(`input.${inner} 必须是非空字符串`)
+        // Numeric/boolean tool parameters (e.g. strings min_len=5) are common;
+        // accept finite numbers and booleans and stringify them for the shell.
+        if (typeof value === 'number' && Number.isFinite(value)) {
+          out += escapeShellArg(String(value))
+          continue
+        }
+        if (typeof value === 'boolean') {
+          out += escapeShellArg(String(value))
+          continue
+        }
+        throw new Error(`input.${inner} 必须是字符串（数字/布尔会自动转字符串）`)
       }
       if (!value.trim()) throw new Error(`input.${inner} 不能为空字符串`)
       out += escapeShellArg(value)
@@ -627,7 +637,9 @@ export function validateCustomToolInput(spec: ToolSpec, input: unknown): void {
   for (const field of spec.fields) {
     const value = record[field]
     if (value === undefined || value === null) throw new Error(`缺少必填字段：input.${field}`)
-    if (typeof value !== 'string') throw new Error(`input.${field} 必须是非空字符串`)
+    if (typeof value === 'number' && Number.isFinite(value)) continue
+    if (typeof value === 'boolean') continue
+    if (typeof value !== 'string') throw new Error(`input.${field} 必须是字符串（数字/布尔会自动转字符串）`)
     if (!value.trim()) throw new Error(`input.${field} 不能为空字符串`)
   }
 }
@@ -918,6 +930,8 @@ export interface ToolRunResult {
   timeout: boolean
   duration_ms: number
   error?: string
+  /** Actionable follow-ups when a non-zero exit / timeout / truncation may hide evidence. */
+  hints?: string[]
 }
 
 export interface ExecuteOptions {
@@ -1004,6 +1018,7 @@ export async function executeLocalCliTool(
     TMPDIR: process.env.TMPDIR || '/tmp',
     LANG: 'C.UTF-8',
     LC_ALL: 'C.UTF-8',
+    TERM: 'xterm',
   }
   if (process.env.DOCKER_HOST) env.DOCKER_HOST = process.env.DOCKER_HOST
 
@@ -1079,18 +1094,38 @@ export async function executeLocalCliTool(
       if (timer) clearTimeout(timer)
       if (killTimer) clearTimeout(killTimer)
       options.signal?.removeEventListener('abort', onAbort)
+      const stdout = Buffer.concat(stdoutChunks).toString('utf8')
+      const stderr = Buffer.concat(stderrChunks).toString('utf8')
+      const ok = result.ok ?? false
+      const hints: string[] = []
+      if (timedOut) {
+        hints.push('命令超时：已捕获的 stdout/stderr 仍可能包含命中，请先检查；必要时缩小范围或提高 timeout。')
+      }
+      if (truncated) {
+        hints.push('输出达到上限被截断：stdout/stderr 仅保留前部，命中可能被截掉；请缩小范围、降低输出量或改用输出更小的工具。')
+      }
+      if (!ok && !timedOut && !result.signaled) {
+        hints.push('命令非零退出：退出码不等于“无结果”，stdout/stderr 仍可能是有效证据。')
+      }
+      const tags = spec.cli.tags ?? []
+      if (tags.includes('web') && tags.includes('scanner') && (!ok || !stdout.trim() || timedOut || truncated)) {
+        hints.push(
+          'Web 扫描提示：先对随机不存在路径取基线判断硬/软 404；不要用 -fl/-fw 过滤 200 二进制（zip 常是 1 行 1 词）；检查响应原始字节/魔数（如 PK\\x03\\x04）；若命令带 -fc/-fs/-fl/-fw 等过滤，去掉过滤重跑一次核对；若当前模板无法追加 -ac/--exclude-length/-e .zip，改用 bash 执行并保留原始输出。',
+        )
+      }
       resolve({
-        ok: result.ok ?? false,
+        ok,
         tool: name,
         command,
         exit_code: result.exit_code ?? null,
         signaled: result.signaled,
-        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-        stderr: Buffer.concat(stderrChunks).toString('utf8'),
+        stdout,
+        stderr,
         truncated,
         timeout: timedOut,
         duration_ms: Math.round(performance.now() - started),
         error: result.error,
+        ...(hints.length ? { hints } : {}),
       })
     }
     const requestKill = (): void => {

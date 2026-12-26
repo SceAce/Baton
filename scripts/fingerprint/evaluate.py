@@ -40,6 +40,7 @@ from common import (  # noqa: E402
     QUERY_INSTRUCTION,
     RESULTS_DIR,
     KB_TEXT_MAX_CHARS,
+    KB_TEXT_VERSION,
     build_kb_text,
     encode_texts,
     format_query_text,
@@ -504,6 +505,20 @@ def load_or_encode_docs(
             except Exception:
                 meta = {}
             if meta.get("kb_sha256") and meta["kb_sha256"] != kb_sha:
+                valid = False
+            if meta.get("doc_text_version") and meta["doc_text_version"] != KB_TEXT_VERSION:
+                valid = False
+            if meta.get("max_length") and int(meta["max_length"]) != max_length:
+                valid = False
+            if meta.get("doc_text_max_chars") and int(meta["doc_text_max_chars"]) != max_chars:
+                valid = False
+            hashes = meta.get("entry_doc_hashes")
+            if isinstance(hashes, dict) and len(hashes) == len(doc_texts):
+                for i, kb_id in enumerate(kb_ids):
+                    if hashes.get(kb_id) != sha256_text(doc_texts[i]):
+                        valid = False
+                        break
+            if meta.get("index_sha256") and meta["index_sha256"] != sha256_file(use_index_path):
                 valid = False
         rows = []
         if valid:

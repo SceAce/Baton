@@ -286,6 +286,10 @@ CATEGORY_LABELS_ZH = {
 
 # Keep in sync between training and index builds.
 KB_TEXT_MAX_CHARS = 800
+# Version of the canonical document text representation. Bump this whenever
+# build_kb_text() changes its fields, order or truncation rules so incremental
+# index builds and the plugin's index validation can refuse stale vectors.
+KB_TEXT_VERSION = "kbtext-v1"
 
 
 def build_kb_text(entry: Dict[str, Any], *, max_chars: int = KB_TEXT_MAX_CHARS) -> str:
@@ -294,8 +298,10 @@ def build_kb_text(entry: Dict[str, Any], *, max_chars: int = KB_TEXT_MAX_CHARS) 
     Compact, retrieval-focused text: title, summary, deduplicated keywords,
     non-keyword fingerprint clues, excerpt (if distinct), category and up to two
     commands. Kept in sync across training, index building and evaluation.
-    Never includes the kb id. Highlights/tags remain available to query
-    generation but are omitted here to keep documents within ~200-320 tokens.
+    Never includes the kb id. V2 card fields (when/steps/verify/pitfalls/
+    negative_result_checks/trap_tags) are exposed to candidates by the plugin
+    and are deliberately NOT embedded here; the embedding model was trained
+    with the 320-token, 800-char v1 convention above.
     """
     title = (entry.get("title") or entry["id"]).strip()
     parts: List[str] = [title]

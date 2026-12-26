@@ -82,6 +82,22 @@ ALLOWED_CATEGORIES = [
     "android",
 ]
 
+# Schema v2 card fields (Trap/Playbook/technique cards).  Legacy entries are
+# migrated by scripts/knowledge/migrate_kb_v2.py; new entries built by
+# build_kb.py receive the same fields with defaults.
+KB_SCHEMA_VERSION = 2
+ALLOWED_DIFFICULTIES = ("entry", "medium", "hard")
+ALLOWED_REVIEW_STATUSES = ("legacy", "draft", "reviewed")
+V2_LIST_FIELDS = (
+    "steps",
+    "verify",
+    "pitfalls",
+    "negative_result_checks",
+    "trap_tags",
+    "evidence_wp",
+)
+V2_TEXT_FIELDS = ("difficulty", "review_status", "when")
+
 CATEGORY_LABELS_ZH = {
     "pwn": "二进制利用 (Pwn)",
     "web": "Web 安全",
@@ -2011,4 +2027,20 @@ def validate_final_entry(entry: dict[str, Any]) -> list[str]:
             break
     if entry.get("category") not in ALLOWED_CATEGORIES:
         errors.append(f"invalid category: {entry.get('category')}")
+    if entry.get("schema_version") == KB_SCHEMA_VERSION:
+        for field in V2_TEXT_FIELDS:
+            val = entry.get(field)
+            if not isinstance(val, str) or not val.strip():
+                errors.append(f"{field} missing/empty (v2)")
+        if entry.get("difficulty") not in ALLOWED_DIFFICULTIES:
+            errors.append(f"invalid difficulty: {entry.get('difficulty')}")
+        if entry.get("review_status") not in ALLOWED_REVIEW_STATUSES:
+            errors.append(f"invalid review_status: {entry.get('review_status')}")
+        for field in V2_LIST_FIELDS:
+            if not isinstance(entry.get(field), list):
+                errors.append(f"{field} must be list (v2)")
+        if not isinstance(entry.get("highlights"), list) or not entry.get("highlights"):
+            errors.append("highlights missing/empty (v2)")
+        if not isinstance(entry.get("sources"), list) or not entry.get("sources"):
+            errors.append("sources missing/empty (v2)")
     return errors

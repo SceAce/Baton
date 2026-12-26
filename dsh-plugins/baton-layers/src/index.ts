@@ -52,6 +52,18 @@ function contentText(content: unknown): string {
   return out
 }
 
+/** Keep the auto-fingerprint digest focused on technical evidence: drop
+ *  injected system reminders, URLs (including access_url), env-style JSON and
+ *  other non-technical noise before hashing/pre-warming. */
+function digestSafeText(text: string, max: number): string {
+  let s = (text ?? '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, ' ')
+  s = s.replace(/https?:\/\/[^\s"'<>]+/gi, '[url]')
+  s = s.replace(/"?(?:access_url|base_url|api_key|token|password|secret)"?\s*[:=]\s*"?[^",}\s]+"?/gi, '[redacted]')
+  s = s.replace(/[A-Za-z0-9_]*\{[A-Za-z0-9_!@#$%^&*+=:;,.?/\-]{6,200}\}/g, '[redacted]')
+  s = s.replace(/\s+/g, ' ').trim()
+  return s.slice(0, max)
+}
+
 /** Extract text from a tool execution result (success or failure) as real
  *  newline-separated string leaves, not JSON-escaped source. */
 function toolResultText(result: unknown): string {
@@ -332,10 +344,10 @@ export function apply(ctx: Context, rawConfig: BatonLayersConfig = {}): void {
           }
           if (type === 'user/message') {
             const text = contentText(data.content).trim()
-            if (text) seed.goal = text.slice(0, 300)
+            if (text) seed.goal = digestSafeText(text, 300)
           } else if (type === 'assistant/message') {
             const text = contentText(asRecord(data.message).content).trim()
-            if (text) seed.hypothesis = text.slice(-300)
+            if (text) seed.hypothesis = digestSafeText(text, 300)
           } else if (type === 'tool/call') {
             const callId = optionalString(data.callId)
             if (callId && typeof data.name === 'string') autoToolNames.set(callId, data.name)
@@ -346,7 +358,7 @@ export function apply(ctx: Context, rawConfig: BatonLayersConfig = {}): void {
             const callId = optionalString(asRecord(asRecord(data.message).source).callId)
             if (callId && autoToolNames.get(callId)?.startsWith('baton_')) return
             const text = contentText(asRecord(data.message).content).trim()
-            if (text) seed.observations = [...seed.observations.slice(-1), text.slice(0, 200)]
+            if (text) seed.observations = [...seed.observations.slice(-1), digestSafeText(text, 200)]
           } else {
             return
           }
@@ -437,7 +449,7 @@ export function apply(ctx: Context, rawConfig: BatonLayersConfig = {}): void {
   register(
     makeTool(
       'baton_fingerprint_match',
-      'Baton 指纹层：把当前掌握的任何信息拿到知识库匹配，获取提示/技术/教程类参考（全流程可用，不限开局）。text 传入自由文本线索（魔数、报错、函数名、疑似算法、命令输出片段、假设等）；filename/kind/probe/local_text 用于材料结构化匹配。返回候选、分数、来源、匹配字段与固定 KB 引用；候选是线索，需自行验证。支持 local/embedding/local_model 与 hybrid 融合。',
+      'Baton 指纹层：把当前掌握的任何信息拿到知识库匹配，获取提示/技术/教程类参考（全流程可用，不限开局）。text 传入自由文本线索（魔数、报错、函数名、疑似算法、命令输出片段、假设等）；filename/kind/probe/local_text 用于材料结构化匹配。返回候选、分数、来源、匹配字段与固定 KB 引用；候选还带可执行卡片字段（when/steps/verify/pitfalls/negative_result_checks/commands/trap_tags/difficulty/evidence_wp，旧卡或空字段会省略）。遇到“工具说没有/扫不到/失败”时把症状也作为 text 检索 trap 卡。候选是线索，需自行验证。支持 local/embedding/local_model 与 hybrid 融合。',
       {
         text: { type: 'string', description: '可选：自由文本线索（魔数、报错、函数名、疑似算法、命令输出片段、假设、想确认的技术方向等）；全流程随时可用。可与 filename/kind/probe 同时传，会合并成一次查询' },
         filename: { type: 'string', description: '可选：材料文件名（没有实际文件名时也可省略；只传 text 即文本检索）' },
@@ -503,7 +515,7 @@ export function apply(ctx: Context, rawConfig: BatonLayersConfig = {}): void {
   register(
     makeTool(
       'baton_fingerprint_peek',
-      '取回本会话后台预热的指纹匹配快照。后台每 30 秒把当前情况摘要成指纹并缓存（不推送消息）；本工具按需返回：缓存命中直接给（含 age_ms 与 digest），状态变了就当场补算（≤1.5s）；过期只标 stale 不阻塞。',
+      '取回本会话后台预热的指纹匹配快照。后台每 30 秒把当前情况摘要成指纹并缓存（不推送消息）；本工具按需返回：缓存命中直接给（含 age_ms 与 digest），状态变了就当场补算（≤4s）；过期只标 stale 不阻塞。',
       {},
       async (_args, exec) => {
         const sessionId = sessionIdFromAgent(asRecord(exec).agent)

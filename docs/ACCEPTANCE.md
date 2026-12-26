@@ -1116,3 +1116,12 @@ BATON_SEARCH_PROVIDER=searxng BATON_SEARCH_BASE_URL=https://searxng.world \
 - `cargo fmt --all -- --check`：通过；`cargo clippy --all-targets --offline -- -D warnings`：通过；`cargo test --no-fail-fast -- --test-threads=1`：**635 passed，0 failed**；`cargo run --offline -- --demo`：PASS M1。
 - KB 校验：1957 条、ID 唯一、必填字段齐全、分类合法、`wp`/`cve` 标题 0 重复、无真实 flag；索引 `count=1957, dim=1024, kb_sha256=7baec43d…, index_sha256=20550c7a…`，meta 与结果目录一致；嵌入服务重启加载新索引。
 - 评测脚本：`scrape/eval/run_eval.py`、`evolution_extra.py`、`build_eval_sets.py` 已支持 1957 与新条目；`results.json`/`evolution_extra.json` 已更新。
+
+## 33　2026-12-26 Trap 防坑层 + KB schema v2 + 2023–2026 WP/P0 + CTF2 实测
+
+- **KB**：**2124 条**（{'ctfskill': 194, 'ctfwiki': 318, 'cve': 1122, 'tech': 190, 'wp': 300}）；schema v2 全量对齐；7 张 `tech:trap-*` + 28 张 2023–2026 WP 卡 + 19 张 P0/playbook；`kb_sha256=68d820d58f23d351cbe7472dead12e9450d97b6373729f3102bb2613ad0d59a3`，`index_sha256=611308ae929f6d2d4d0d7fa9f7ef0b132a13da186c75b668475ea622b9f408e9`，`doc_text_version=kbtext-v1`，`max_length=320`，`doc_text_max_chars=800`；`build_kb_text` 不变，旧向量复用。
+- **Trap 防坑体系 D1–D3**：guidance 常驻协议、`baton_tool_run` hints、4 个 fuzz 工具 prompt_usage、7 张 trap 卡、14 项 registry、14 条回放（smoke 7/7、full 14/14，top1 14/14）；`ctf2_live_test_20261226.md` 记录 live 实测（不提交 flag）。
+- **插件**：`baton_fingerprint_match` 候选返回 v2 字段；`doc_text_version` fail-closed；单测 **95 passed**；`test_kb_v2.py` 5 passed、`test_release_tool.py` 8 passed。
+- **数据/脚本**：`migrate_kb_v2.py`、`import_cards.py`、`extract_wp_v2.py`、`generate_cards_v2.py`、`enrich_card_v2.py`、`refresh_artifacts.py`；`build_index.py --reuse-index`；`build_kb.py` 防覆盖保护。
+- **发布**：`v0.2.1-dsh-layers-kb2124`（源码/插件/KB v4/报告包）；安装器支持 public curl 回退、`--refresh-kb`、索引版本/哈希校验、Trap smoke；文档与统计对齐。
+- **未完成**：旧 163 tech / 272 WP 的 pitfalls/negative 全量 qwen4 补全（脚本已备）；350 篇 WP 仅小批提炼（重启中断，可续跑）；未重跑 512 基线评测；未新增 `http_probe`。

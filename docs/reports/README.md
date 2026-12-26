@@ -1,6 +1,6 @@
 # Baton 工作记录与复盘报告
 
-本目录收录 2026-12-25 的评审/自审/会话复盘与卡片候选；**不包含真实 flag 或密钥**（敏感值已替换）。
+本目录收录 2026-12-25/26 的评审/自审/会话复盘、Trap/P0/hardwp/CTF2 实测与卡片候选；**不包含真实 flag 或密钥**（敏感值已替换）。
 
 | 文件 | 内容 |
 |---|---|
@@ -12,5 +12,12 @@
 | `card_pilot_20261225.md` | 首次 2 张技法卡试点记录 |
 | `cards/qwen4_cards_all_20261225.json` | qwen4 82 张候选（已入 KB） |
 | `cards/gadget_chain_cards_20261225.json` | 手工审校 28 张 gadget 链卡（已入 KB） |
+| `trap_review_20261226.md` | Trap 防坑体系 D1–D3：7 张 trap 卡、14 trap 注册表、14 条六方向回放与基线 |
+| `hardwp_collection_20261226.md` | 2023–2026 高难 WP 收集（350 页）与 161 条精选中首批 28 张 v2 WP 提炼记录 |
+| `kb_v2_alignment_20261226.md` | KB schema v2 迁移、候选字段透传、增量索引、验证与遗留项 |
+| `cards/trap_cards_20261226.jsonl` | 手工审校 7 张 Trap 卡（已入 KB，`tech:trap-*`） |
+| `cards/p0_specs_20261226.json` | 15 张 P0 技法卡 + 4 张组合 playbook 的人工大纲/来源/证据要求 |
+| `cards/p0_cards_20261226.jsonl` | P0/playbook 卡片（qwen4 按大纲+证据生成，reviewed 后入 KB） |
+| `ctf2_live_test_20261226.md` | CTF2 实测：ThinkPHP/iamthinking、BackupFile、Pwn/Reverse/Crypto/Misc/Forensics 与层问题 |
 
 > 这些记录描述的是开发/评测过程；其中的 flag 为历史占位/已脱敏，不应用于任何实际题目。

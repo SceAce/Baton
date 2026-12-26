@@ -14,15 +14,22 @@ while (($#)); do
     *) echo "unknown option: $1" >&2; exit 2 ;;
   esac
 done
-TAG="${BATON_RELEASE_TAG:-v0.2.0-dsh-layers-kb2069}"
-VER="${BATON_RELEASE_VERSION:-v0.2.0}"
+KB_COUNT="$(wc -l < "$ROOT/data/knowledge/ctf_kb.jsonl" | tr -d ' ')"
+TAG="${BATON_RELEASE_TAG:-v0.2.1-dsh-layers-kb${KB_COUNT}}"
+VER="${BATON_RELEASE_VERSION:-v0.2.1}"
+STAMP="${BATON_RELEASE_STAMP:-20261226}"
+if [[ -n "$(git -C "$ROOT" status --porcelain --untracked-files=normal | grep -vE '^\?\? (release/|scrape/|docs/reports/.*\.jsonl|docs/reports/.*\.json)$' || true)" ]]; then
+  echo "[build] error: working tree has uncommitted changes; commit first so git archive HEAD matches the KB/cards." >&2
+  git -C "$ROOT" status --short >&2
+  exit 1
+fi
 mkdir -p "$OUT"
-rm -f "$OUT"/baton-source-*.tar.gz "$OUT"/baton-dsh-plugin-*.tar.gz "$OUT"/baton-knowledge-data-v3.tar.zst "$OUT"/baton-reports-and-cards-20261225.tar.gz "$OUT/SHA256SUMS"
+rm -f "$OUT"/baton-source-*.tar.gz "$OUT"/baton-dsh-plugin-*.tar.gz "$OUT"/baton-knowledge-data-v*.tar.zst "$OUT"/baton-reports-and-cards-*.tar.gz "$OUT/SHA256SUMS"
 
 SOURCE="$OUT/baton-source-${TAG}.tar.gz"
 PLUGIN="$OUT/baton-dsh-plugin-${VER}.tar.gz"
-KB="$OUT/baton-knowledge-data-v3.tar.zst"
-PACK="$OUT/baton-reports-and-cards-20261225.tar.gz"
+KB="$OUT/baton-knowledge-data-v4.tar.zst"
+PACK="$OUT/baton-reports-and-cards-${STAMP}.tar.gz"
 
 echo "[build] source archive (tracked tree at HEAD)"
 git -C "$ROOT" archive --format=tar.gz --prefix="Baton-${TAG}/" -o "$SOURCE" HEAD
@@ -37,14 +44,17 @@ tar --zstd -cf "$KB" -C "$ROOT" \
   data/knowledge/embeddings.meta.json \
   data/knowledge/README.md \
   data/knowledge/eval_queries.jsonl \
-  data/knowledge/sources_lock.json
+  data/knowledge/sources_lock.json \
+  data/knowledge/kb_stats.json \
+  data/knowledge/trap_registry.jsonl \
+  data/knowledge/eval
 
 echo "[build] reports + card pack"
 tar -czf "$PACK" -C "$ROOT" docs/reports
 
 (
   cd "$OUT"
-  sha256sum baton-source-*.tar.gz baton-dsh-plugin-*.tar.gz baton-knowledge-data-v3.tar.zst baton-reports-and-cards-20261225.tar.gz > SHA256SUMS
+  sha256sum baton-source-*.tar.gz baton-dsh-plugin-*.tar.gz baton-knowledge-data-v4.tar.zst baton-reports-and-cards-${STAMP}.tar.gz > SHA256SUMS
 )
 echo "[build] done:"
 ls -lh "$OUT"

@@ -4,6 +4,8 @@
 
 > 本工作流不修改现有 `src/`、`web/`、`Cargo.toml`，也不修改旧知识库 `data/knowledge.jsonl`（16 条，测试依赖）。新知识库位于 `data/knowledge/`。
 
+> **重要（2026-12-26 起）**：`build_kb.py` 仍只读取旧的 512 行 `candidates.jsonl` 缓存，**不要直接重跑**，否则会把已扩展的 KB（WP/CVE/tech/trap + v2 字段）覆盖回 512 条。扩展后的 KB 请用 `migrate_kb_v2.py`、`import_cards.py`、`enrich_card_v2.py`、`extract_wp_v2.py`、`generate_cards_v2.py` 维护，并用 `refresh_artifacts.py` 刷新 `kb_stats.json` / `sources_lock.json`；索引用 `scripts/fingerprint/build_index.py --reuse-index` 增量更新。
+
 ## 数据来源
 
 | 来源 | 仓库 | 许可证 | 用法 |
@@ -32,6 +34,12 @@
 | `build_overviews.py` | 读取最终 KB，为 10 个类别生成概述/关键主题/常见材料指纹（本地 Qwen4，带检查点），写 `~/.cache/baton/knowledge-work/category_overviews.json`；随后重跑 `build_kb.py` 写入统计与 README。 |
 | `build_eval_queries.py` | 从 KB 分层抽样目标条目（默认 120 条 × 2 查询），用本地 Qwen4 生成“材料指纹 → target_kb_id”合成评测查询，按目标条目划分 `dev`/`test`，写 `data/knowledge/eval_queries.jsonl`；带检查点与脚本回退。 |
 | `build_kb.py` | 合并候选 + 模型检查点（无模型时回退纯脚本字段），校验唯一 ID/必填字段/HTTPS 来源/非空去重关键词，写 `data/knowledge/ctf_kb.jsonl`、`kb_stats.json`、`sources_lock.json`、`README.md`。 |
+| `migrate_kb_v2.py` | 把 KB 迁移到 schema v2（新增 `difficulty/when/steps/verify/pitfalls/negative_result_checks/trap_tags/evidence_wp/review_status`，并回填旧 WP/CVE/tech 元数据）；**不修改 `build_kb_text` 输入字段**，幂等，支持 `--check/--dry-run/--write`。 |
+| `import_cards.py` | 校验并导入新卡片 JSONL（trap/P0/playbook/WP），拒绝重复 ID（除非 `--replace`），要求新卡 `sources>=2` 与 v2 字段完整；新卡追加在 KB 末尾以配合增量嵌入。 |
+| `enrich_card_v2.py` | 用本地 qwen4 为已有卡片补 `pitfalls/negative_result_checks`（或完整 v2 字段）；不修改 `build_kb_text` 输入字段；检查点 `scrape/enrich_v2_checkpoint.jsonl`。 |
+| `extract_wp_v2.py` | 从 `scrape/hardwp/selected.jsonl` + 页面正文提炼 2023–2026 高难 WP 为完整 v2 卡片（含步骤/坑点/负结果复核）；真实 flag/ticket 先脱敏；增量追加 `scrape/hardwp/cards_v2.jsonl` 并支持断点续跑。 |
+| `generate_cards_v2.py` | 按 `docs/reports/cards/p0_specs_20261226.json` 的人工大纲 + 已知 KB/新 WP 证据生成 P0 技法卡与 4 张组合 playbook；sources/evidence 由脚本填入，不由模型编造。 |
+| `refresh_artifacts.py` | 只读 `ctf_kb.jsonl` 重算 `kb_stats.json`、更新 `sources_lock.json` 总数/扩展来源说明；做 v2 字段、重复 ID、`evidence_wp` 引用与残留 flag 模式校验；不读写 512 candidates。 |
 
 ## 默认路径与环境变量
 
@@ -103,7 +111,7 @@ python3 scripts/knowledge/extract_candidates.py && python3 scripts/knowledge/bui
 - **ctf-skills**：纳入全部 183 篇 Markdown（`ctf-*/**/*.md` 与 `solve-challenge/**/*.md`：12 篇 `SKILL.md` + 171 篇 references，其中 pwnable.tw 写题报告 44 篇）与 11 个脚本说明（pwntools 模板、fuzzer、相似题搜索脚本、工具安装/审计/校验脚本）。
   - 全部 SKILL.md 与 references **均已覆盖**；模型目标 90 条（全部 SKILL.md 必选 + 各技能目录按配额选代表 references，pwnable.tw 44 篇采用脚本抽取）；其余使用脚本抽取（保留 frontmatter `description`/`tags`/`platform`/`arch`、章节标题、命令与首段摘要）。
   - 未纳入：根 `README.md`、`.opencode/agents/*.md`、`evals/**`、`tests/**`、`scripts/generate_catalog.py`。
-- 最终 512 条候选全部进入知识库（300–800 目标范围内），覆盖 pwn/web/reverse/crypto/misc/forensics/osint/blockchain/ai-ml/android。
+- 2026-12-20 初始构建的 512 条候选全部进入知识库（300–800 目标范围内），覆盖 pwn/web/reverse/crypto/misc/forensics/osint/blockchain/ai-ml/android；此后通过 2026-12-24/25/26 的 WP/CVE/tech/trap/P0 扩充到当前规模（见 `kb_stats.json`）。
 
 ## 本地 Qwen4 增强细节
 
@@ -120,11 +128,22 @@ python3 scripts/knowledge/extract_candidates.py && python3 scripts/knowledge/bui
 
 | 文件 | 说明 |
 | --- | --- |
-| `ctf_kb.jsonl` | 最终知识库，UTF-8 JSONL；必填兼容字段 `id`/`title`/`summary`/`source`/`keywords`/`excerpt`，扩展字段 `sources`/`category`/`tags`/`language`/`commands`/`source_repo`/`source_path`/`license`/`generated_by`/`updated_at`/`source_commit`/`fingerprints`/`highlights`。 |
-| `kb_stats.json` | 总数、分类/语言/来源/许可证/生成方式统计、覆盖与跳过明细、模型调用/耗时/token/失败/分块统计、分类概述、评测集摘要。 |
-| `sources_lock.json` | 两个来源的仓库 URL、分支、锁定 commit SHA、提交日期/标题、许可证、稀疏规则、覆盖计数；不包含本机绝对路径或密钥。 |
+| `ctf_kb.jsonl` | 最终知识库，UTF-8 JSONL；必填兼容字段 `id`/`title`/`summary`/`source`/`keywords`/`excerpt`，扩展字段 `sources`/`category`/`tags`/`language`/`commands`/`source_repo`/`source_path`/`license`/`generated_by`/`updated_at`/`source_commit`/`fingerprints`/`highlights`，v2 字段 `schema_version`/`difficulty`/`when`/`steps`/`verify`/`pitfalls`/`negative_result_checks`/`trap_tags`/`evidence_wp`/`review_status`（`tech_kind` 仅 tech 卡）。 |
+| `kb_stats.json` | 总数、分类/语言/来源/许可证/生成方式统计、v2 字段覆盖、难度/审核状态分布、覆盖与跳过明细、模型调用/耗时/token/失败/分块统计、分类概述、评测集摘要；由 `refresh_artifacts.py` 从当前 KB 重算并保留历史 provenance。 |
+| `sources_lock.json` | 两个版本化来源（CTF-Wiki / ctf-skills）的仓库 URL、分支、锁定 commit SHA、提交日期/标题、许可证、稀疏规则、覆盖计数；`extended_sources` 记录 WP/CVE/tech/trap 等 `see-sources` 扩展来源计数。 |
+| `trap_registry.jsonl` | Trap 注册表（14 项）：trap id/domain/title/symptom/default behavior/recheck/card_id/case_ids/severity。 |
+| `eval/trap_cases.jsonl` / `eval/trap_baseline.json` | Trap 回放用例（14 条，7 smoke）与最终基线。 |
 | `eval_queries.jsonl` | 合成评测查询（`id`/`query`/`material{filename,kind,strings,description}`/`target_kb_id`/`split`/`category`/`language`/`source_repo`/`generated_by`/`synthetic`/`title_leak_warning`/`created_at`）。 |
 | `README.md` | 数据说明、许可证与署名、统计、分类概述、字段说明、生成方式、复现命令、免责声明。 |
+
+## Schema v2 与扩展数据流（2026-12-26）
+
+1. **迁移**：`migrate_kb_v2.py --write` 给旧 2069 条补齐 `schema_version/difficulty/when/steps/verify/pitfalls/negative_result_checks/trap_tags/evidence_wp/review_status` 与缺失的 `license/source_repo/source_path/updated_at/source_commit/highlights/sources`；**不修改 `build_kb_text` 输入字段**，旧向量不变。幂等，`--check` 可验证。
+2. **新卡导入**：`import_cards.py --cards <jsonl> --write`（trap/P0/playbook；要求新卡 `sources>=2`、v2 字段完整、`evidence_wp` 可解析；ID 重复默认拒绝）。WP 卡由 `extract_wp_v2.py` 生成到 `scrape/hardwp/cards_v2.jsonl`，确认后同样导入。
+3. **旧卡补全**：`enrich_card_v2.py --prefix tech: --fields pitfalls,negative_result_checks --write`（或完整字段）用本地 qwen4 补坑点/负结果复核；检查点默认 `scrape/enrich_v2_checkpoint.jsonl`，不修改 `build_kb_text`。
+4. **索引**：`~/Tools/Model/fp-venv/bin/python scripts/fingerprint/build_index.py --reuse-index`；仅编码新增/变更文本的条目。`doc_text_version=kbtext-v1` 与 `max_length=320`/`max_chars=800` 不匹配时自动禁用复用并全量重编码。
+5. **统计/校验**：`refresh_artifacts.py --write` 刷新 `kb_stats.json`/`sources_lock.json`，并检查重复 ID、v2 字段、`evidence_wp` 引用与残留 flag 模式；不要运行旧的 `build_kb.py`（会覆盖回 512 条）。
+6. **回放**：`python3 scripts/eval/run_trap_eval.py --tier smoke|full`（依赖 8090 嵌入服务）。完整流程与结果见 `docs/reports/trap_review_20261226.md` 与 `docs/reports/hardwp_collection_20261226.md`。
 
 ## `build_eval_queries.py` 说明
 
@@ -157,7 +176,7 @@ PY
 ## 已知限制
 
 - 模型输出为概率性结果，摘要/关键词/指纹可能有个别不准确或泛化词；`keywords` 会经过过滤与脚本词合并，但仍建议在下游检索中加入人工抽查与原始来源链接。
-- 模型目标占全部条目的约 42%（216/512）；其余为脚本抽取（含 pwnable.tw 44 篇写题报告）。如需更高覆盖率，可提高 `extract_candidates.py` 的配额并重跑 `qwen_enrich.py`（检查点会跳过已完成条目）。
+- 初始 512 条中模型目标占约 42%（216/512）；其余为脚本抽取（含 pwnable.tw 44 篇写题报告）。当前扩展 KB 中新增 WP/P0/playbook 多数经 qwen4 提炼，旧 163 tech/1122 CVE 等仍保留原生成方式；旧 tech/WP 的 `pitfalls/negative_result_checks` 可用 `enrich_card_v2.py` 续补。
 - 长文 map-reduce 仅对最长的 10 篇选中文档执行；其余长文使用最多 4 个章节分块的代表性摘要，可能遗漏长尾内容（章节标题列表仍提供给模型）。
 - `docs/zh-tw` 翻译重复未纳入；若未来需要繁体条目可扩展 `fetch_sources.py` 稀疏规则与 `extract_candidates.py` 并去重。
 - CTF-Wiki 的 CC BY-NC-SA 4.0 非商业条款约束其衍生内容的使用；商业使用前请获得许可或移除相关条目。

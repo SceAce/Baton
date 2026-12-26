@@ -1,995 +1,1485 @@
 {
- "schema_version": 1,
- "generated_at": "2026-12-24T12:45:46Z",
- "kb_file": "ctf_kb.jsonl",
- "kb_path_repo_relative": "data/knowledge/ctf_kb.jsonl",
- "total_entries": 1957,
- "by_category": {
-  "ai-ml": 13,
-  "android": 18,
-  "blockchain": 22,
-  "crypto": 138,
-  "forensics": 63,
-  "misc": 260,
-  "osint": 6,
-  "pwn": 1130,
-  "reverse": 117,
-  "web": 190
- },
- "by_category_detail": {
-  "ai-ml": {
-   "total": 13,
-   "local-qwen4": 13,
-   "script": 0
+  "schema_version": 2,
+  "generated_at": "2026-12-26T03:25:45Z",
+  "kb_file": "ctf_kb.jsonl",
+  "kb_path_repo_relative": "data/knowledge/ctf_kb.jsonl",
+  "total_entries": 2124,
+  "by_category": {
+    "pwn": 1150,
+    "web": 255,
+    "reverse": 131,
+    "crypto": 159,
+    "misc": 280,
+    "forensics": 76,
+    "osint": 8,
+    "blockchain": 26,
+    "ai-ml": 18,
+    "android": 21
   },
-  "android": {
-   "total": 18,
-   "local-qwen4": 11,
-   "script": 7
-  },
-  "blockchain": {
-   "total": 22,
-   "local-qwen4": 11,
-   "script": 11
-  },
-  "crypto": {
-   "total": 138,
-   "local-qwen4": 88,
-   "script": 50
-  },
-  "forensics": {
-   "total": 63,
-   "local-qwen4": 48,
-   "script": 15
-  },
-  "misc": {
-   "total": 260,
-   "local-qwen4": 94,
-   "script": 166
-  },
-  "osint": {
-   "total": 6,
-   "local-qwen4": 5,
-   "script": 1
-  },
-  "pwn": {
-   "total": 1130,
-   "local-qwen4": 117,
-   "script": 1013
-  },
-  "reverse": {
-   "total": 117,
-   "local-qwen4": 77,
-   "script": 40
-  },
-  "web": {
-   "total": 190,
-   "local-qwen4": 75,
-   "script": 115
-  }
- },
- "by_language": {
-  "zh": 1761,
-  "en": 196
- },
- "by_source_repo": {
-  "CTF-Wiki/CTF-Wiki": {
-   "total": 318,
-   "local-qwen4": 126,
-   "script": 192,
-   "license": "CC-BY-NC-SA-4.0"
-  },
-  "ljagiello/ctf-skills": {
-   "total": 194,
-   "local-qwen4": 90,
-   "script": 104,
-   "license": "MIT"
-  }
- },
- "by_license": {
-  "CC-BY-NC-SA-4.0": 318,
-  "MIT": 194
- },
- "generated_by": {
-  "local-qwen4": 539,
-  "script": 1418
- },
- "model_coverage_pct": 27.5,
- "quality": {
-  "avg_keywords": 13.58,
-  "unique_keywords": 15246,
-  "entries_with_commands": 628,
-  "avg_sources": 3.97,
-  "entries_with_fingerprints": 1957
- },
- "coverage": {
-  "ctf_wiki": {
-   "repo": "CTF-Wiki/CTF-Wiki",
-   "branch": "master",
-   "commit": "197f49fafc7fc5b22b332f1bd1ce8e2dd27d4027",
-   "license": "CC-BY-NC-SA-4.0",
-   "total_md_in_docs_zh": 400,
-   "ingested_md": 318,
-   "skipped": {
-    "empty_stub": 68,
-    "placeholder_stub": 7,
-    "meta_page": 7
-   },
-   "skipped_samples": {
-    "empty_stub": [
-     "ai/ai-for-security/agent/agent-loop/patterns/plan-and-execute.md",
-     "ai/ai-for-security/agent/agent-loop/patterns/reflection.md",
-     "ai/ai-for-security/agent/architecture/components.md",
-     "ai/ai-for-security/agent/architecture/introduction.md",
-     "ai/ai-for-security/agent/memory/introduction.md",
-     "ai/ai-for-security/agent/multi-agent-orchestration/introduction.md",
-     "ai/ai-for-security/agent/multi-agent-orchestration/patterns/introduction.md",
-     "ai/ai-for-security/agent/multi-agent-orchestration/patterns/swarm.md",
-     "ai/ai-for-security/agent/tool-use/introduction.md",
-     "ai/ai-for-security/introduction.md"
-    ],
-    "placeholder_stub": [
-     "ai/security-for-ai/introduction.md",
-     "blockchain/ethereum/reverse.md",
-     "blockchain/introduction.md",
-     "crypto/asymmetric/rsa/rsa_pkcs_attack.md",
-     "crypto/streamcipher/special/rc4.md",
-     "pwn/linux/user-mode/heap/mallocng/readme.md",
-     "reverse/platform/windows/anti-debug/thread_local_storage.md"
-    ],
-    "meta_page": [
-     "contribute/basic-contribute-approach.md",
-     "contribute/before-contributing.md",
-     "contribute/documentation-requirement.md",
-     "contribute/translation.md",
-     "discussion.md",
-     "index.md",
-     "usage.md"
-    ]
-   },
-   "not_checked_out": {
-    "docs/zh-tw": "translation duplicates excluded from sparse checkout (~360 md / ~75 MB)",
-    "docs/en": "12 md checked out for reference, not ingested (stale/incomplete translation)",
-    "images": "~121 MB image assets excluded from sparse checkout"
-   },
-   "model_selection": {
+  "by_category_detail": {
     "pwn": {
-     "quota": 32,
-     "available": 120,
-     "selected": 32,
-     "subgroups": 10
-    },
-    "crypto": {
-     "quota": 20,
-     "available": 60,
-     "selected": 20,
-     "subgroups": 36
-    },
-    "reverse": {
-     "quota": 14,
-     "available": 36,
-     "selected": 14,
-     "subgroups": 13
-    },
-    "executable": {
-     "quota": 8,
-     "available": 16,
-     "selected": 8,
-     "subgroups": 8
-    },
-    "assembly": {
-     "quota": 3,
-     "available": 3,
-     "selected": 3,
-     "subgroups": 3
-    },
-    "misc": {
-     "quota": 6,
-     "available": 9,
-     "selected": 6,
-     "subgroups": 9
-    },
-    "misc-forensics": {
-     "quota": 10,
-     "available": 18,
-     "selected": 10,
-     "subgroups": 11
-    },
-    "misc-osint": {
-     "quota": 1,
-     "available": 1,
-     "selected": 1,
-     "subgroups": 1
+      "total": 1150,
+      "local-qwen4": 129,
+      "manual-curated": 2,
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 6,
+      "script": 1013
     },
     "web": {
-     "quota": 6,
-     "available": 6,
-     "selected": 6,
-     "subgroups": 6
+      "total": 255,
+      "local-qwen4": 83,
+      "manual-curated": 31,
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 26,
+      "script": 115
     },
-    "ai": {
-     "quota": 5,
-     "available": 5,
-     "selected": 5,
-     "subgroups": 2
+    "reverse": {
+      "total": 131,
+      "local-qwen4": 84,
+      "manual-curated": 1,
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 6,
+      "script": 40
+    },
+    "crypto": {
+      "total": 159,
+      "local-qwen4": 93,
+      "manual-curated": 1,
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 15,
+      "script": 50
+    },
+    "misc": {
+      "total": 280,
+      "local-qwen4": 97,
+      "manual-curated": 2,
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 15,
+      "script": 166
+    },
+    "forensics": {
+      "total": 76,
+      "local-qwen4": 55,
+      "manual-curated": 1,
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 5,
+      "script": 15
+    },
+    "osint": {
+      "total": 8,
+      "local-qwen4": 5,
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 2,
+      "script": 1
     },
     "blockchain": {
-     "quota": 10,
-     "available": 20,
-     "selected": 10,
-     "subgroups": 10
+      "total": 26,
+      "local-qwen4": 13,
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 2,
+      "script": 11
+    },
+    "ai-ml": {
+      "total": 18,
+      "local-qwen4": 16,
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 2
     },
     "android": {
-     "quota": 7,
-     "available": 14,
-     "selected": 7,
-     "subgroups": 8
-    },
-    "ics": {
-     "quota": 2,
-     "available": 4,
-     "selected": 2,
-     "subgroups": 4
-    },
-    "introduction": {
-     "quota": 2,
-     "available": 6,
-     "selected": 2,
-     "subgroups": 6
+      "total": 21,
+      "local-qwen4": 12,
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 2,
+      "script": 7
     }
-   },
-   "model_selected_total": 126
-  },
-  "ctf_skills": {
-   "repo": "ljagiello/ctf-skills",
-   "branch": "main",
-   "commit": "2454bf231ce42316a78aa31d6f677519ffc8aad1",
-   "license": "MIT",
-   "content_md_ingested": 183,
-   "skill_md_ingested": 12,
-   "references_ingested": 171,
-   "pwnable_tw_writeups_ingested": 44,
-   "scripts_ingested": 11,
-   "scripts_ingested_paths": [
-    "ctf-pwn/scripts/fmtstr_payload_suite.py",
-    "ctf-pwn/scripts/ret2libc_two_stage.py",
-    "ctf-pwn/scripts/seccomp_orw_generator.py",
-    "ctf-pwn/scripts/shellcraft_asm.py",
-    "ctf-pwn/scripts/srop_execve.py",
-    "ctf-web/scripts/async_fuzz.py",
-    "ctf-similar-search/search.py",
-    "ctf-similar-search/search.sh",
-    "scripts/install_ctf_tools.sh",
-    "scripts/skill_security_auditor.py",
-    "scripts/verify_crypto_examples.py"
-   ],
-   "scripts_missing": [],
-   "skipped": [
-    "README.md (repository overview; not a knowledge entry)",
-    ".opencode/agents/*.md (agent prompts; not CTF reference content)",
-    "evals/** (fixtures and test harness)",
-    "tests/**",
-    "scripts/generate_catalog.py (repository site-generation tooling)",
-    "CONTRIBUTING.md / SECURITY.md / CODE_OF_CONDUCT.md (not checked out in sparse cache)"
-   ],
-   "model_selection": {
-    "ctf-pwn": {
-     "quota": 16,
-     "available_md": 66,
-     "skill_md": 1,
-     "selected": 16,
-     "refs_available_excluding_pwnable_tw": 21
-    },
-    "ctf-web": {
-     "quota": 14,
-     "available_md": 24,
-     "skill_md": 1,
-     "selected": 14,
-     "refs_available_excluding_pwnable_tw": 23
-    },
-    "ctf-reverse": {
-     "quota": 13,
-     "available_md": 23,
-     "skill_md": 1,
-     "selected": 13,
-     "refs_available_excluding_pwnable_tw": 22
-    },
-    "ctf-crypto": {
-     "quota": 12,
-     "available_md": 21,
-     "skill_md": 1,
-     "selected": 12,
-     "refs_available_excluding_pwnable_tw": 20
-    },
-    "ctf-forensics": {
-     "quota": 10,
-     "available_md": 16,
-     "skill_md": 1,
-     "selected": 10,
-     "refs_available_excluding_pwnable_tw": 15
-    },
-    "ctf-misc": {
-     "quota": 9,
-     "available_md": 15,
-     "skill_md": 1,
-     "selected": 9,
-     "refs_available_excluding_pwnable_tw": 14
-    },
-    "ctf-malware": {
-     "quota": 4,
-     "available_md": 5,
-     "skill_md": 1,
-     "selected": 4,
-     "refs_available_excluding_pwnable_tw": 4
-    },
-    "ctf-osint": {
-     "quota": 4,
-     "available_md": 5,
-     "skill_md": 1,
-     "selected": 4,
-     "refs_available_excluding_pwnable_tw": 4
-    },
-    "ctf-ai-ml": {
-     "quota": 4,
-     "available_md": 4,
-     "skill_md": 1,
-     "selected": 4,
-     "refs_available_excluding_pwnable_tw": 3
-    },
-    "ctf-similar-search": {
-     "quota": 1,
-     "available_md": 1,
-     "skill_md": 1,
-     "selected": 1,
-     "refs_available_excluding_pwnable_tw": 0
-    },
-    "ctf-writeup": {
-     "quota": 1,
-     "available_md": 1,
-     "skill_md": 1,
-     "selected": 1,
-     "refs_available_excluding_pwnable_tw": 0
-    },
-    "solve-challenge": {
-     "quota": 2,
-     "available_md": 2,
-     "skill_md": 1,
-     "selected": 2,
-     "refs_available_excluding_pwnable_tw": 1
-    }
-   },
-   "model_selected_total": 90
-  },
-  "model_targets": {
-   "total": 216,
-   "by_repo": {
-    "ctf-wiki": 126,
-    "ctf-skills": 90
-   },
-   "map_reduce": 10,
-   "used_in_kb": 216,
-   "fallbacks": 0,
-   "fallback_missing_checkpoint": 0,
-   "fallback_failed": 0,
-   "by_group": {
-    "skills:ctf-ai-ml": 4,
-    "skills:ctf-crypto": 12,
-    "skills:ctf-forensics": 10,
-    "skills:ctf-malware": 4,
-    "skills:ctf-misc": 9,
-    "skills:ctf-osint": 4,
-    "skills:ctf-pwn": 16,
-    "skills:ctf-reverse": 13,
-    "skills:ctf-similar-search": 1,
-    "skills:ctf-web": 14,
-    "skills:ctf-writeup": 1,
-    "skills:solve-challenge": 2,
-    "wiki:ai": 5,
-    "wiki:android": 7,
-    "wiki:assembly": 3,
-    "wiki:blockchain": 10,
-    "wiki:crypto": 20,
-    "wiki:executable": 8,
-    "wiki:ics": 2,
-    "wiki:introduction": 2,
-    "wiki:misc": 6,
-    "wiki:misc-forensics": 10,
-    "wiki:misc-osint": 1,
-    "wiki:pwn": 32,
-    "wiki:reverse": 14,
-    "wiki:web": 6
-   }
-  },
-  "entry_status_counts": {
-   "model": 216,
-   "script_only": 296
-  },
-  "model_mode_used": {
-   "map_reduce": 10,
-   "digest": 206
-  }
- },
- "model_enrichment": {
-  "selected_total": 216,
-  "cached_ok_at_start": 100,
-  "cached_failed_at_start": 0,
-  "processed_now": 116,
-  "newly_ok": 116,
-  "newly_failed": 0,
-  "chunks_cached": 0,
-  "chunks_ok": 0,
-  "chunks_failed": 0,
-  "prompt_tokens": 191498,
-  "completion_tokens": 47191,
-  "reasoning_tokens": 0,
-  "attempts_sum": 121,
-  "finished_at": "2026-12-20T05:20:51Z",
-  "duration_s": 555.82,
-  "checkpoint_corrupt_lines_recovered": 0,
-  "checkpoint_entries_ok_total": 216,
-  "checkpoint_entries_failed_total": 0,
-  "checkpoint_chunks_ok_total": 30,
-  "checkpoint_chunks_failed_total": 0,
-  "model": "qwen4-35b-a3b-gsq-rco-iq3_xxs",
-  "base_url": "http://127.0.0.1:8080/v1",
-  "prompt_version": "kb-enrich-v1",
-  "enhance_version": "local-qwen4-v1",
-  "workers": 3,
-  "failures": []
- },
- "category_overviews": {
-  "pwn": {
-   "overview": "Pwn类题目以Linux x86/x86-64 ELF二进制为主要载体，涵盖用户态栈溢出、格式化字符串、堆利用（ptmalloc2/tcache）、ROP链构造及内核提权等方向。核心方法包括地址泄露、GOT/hook劫持、seccomp绕过ORW读flag，以及QEMU虚拟化设备模拟场景下的漏洞利用。常见检索线索为checksec保护状态、glibc版本标识与pwntools exploit脚本模式。",
-   "key_topics": [
-    "ptmalloc2/tcache poisoning 堆投毒",
-    "ROP chain & ret2csu/__libc_csu_init gadget",
-    "Format string %n GOT hijack 格式化字符串劫持",
-    "seccomp sandbox escape ORW (open-read-write)",
-    "Linux kernel exploitation: KASLR/KPTI/SMEP bypa…",
-    "UAF (Use-After-Free) & page-level buddy system…",
-    "Stack overflow / stack pivot 栈迁移",
-    "QEMU device emulation MMIO/PMIO VM-exit",
-    "io_uring SQE injection UAF",
-    "FSOP (FILE structure oriented programming) & __…"
-   ],
-   "common_material_traits": [
-    "32位或64位ELF可执行文件（\\x7fELF magic），通常附带checksec输出显示NX/PIE/RELRO/CANARY保护状态",
-    "指定glibc版本（如libc-2.23、libc-2.29）及对应.so共享库文件，用于LibcSearcher或偏移计算",
-    ".ko内核模块文件或vmlinux ELF带DWARF调试符号，配合initramfs.cpio.gz构建内核利用环境",
-    "pwntools exploit脚本模式：fmtstr_payload、ROP chain构造、seccomp白名单ORW payload等特征字符串",
-    "QEMU磁盘映像（.qcow2/.iso）或KVM_EXIT_IO/MMIO相关设备模拟场景附件",
-    "GDB调试输出含__libc_csu_init gadget地址、arena/fastbin/unsorted bin堆布局信息",
-    "seccomp BPF过滤器规则（白名单syscall列表），禁用execve/open等关键调用"
-   ],
-   "entry_count": 191,
-   "generated_by": "local-qwen4",
-   "sample_entry_ids": [
-    "ctfskill:ctf-pwn/advanced-exploits-4.md",
-    "ctfwiki:pwn/browser/chrome/js-engine/mutable-heap-numbers",
-    "ctfwiki:pwn/linux/kernel-mode/exploitation/heap/buddy/page-uaf",
-    "ctfwiki:pwn/virtualization/qemu/basic-knowledge/dev",
-    "ctfwiki:pwn/linux/user-mode/heap/ptmalloc2/implementation/malloc",
-    "ctfwiki:pwn/linux/user-mode/fmtstr/fmtstr-example",
-    "ctfwiki:pwn/virtualization/basic-knowledge/basic-knowledge",
-    "ctfskill:ctf-pwn/kernel-bypass.md",
-    "ctfwiki:pwn/linux/user-mode/stackoverflow/x86/medium-rop",
-    "ctfwiki:pwn/sandbox/seccomp/c-sandbox-escape",
-    "ctfskill:ctf-pwn/format-string.md",
-    "ctfskill:ctf-pwn/advanced-exploits-2.md"
-   ]
-  },
-  "web": {
-   "overview": "Web安全类CTF题目围绕HTTP请求/响应交互展开，常见材料包括网页源码、PHP/Python/Node.js后端代码片段、浏览器交互场景及流量抓包数据。核心方法涵盖SQL注入、SSTI模板注入、XSS客户端攻击、SSRF服务端请求伪造、路径穿越、反序列化、认证绕过及WAF过滤绕过等，常借助Burp Suite、sqlmap、ffuf等工具进行探测与利用。",
-   "key_topics": [
-    "SQL Injection (UNION/盲注/WAF bypass)",
-    "SSTI Server-Side Template Injection (Jinja2/Pon…",
-    "XSS & DOM Clobbering & AngularJS sandbox escape",
-    "SSRF (Gopher协议/DNS rebinding/OOB回调)",
-    "CSRF Cross-Site Request Forgery",
-    "NoSQL/MongoDB Injection ($where/$regex盲注)",
-    "PHP Type Juggling & Deserialization (pickle/PHP…",
-    "CRLF Injection & HTTP Header注入",
-    "Path Traversal / LFI 与 basename绕过",
-    "Auth Bypass (Cookie篡改/JWT爆破/弱哈希截断)"
-   ],
-   "common_material_traits": [
-    "preg_replace单次过滤可绕过的嵌套payload模式（如ununionion）及SQLi关键词碎片拼接",
-    "UNION SELECT + information_schema/sqlite_master schema枚举查询特征",
-    "模板注入探测载荷如 {{7*7}}、{% include '/flag.txt' %}、<%= 7*7 %> 返回49",
-    "MongoDB正则盲注测试串 a^/)||true&&(/a 及 $gt/$regex 二分探测",
-    "Cookie字段 role=admin / isAdmin=true 篡改及 .slice()/.substring() 截断哈希校验代码片段",
-    "Burp Suite proxy history、Collaborator OOB回调域名及ffuf FUZZ占位符扫描特征",
-    "ng-app/ng-controller AngularJS指令引用及{{ }}表达式绑定反射用户输入",
-    "password[]=数组参数触发PHP hash_hmac/strcmp返回NULL的类型混淆特征"
-   ],
-   "entry_count": 30,
-   "generated_by": "local-qwen4",
-   "sample_entry_ids": [
-    "ctfskill:ctf-web/server-side-exec-2.md",
-    "ctfskill:ctf-web/server-side-advanced-4.md",
-    "ctfwiki:web/csrf",
-    "ctfskill:ctf-web/server-side.md",
-    "ctfskill:ctf-web/tools-mcp.md",
-    "ctfskill:ctf-web/server-side-exec.md",
-    "ctfskill:ctf-web/client-side-advanced.md",
-    "ctfskill:ctf-web/SKILL.md",
-    "ctfskill:ctf-web/auth-and-access.md",
-    "ctfskill:ctf-web/sql-injection.md",
-    "ctfskill:ctf-web/field-notes.md",
-    "ctfskill:ctf-web/client-side.md"
-   ]
-  },
-  "reverse": {
-   "overview": "逆向工程类题目要求分析二进制程序（PE/ELF）或平台特定产物（APK、.NET、WASM等），通过静态反汇编与动态调试还原程序逻辑、提取flag。核心技术涵盖文件格式解析、反调试绕过、加壳脱壳、符号执行自动化及多架构指令集理解，常用工具包括IDA Pro、Ghidra、GDB、angr和Frida。",
-   "key_topics": [
-    "PE/ELF 文件结构解析 (MZ/\\x7fELF, Section Header)",
-    "反调试绕过 (IsDebuggerPresent, ptrace, PEB, NtGlobal…",
-    "自修改代码 SMC 还原 (mprotect + XOR decrypt)",
-    "符号执行与自动化分析 (angr, SimState, claripy)",
-    "导入表/重定位机制 (IAT, INT, PLT/GOT, _dl_runtime_resol…",
-    "多平台逆向 (Android JNI/Frida, .NET dnSpy, HarmonyOS…",
-    "加壳与脱壳 (unpack, OEP 定位, Pyarmor 脱壳)",
-    "RISC-V / 非x86架构汇编分析",
-    "动态插桩与 Hook (Frida, LD_PRELOAD, Unicorn emulatio…"
-   ],
-   "common_material_traits": [
-    "MZ (4D 5A) 开头的 Windows PE 可执行文件或 \\x7fELF magic 开头的 Linux ELF 二进制",
-    "stripped .so 中 JNI_OnLoad 导出符号及 RegisterNatives JNINativeMethod 结构数组",
-    "IDA/Ghidra 反汇编输出显示 int 3 / Trap to Debugger 或 dw/dq 原始数据而非正常指令（SMC/反调试特征）",
-    "angr.Project 加载日志含 base address 0x400000 及 claripy.BVS 约束求解输出",
-    "Python .pyc 字节码文件或 pyarmor_runtime.so 伴生共享库",
-    ".hap ZIP 包内嵌 modules.abc 字节码或 classes.dex XOR-patched 运行时补丁",
-    "ELF header e_machine=0xF3 (RISC-V) 或非标准架构标识"
-   ],
-   "entry_count": 78,
-   "generated_by": "local-qwen4",
-   "sample_entry_ids": [
-    "ctfskill:ctf-reverse/languages-platforms.md",
-    "ctfwiki:executable/pe/pe-excutable",
-    "ctfskill:ctf-reverse/languages.md",
-    "ctfwiki:executable/elf/linking/symbol-resolve",
-    "ctfwiki:executable/pe/pe-import-table",
-    "ctfwiki:reverse/obfuscate/smc",
-    "ctfwiki:reverse/tools/simulate-execution/angr",
-    "ctfskill:ctf-reverse/anti-analysis.md",
-    "ctfwiki:reverse/platform/windows/anti-debug/example",
-    "ctfwiki:assembly/risc-v/readme",
-    "ctfskill:ctf-reverse/tools.md",
-    "ctfwiki:executable/elf/structure/basic-info"
-   ]
-  },
-  "crypto": {
-   "overview": "CTF密码学题目涵盖古典密码、对称/非对称加密、哈希函数及流密码等方向，核心攻击技术包括RSA变体攻击（共模/Wiener/Coppersmith）、格基约简（LLL/BKZ）、ECC缺陷利用（Pohlig-Hellman/无效曲线/nonce重用）以及Padding Oracle等协议级攻击。常见材料为Python/SageMath脚本、密钥文件与加密密文，解题依赖数论工具库与自动化攻击框架。",
-   "key_topics": [
-    "RSA攻击（共模/Wiener/Boneh-Durfee/Coppersmith）",
-    "格基约简 LLL/BKZ 与 LWE/HNP 攻击",
-    "ECC攻击：Pohlig-Hellman/Smart异常曲线/无效曲线/ECDSA nonce…",
-    "Padding Oracle Attack（AES-CBC/PKCS7）",
-    "哈希长度扩展攻击 Merkle-Damgård/hashpump",
-    "LFSR流密码 Berlekamp-Massey 与 RC4偏差区分",
-    "ElGamal离散对数加密与解密",
-    "古典多表代换密码（Vigenere/Playfair/Hill）",
-    "Merkle-Hellman背包密码与子集和分治",
-    "HMAC-CRC线性攻击与压缩预言机CRIME"
-   ],
-   "common_material_traits": [
-    ".sage SageMath脚本文件，含Matrix(ZZ,...)格基矩阵构建或small_roots调用",
-    "RSA公钥三元组(n, e, d)及.pem/.pub密钥文件，常伴随RsaCtfTool.py输出",
-    "ECDSA签名文件中r值重复（nonce重用特征）或曲线阶等于域特征p（异常曲线）",
-    "AES-CBC密文附件配合服务端unpad错误反馈差异，PKCS7填充验证失败报错",
-    "hash(key+s)已知值与Merkle-Damgård padding结构，hashpump工具输出含new_signature和padding字节",
-    "LFSR keystream位序列或tap多项式，flag.txt.encrypted二进制加密文件及连续字节异或密文",
-    "5×5棋盘密码矩阵/Playfair square密钥表格，密文仅含少量字符暗示编码方式",
-    "ElGamal密文对(y1, y2)输出格式与g^r mod p加密公式脚本"
-   ],
-   "entry_count": 82,
-   "generated_by": "local-qwen4",
-   "sample_entry_ids": [
-    "ctfskill:ctf-crypto/rsa-attacks.md",
-    "ctfwiki:crypto/asymmetric/rsa/rsa_coppersmith_attack",
-    "ctfwiki:crypto/streamcipher/prng/problem",
-    "ctfwiki:crypto/asymmetric/discrete-log/elgamal",
-    "ctfwiki:crypto/hash/attack",
-    "ctfskill:ctf-crypto/lattice-and-lwe.md",
-    "ctfskill:ctf-crypto/ecc-attacks.md",
-    "ctfskill:ctf-crypto/advanced-math.md",
-    "ctfwiki:crypto/blockcipher/mode/padding-oracle-attack",
-    "ctfwiki:crypto/classical/polyalphabetic",
-    "ctfskill:ctf-crypto/stream-ciphers.md",
-    "ctfskill:ctf-crypto/modern-ciphers-2.md"
-   ]
-  },
-  "misc": {
-   "overview": "CTF Misc（杂项）类题目涵盖隐写取证、编码解码、沙箱逃逸、约束求解及工控安全等多元方向。常见材料包括图片/音频文件、二进制附件、受限Shell环境及网络流量包，核心方法涉及binwalk分析、Z3求解器、Python/Bash Jail绕过与容器逃逸技术。检索线索以文件magic特征、编码模式及特定工具输出为主要标识。",
-   "key_topics": [
-    "Python/Bash Jail Escape (沙箱逃逸)",
-    "Steganography & Forensics (隐写取证)",
-    "Z3 Constraint Solver (约束求解)",
-    "binwalk / file magic analysis (文件结构分析)",
-    "ICS/PLC Protocol Scanning (工控协议扫描)",
-    "Linux Privilege Escalation (提权技术)",
-    "Advanced Encoding Formats (高级编码格式)",
-    "Docker/K8s Container Escape (容器逃逸)",
-    "QR Code & Image Metadata (二维码与图像元数据)",
-    "WASM Patching & PyInstaller Extraction"
-   ],
-   "common_material_traits": [
-    "文件magic特征：PNG IHDR/GIF89a头、Zip archive v2.0+、Zlib compressed data",
-    "binwalk输出显示内嵌文件结构或多格式Polyglot（如PNG+Zip）",
-    "base64编码字符串模式（A-Za-z0-9+/=填充）及hex dump输出",
-    "rbash受限Shell提示符或字符黑名单过滤环境",
-    "工控协议端口特征：102/TCP(S7)、502/TCP(Modbus)、2404/TCP(IEC 104)",
-    "zbarimg QR码解码输出及ImageMagick identify元数据格式",
-    ".wasm/.wat WebAssembly文件或pyinstxtractor提取的PYZ-*.pyz文件",
-    "challenge-state.json含declared_difficulty/tier字段及CTFd API路径特征"
-   ],
-   "entry_count": 46,
-   "generated_by": "local-qwen4",
-   "sample_entry_ids": [
-    "ctfskill:ctf-misc/pyjails.md",
-    "ctfwiki:ics/discover",
-    "ctfskill:ctf-misc/linux-privesc.md",
-    "ctfskill:ctf-misc/games-and-vms-3.md",
-    "ctfskill:solve-challenge/SKILL.md",
-    "ctfwiki:misc/prefix",
-    "ctfskill:ctf-misc/SKILL.md",
-    "ctfskill:ctf-misc/bashjails.md",
-    "ctfskill:solve-challenge/difficulty-routing.md",
-    "ctfwiki:misc/picture/introduction",
-    "ctfskill:ctf-misc/encodings-advanced.md",
-    "ctfskill:ctf-misc/games-and-vms.md"
-   ]
-  },
-  "forensics": {
-   "overview": "取证与隐写类题目以磁盘镜像、内存转储、PCAP流量包、图片/音频文件及日志为主要材料，核心方法涵盖网络流量分析（Wireshark/tshark）、磁盘与内存取证（Volatility3/binwalk）、Windows/Linux日志解析、恶意软件行为监控及多种编码解码与隐写提取技术。检索线索集中在文件格式魔数修复、协议字段提取、注册表/事件日志解析及侧信道信号还原等方向。",
-   "key_topics": [
-    "PCAP流量分析与tcpdump/tshark会话追踪",
-    "Volatility3内存取证与进程注入检测",
-    "USB HID键盘鼠标数据提取（usb.capdata）",
-    "Windows事件日志(.evtx)与注册表SAM/NTUSER.DAT解析",
-    "磁盘镜像恢复与VMDK/VHD隐藏分区提取",
-    "恶意软件脱壳与Shellcode提取（WinDbg/IDA/JADX）",
-    "C2 Beaconing流量识别与加密协议解密（RC4/AES-CBC）",
-    "PCAP文件修复（pcapfix）与损坏格式重建",
-    "硬件信号取证（VGA/HDMI TMDS解码、UART串口提取）",
-    "Linux日志取证与Docker镜像敏感数据恢复"
-   ],
-   "common_material_traits": [
-    ".pcap/.pcapng/.cap文件扩展名，Section Header魔数0xA1B2C3D4，Wireshark提示文件损坏或不完整",
-    ".vmdk/.ova磁盘镜像文件，含FAT/NTFS/EXT分区表特征及目录项首字节e5删除标记",
-    ".evtx事件日志、SAM/SOFTWARE/NTUSER.DAT注册表hive、$MFT与USN Journal元数据文件",
-    "vga.bin原始二进制（5字节采样结构R,G,B,HSync,VSync）或HDMI TMDS 10-bit对齐数据",
-    "usb.capdata字段十六进制击键/鼠标数据，usbmon接口名称及lsusb设备ID输出",
-    "PAGE_EXECUTE_READWRITE内存区域dump、LUKS header魔数'LUKS\\x01\\x00'、aeskeyfind候选密钥输出",
-    "strace/ltrace系统调用跟踪日志、tcpdump ASCII包转储含reverse shell特征字符串",
-    ".xlsm/.docm文件中VBA宏Cells(i,j).Value编码模式及olevba提取输出"
-   ],
-   "entry_count": 36,
-   "generated_by": "local-qwen4",
-   "sample_entry_ids": [
-    "ctfskill:ctf-malware/scripts-and-obfuscation.md",
-    "ctfskill:ctf-malware/tools-mcp.md",
-    "ctfskill:ctf-forensics/linux-forensics.md",
-    "ctfskill:ctf-forensics/disk-and-memory.md",
-    "ctfskill:ctf-forensics/network.md",
-    "ctfskill:ctf-forensics/signals-and-hardware.md",
-    "ctfwiki:misc/traffic/fix",
-    "ctfskill:ctf-malware/c2-and-protocols.md",
-    "ctfwiki:misc/traffic/protocols/usb",
-    "ctfwiki:misc/disk-memory/introduction",
-    "ctfskill:ctf-forensics/windows.md",
-    "ctfskill:ctf-forensics/disk-recovery.md"
-   ]
-  },
-  "osint": {
-   "overview": "OSINT 类 CTF 题目要求选手通过公开信息源（搜索引擎、社交媒体、DNS记录、图像元数据、地理定位工具等）收集线索并推导出 flag。核心方法涵盖 Google Dorking、Shodan 扫描、反向图片搜索、EXIF 提取、跨平台用户名追踪及坐标系统转换，材料通常以图片、域名、用户名或社交账号为起点。",
-   "key_topics": [
-    "Google Dorking（高级搜索语法）",
-    "DNS TXT/CNAME/区域传输查询 (dig, axfr)",
-    "Shodan 端口与服务指纹扫描",
-    "EXIF 元数据提取 (exiftool)",
-    "反向图片搜索 (Google Lens, TinEye)",
-    "社交媒体账号追踪 (Twitter/X ID, BlueSky, Tumblr)",
-    "Wayback Machine CDX API 归档检索",
-    "地理定位与坐标转换 (MGRS, What3Words, Plus Codes)",
-    "Unicode 同形字隐写 (homoglyph)",
-    "用户名跨平台枚举 (WhatsMyName, Sherlock)"
-   ],
-   "common_material_traits": [
-    "JPEG/PNG 图片文件内嵌 EXIF 元数据（GPS坐标、设备信息）",
-    "域名或子域名作为起点，需查询 TXT/CNAME/MX 记录获取隐藏字符串",
-    "Twitter/X 用户名或 t.co 短链接，配合 Wayback CDX JSON 归档响应",
-    "MGRS 坐标字符串（如 '4V FH 246 677'）或 What3Words 三词地址格式",
-    "nmap/Shodan banner 输出中异常服务版本或伪造 Banner 指纹",
-    "Unicode 同形字混排文本，表面正常但编码层含隐藏信息",
-    "跨平台相同用户名（Tumblr、BlueSky、Baidu Images）用于关联追踪"
-   ],
-   "entry_count": 5,
-   "generated_by": "local-qwen4",
-   "sample_entry_ids": [
-    "ctfskill:ctf-osint/web-and-dns.md",
-    "ctfskill:ctf-osint/SKILL.md",
-    "ctfskill:ctf-osint/social-media.md",
-    "ctfskill:ctf-osint/geolocation-and-media.md",
-    "ctfskill:ctf-osint/tools-mcp.md"
-   ]
-  },
-  "blockchain": {
-   "overview": "区块链类 CTF 题目以 Ethereum 智能合约安全为核心，附件通常为 Solidity 源码（.sol）、EVM 字节码或 ABI JSON。核心方法涵盖合约漏洞分析（storage 覆盖、delegatecall 滥用、未初始化指针等）、EVM opcode 逆向及通过 web3/Remix/MetaMask 与链上合约交互完成利用。常见工具包括 Mythril、Slither、Echidna 等静态/动态分析器。",
-   "key_topics": [
-    "Solidity 智能合约漏洞（Uninitialized Storage Pointer /…",
-    "EVM Opcodes 逆向与字节码利用（SLOAD/SSTORE/delegatecall/…",
-    "ABI Function Selector 编码与 keccak256 哈希前缀",
-    "Storage Slot 布局与 mapping/动态数组寻址规则",
-    "web3.py / web3.js 合约交互与 Infura RPC 自动化",
-    "静态分析工具链（Mythril / Slither / MythX / Echidna）",
-    "DeFi 场景合约利用（Damn Vulnerable DeFi / Ethernaut）",
-    "公有链共识机制弱点（51% 攻击 / 双花攻击 / PoW-PoS）",
-    "Remix IDE 调试与 MetaMask 签名认证流程"
-   ],
-   "common_material_traits": [
-    ".sol Solidity 智能合约源文件，含 pragma solidity ^0.4.x/0.5.x 版本声明",
-    ".bin / .hex EVM 字节码文件及 opcode 汇编片段（PUSH/SSTORE/CALL/JUMPDEST）",
-    "ABI JSON 编码数据与 4 字节函数选择器十六进制串（如 0x00774360）",
-    "Remix IDE 编译警告输出（Uninitialized Storage Pointer warning）",
-    "Mythril / Slither 静态分析报告及 MythX API key 特征",
-    "web3.eth.sendTransaction 调用代码片段与 Infura RPC URL（含 YOUR-PROJECT-ID 占位符）",
-    "Ethernaut / CaptureTheEther / Damn Vulnerable DeFi 练习平台挑战场景"
-   ],
-   "entry_count": 21,
-   "generated_by": "local-qwen4",
-   "sample_entry_ids": [
-    "ctfwiki:blockchain/ethereum/opcodes",
-    "ctfwiki:blockchain/ethereum/resources",
-    "ctfwiki:blockchain/ethereum/selector-encoding",
-    "ctfwiki:blockchain/challenges",
-    "ctfwiki:blockchain/ethereum/attacks/uninitialized-storage-pointer",
-    "ctfwiki:blockchain/ethereum/basics",
-    "ctfwiki:blockchain/ethereum/storage",
-    "ctfwiki:blockchain/ethereum/introduction",
-    "ctfwiki:blockchain/publicblockchain/introduction",
-    "ctfwiki:blockchain/publicblockchain/weaknesses",
-    "ctfskill:ctf-web/web3.md",
-    "ctfwiki:blockchain/ethereum/attacks/arbitrarywrite"
-   ]
-  },
-  "ai-ml": {
-   "overview": "AI/ML 安全类 CTF 题目围绕两大方向展开：利用 AI 工具解题（AI for Security）和攻击 AI 系统本身（Security for AI）。常见材料包括 PyTorch/safetensors 模型权重文件、LLM API 交互端点及对抗样本数据集。核心技术涵盖对抗攻击（FGSM/PGD/C&W）、模型逆向与权重扰动、提示注入与越狱，以及 Agent Loop 自动解题范式。",
-   "key_topics": [
-    "Adversarial Attack (FGSM/PGD/C&W)",
-    "Prompt Injection & Jailbreak (DAN/角色扮演)",
-    "Agent Loop (ReAct/Naive Agent Loop)",
-    "Model Inversion & Weight Perturbation",
-    "LoRA Adapter Merge & Extraction",
-    "Data Poisoning & Backdoor Detection",
-    "Token Smuggling & Context Window Manipulation",
-    "Multi-Agent Orchestration & Knowledge Sharing",
-    "LLM Tool Use Exploitation",
-    "Model Extraction & Membership Inference"
-   ],
-   "common_material_traits": [
-    "PyTorch 模型文件：model.pt / model.pth / pytorch_model.bin，需 torch.load(map_location='cpu') 加载",
-    "safetensors 权重文件：model.safetensors / adapter_model.safetensors，使用 safe_open 读取张量",
-    "MNIST 数据集文件（.npy / .idx 格式）配合图像分类器模型",
-    "LLM API 交互端点（/api/chat），含 system prompt 提取与 HTTP 请求交互",
-    "ReAct 三段式输出结构：Thought → Action → Observation 日志格式",
-    "state_dict 权重差分脚本（.py）及 LoRA 低秩矩阵 B@A 分解文件",
-    "foolbox / torch.atanh / K.gradients 等对抗攻击库代码片段",
-    "含零宽 Unicode 字符或 Base64 编码的隐藏 payload 文档"
-   ],
-   "entry_count": 9,
-   "generated_by": "local-qwen4",
-   "sample_entry_ids": [
-    "ctfwiki:ai/ai-for-security/agent/agent-loop/patterns/react",
-    "ctfwiki:ai/ai-for-security/agent/agent-loop/intro",
-    "ctfskill:ctf-ai-ml/SKILL.md",
-    "ctfwiki:ai/ai-for-security/agent/introduction",
-    "ctfskill:ctf-ai-ml/model-attacks.md",
-    "ctfskill:ctf-ai-ml/llm-attacks.md",
-    "ctfskill:ctf-ai-ml/adversarial-ml.md",
-    "ctfwiki:ai/ai-for-security/agent/multi-agent-orchestration/knowledge-sharing/introduction",
-    "ctfwiki:ai/introduction"
-   ]
-  },
-  "android": {
-   "overview": "Android逆向类题目以APK文件为核心材料，涵盖Java层（DEX/Smali反编译）与Native层（SO库ELF分析）两大方向。核心技术包括jadx静态反编译、IDA Pro动态调试、smali汇编修改、JNI调用链分析及加密算法还原，常结合AES/Base64等密码学手段定位flag。",
-   "key_topics": [
-    "APK反编译与jadx静态分析",
-    "Smali语法与smali2dex汇编/反汇编",
-    "DEX文件格式与Dalvik字节码",
-    "SO文件ELF分析与IDA Pro逆向",
-    "JNI调用链与System.loadLibrary加载机制",
-    "ptrace动态调试与android_server注入",
-    "AES-CBC/PKCS5Padding加密还原",
-    "AndroidManifest.xml组件与权限分析",
-    "自定义Base64变种解码",
-    "关键代码定位（字符串/敏感API/Hook）"
-   ],
-   "common_material_traits": [
-    "APK文件（ZIP格式），内含classes.dex、AndroidManifest.xml、resources.arsc及libs/目录下SO文件",
-    "Smali源码特征：.class public L开头声明、.super继承Activity、invoke-direct等Dalvik指令",
-    "IDA Pro反编译伪代码中出现JNI函数名如Java_com_xxx_check、check函数逻辑",
-    "加密相关字符串片段：AES/CBC/PKCS5Padding、SecretKeySpec、自定义Base64字符表",
-    "动态调试指纹：android_server可执行文件、端口23946监听、/status中TracerPid字段",
-    "DEX/ODEX文件magic为'dex\\n035\\0'或'dex\\n039\\0'，存放于/data/dalvik-cache目录"
-   ],
-   "entry_count": 14,
-   "generated_by": "local-qwen4",
-   "sample_entry_ids": [
-    "ctfwiki:android/basic_operating_mechanism/native_layer/so",
-    "ctfwiki:android/basic_develop/basic_develop",
-    "ctfwiki:android/basic_operating_mechanism/java_layer/smali/smali",
-    "ctfwiki:android/basic_reverse/static/java-example",
-    "ctfwiki:android/basic_reverse/dynamic/ida_native_debug",
-    "ctfwiki:android/basic_reverse/android_code_location",
-    "ctfwiki:android/basic_reverse/overview",
-    "ctfwiki:android/basic_reverse/static/complex-example",
-    "ctfwiki:android/basic_operating_mechanism/java_layer/dex/dex",
-    "ctfwiki:android/basic_reverse/dynamic/dynamic_debug",
-    "ctfwiki:android/basic_operating_mechanism/java_layer/dex/odex",
-    "ctfwiki:android/basic_reverse/static/so-example"
-   ]
-  }
- },
- "eval_queries": {
-  "present": true,
-  "file": "eval_queries.jsonl",
-  "total": 160,
-  "corrupt_lines": 0,
-  "by_split": {
-   "dev": 128,
-   "test": 32
   },
   "by_language": {
-   "en": 80,
-   "zh": 80
+    "en": 196,
+    "zh": 1928
   },
-  "by_category": {
-   "ai-ml": 8,
-   "android": 8,
-   "blockchain": 10,
-   "crypto": 22,
-   "forensics": 12,
-   "misc": 14,
-   "osint": 8,
-   "pwn": 44,
-   "reverse": 22,
-   "web": 12
+  "by_source_repo": {
+    "NVD/Trickest": {
+      "total": 1122,
+      "license": "see-sources",
+      "script": 1122
+    },
+    "CTF-Wiki/CTF-Wiki": {
+      "total": 318,
+      "license": "CC-BY-NC-SA-4.0",
+      "local-qwen4": 126,
+      "script": 192
+    },
+    "ljagiello/ctf-skills": {
+      "total": 194,
+      "license": "MIT",
+      "local-qwen4": 90,
+      "script": 104
+    },
+    "github.com": {
+      "total": 43,
+      "license": "see-sources",
+      "local-qwen4": 20,
+      "manual-curated": 22,
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 1
+    },
+    "2026-qwbs10-quals": {
+      "total": 38,
+      "license": "see-sources",
+      "local-qwen4": 38
+    },
+    "HKCERTCTF2025Quals": {
+      "total": 36,
+      "license": "see-sources",
+      "local-qwen4": 36
+    },
+    "curated": {
+      "total": 27,
+      "license": "see-sources",
+      "local-qwen4": 19,
+      "manual-curated": 8
+    },
+    "2025-CCB-CISCN-Quals": {
+      "total": 24,
+      "license": "see-sources",
+      "local-qwen4": 24
+    },
+    "ctf-wiki.org": {
+      "total": 22,
+      "license": "see-sources",
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 22
+    },
+    "owasp.org": {
+      "total": 21,
+      "license": "see-sources",
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 21
+    },
+    "www.php.net": {
+      "total": 19,
+      "license": "see-sources",
+      "local-qwen4": 1,
+      "manual-curated": 7,
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 11
+    },
+    "2025-OpenHarmonyCTF": {
+      "total": 16,
+      "license": "see-sources",
+      "local-qwen4": 16
+    },
+    "2025-qwbs9-final": {
+      "total": 16,
+      "license": "see-sources",
+      "local-qwen4": 16
+    },
+    "2025-qwbs9-quals": {
+      "total": 16,
+      "license": "see-sources",
+      "local-qwen4": 16
+    },
+    "2026-Zeekr-Cybersecurity-Quals": {
+      "total": 15,
+      "license": "see-sources",
+      "local-qwen4": 15
+    },
+    "2026-NCO-Quals": {
+      "total": 14,
+      "license": "see-sources",
+      "local-qwen4": 14
+    },
+    "2026-qwbhy-iov-security": {
+      "total": 11,
+      "license": "see-sources",
+      "local-qwen4": 11
+    },
+    "2025-CCB-CISCN-Semis": {
+      "total": 10,
+      "license": "see-sources",
+      "local-qwen4": 10
+    },
+    "2026-ICSC-ICS-Champ": {
+      "total": 10,
+      "license": "see-sources",
+      "local-qwen4": 10
+    },
+    "energyCTF2025": {
+      "total": 10,
+      "license": "see-sources",
+      "local-qwen4": 10
+    },
+    "2026-YCB-Quals": {
+      "total": 8,
+      "license": "see-sources",
+      "local-qwen4": 8
+    },
+    "www.wireshark.org": {
+      "total": 8,
+      "license": "see-sources",
+      "local-qwen4": 6,
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 2
+    },
+    "2025-WQB-Quals": {
+      "total": 7,
+      "license": "see-sources",
+      "local-qwen4": 7
+    },
+    "2026-zjsdxs-qualifier": {
+      "total": 7,
+      "license": "see-sources",
+      "local-qwen4": 7
+    },
+    "2025-CISCN-Finals": {
+      "total": 6,
+      "license": "see-sources",
+      "local-qwen4": 6
+    },
+    "CCB2026-Quals": {
+      "total": 6,
+      "license": "see-sources",
+      "local-qwen4": 6
+    },
+    "en.wikipedia.org": {
+      "total": 6,
+      "license": "see-sources",
+      "local-qwen4": 2,
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 4
+    },
+    "satoki/ctf_writeups": {
+      "total": 6,
+      "license": "see-sources",
+      "local-qwen4": 6
+    },
+    "2025-SDNISC-haixuan": {
+      "total": 5,
+      "license": "see-sources",
+      "local-qwen4": 5
+    },
+    "2026-CCSSSC-Final": {
+      "total": 5,
+      "license": "see-sources",
+      "local-qwen4": 5
+    },
+    "ilovezerotwo02/CTF-Writeup-WP": {
+      "total": 4,
+      "license": "see-sources",
+      "local-qwen4": 4
+    },
+    "2026-WQB-Quals": {
+      "total": 3,
+      "license": "see-sources",
+      "local-qwen4": 3
+    },
+    "cheatsheetseries.owasp.org": {
+      "total": 3,
+      "license": "see-sources",
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 3
+    },
+    "plumotter/tlsbolleik": {
+      "total": 3,
+      "license": "see-sources",
+      "local-qwen4": 3
+    },
+    "wiki.wireshark.org": {
+      "total": 3,
+      "license": "see-sources",
+      "local-qwen4": 3
+    },
+    "xz.aliyun.com": {
+      "total": 3,
+      "license": "see-sources",
+      "local-qwen4": 3
+    },
+    "2026-WQB-Finals": {
+      "total": 2,
+      "license": "see-sources",
+      "local-qwen4": 2
+    },
+    "UmmItKin/ummit.dev": {
+      "total": 2,
+      "license": "see-sources",
+      "local-qwen4": 2
+    },
+    "arxiv.org": {
+      "total": 2,
+      "license": "see-sources",
+      "local-qwen4": 2
+    },
+    "cn-sec.com": {
+      "total": 2,
+      "license": "see-sources",
+      "local-qwen4": 2
+    },
+    "docs.soliditylang.org": {
+      "total": 2,
+      "license": "see-sources",
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 2
+    },
+    "hackthebox/business-ctf-2024": {
+      "total": 2,
+      "license": "see-sources",
+      "local-qwen4": 2
+    },
+    "hackthebox/cyber-apocalypse-2024": {
+      "total": 2,
+      "license": "see-sources",
+      "local-qwen4": 2
+    },
+    "project-sekai-ctf/sekaictf-2024": {
+      "total": 2,
+      "license": "see-sources",
+      "local-qwen4": 2
+    },
+    "source.android.com": {
+      "total": 2,
+      "license": "see-sources",
+      "local-qwen4": 2
+    },
+    "uptane.org": {
+      "total": 2,
+      "license": "see-sources",
+      "local-qwen4": 2
+    },
+    "2025-LongjianCup-Finals": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "2025-ccb-final": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "2025-jswa": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "2025-pengchengcup-quals": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "2026-CCSSSC-Semis": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "AvavaAYA/ctf-writeup-collection": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "DeFiHackLabs/blazctf-2024-writeup": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "GuJianShanCTF2025": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "NESTCTF2026-Quals": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "Nu1LCTF/n1ctf-2023": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "can-isotp.readthedocs.io": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "cryptopals.com": {
+      "total": 1,
+      "license": "see-sources",
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 1
+    },
+    "cszj.wang": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "docs.angr.io": {
+      "total": 1,
+      "license": "see-sources",
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 1
+    },
+    "docs.docker.com": {
+      "total": 1,
+      "license": "see-sources",
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 1
+    },
+    "docs.kernel.org": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "docs.python.org": {
+      "total": 1,
+      "license": "see-sources",
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 1
+    },
+    "exiftool.org": {
+      "total": 1,
+      "license": "see-sources",
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 1
+    },
+    "files.speakerdeck.com": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "git-scm.com": {
+      "total": 1,
+      "license": "see-sources",
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 1
+    },
+    "google/google-ctf": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "gtfobins.github.io": {
+      "total": 1,
+      "license": "see-sources",
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 1
+    },
+    "hacktricks.wiki": {
+      "total": 1,
+      "license": "see-sources",
+      "manual-curated": 1
+    },
+    "haslet007.cn": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "justcatthefish/ctf-writeups": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "kentindell.github.io": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "minaminao/ctf-blockchain": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "portswigger.net": {
+      "total": 1,
+      "license": "see-sources",
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 1
+    },
+    "powerofcommunity.net": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "project-sekai-ctf/sekaictf-2023": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "webassembly.org": {
+      "total": 1,
+      "license": "see-sources",
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 1
+    },
+    "www.autosar.org": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "www.evtx.com": {
+      "total": 1,
+      "license": "see-sources",
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 1
+    },
+    "www.google.com": {
+      "total": 1,
+      "license": "see-sources",
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 1
+    },
+    "www.mdpi.com": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "www.sleuthkit.org": {
+      "total": 1,
+      "license": "see-sources",
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 1
+    },
+    "www.sqlite.org": {
+      "total": 1,
+      "license": "see-sources",
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 1
+    },
+    "www.volatilityfoundation.org": {
+      "total": 1,
+      "license": "see-sources",
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 1
+    },
+    "www.w3.org": {
+      "total": 1,
+      "license": "see-sources",
+      "qwen4-35b-a3b-gsq-rco-iq3_xxs": 1
+    }
   },
-  "by_generated_by": {
-   "local-qwen4": 160
+  "by_license": {
+    "CC-BY-NC-SA-4.0": 318,
+    "MIT": 194,
+    "see-sources": 1612
   },
-  "unique_target_kb_ids": 80,
-  "missing_target_kb_ids": 0,
-  "missing_target_samples": [],
-  "title_leak_warning_count": 9
- },
- "paths": {
-  "sources_lock": "sources_lock.json",
-  "eval_queries": "eval_queries.jsonl",
-  "existing_legacy_kb_untouched": "data/knowledge.jsonl"
- },
- "by_namespace": {
-  "ctfwiki": 318,
-  "ctfskill": 194,
-  "wp": 272,
-  "cve": 1122,
-  "tech": 51
- },
- "cve_by_year": {
-  "2014": 1,
-  "2016": 1,
-  "2017": 4,
-  "2018": 1,
-  "2019": 2,
-  "2020": 107,
-  "2021": 171,
-  "2022": 214,
-  "2023": 196,
-  "2024": 217,
-  "2025": 88,
-  "2026": 120
- },
- "cve_by_component": {
-  "chrome": 578,
-  "firefox": 107,
-  "webkit": 61,
-  "gitlab": 60,
-  "linux-kernel": 55,
-  "redis": 31,
-  "media": 27,
-  "k8s": 24,
-  "wordpress-plugin": 19,
-  "apache": 18,
-  "edge": 17,
-  "confluence": 14,
-  "nginx": 12,
-  "openssl": 11,
-  "spring": 8,
-  "log4j": 7,
-  "tomcat": 5,
-  "cups": 5,
-  "mongodb": 4,
-  "dbus": 4,
-  "jira": 4,
-  "gitea": 4,
-  "openssh": 3,
-  "mysql": 3,
-  "solr": 3,
-  "glibc": 3,
-  "exim": 3,
-  "silabs": 3,
-  "dns": 3,
-  "postgresql": 3,
-  "sudo": 2,
-  "jenkins": 2,
-  "systemd": 2,
-  "modbus": 2,
-  "java-middleware": 2,
-  "polkit": 1,
-  "chrome-extension": 1,
-  "haproxy": 1,
-  "undertow": 1,
-  "libxml2": 1,
-  "jboss": 1,
-  "github": 1,
-  "zlib": 1,
-  "zoom": 1,
-  "siemens": 1,
-  "airflow": 1,
-  "samba": 1,
-  "weblogic": 1
- },
- "tech_by_topic": {
-  "iov": 32,
-  "ics": 19
- },
- "cve_title_uniqueness": {
-  "distinct_titles": 1122,
-  "total": 1122
- },
- "wp_dedup": {
-  "qwbs10_entries_before": 118,
-  "qwbs10_entries_after": 38,
-  "removed": 80,
-  "note": "merge by normalized wp_challenge / id name; keeps richest entry and merges keywords, fingerprints, highlights, commands, sources, tags"
- },
- "coverage_notes": {
-  "aggregated_by": "2026-12-24 quality round; see Baton-KnowledgeBase-Quality-Evolution-Audit.md"
- },
- "cve_affected_backfill": {
-  "before_unspecified": 114,
-  "after_unspecified": 1,
-  "remaining": [
-   "CVE-2020-16884"
-  ],
-  "component_corrected": 13,
-  "source": "CVE AWG + NVD fallback"
- },
- "coverage_round2": {
-  "2025-OpenHarmonyCTF": {
-   "entries": 16,
-   "note": "ChaMd5 PDF 18 challenges; 16 extracted, 2 one-line skipped"
+  "generated_by": {
+    "local-qwen4": 587,
+    "manual-curated": 38,
+    "qwen4-35b-a3b-gsq-rco-iq3_xxs": 81,
+    "script": 1418
   },
-  "2026-NCO-Quals": {
-   "entries": 14,
-   "note": "delta pwn existing + 13 substantive from ZianTT multi page; 7 one-line skipped; 9 no public WP"
+  "model_coverage_pct": 27.6,
+  "quality": {
+    "avg_keywords": 13.71,
+    "unique_keywords": 16633,
+    "unique_keywords_casefold": 16633,
+    "unique_keywords_exact": 17178,
+    "entries_with_commands": 795,
+    "avg_sources": 3.82,
+    "entries_with_fingerprints": 2124,
+    "entries_with_highlights": 2124,
+    "entries_with_steps": 1002,
+    "entries_with_verify": 795,
+    "entries_with_pitfalls": 58,
+    "entries_with_negative_result_checks": 58,
+    "entries_with_trap_tags": 58,
+    "entries_with_evidence_wp": 322,
+    "entries_with_sources_ge2": 1763
   },
-  "energyCTF2025": {
-   "entries": 10,
-   "note": "10/10 after adding 这网页怪怪的 LFI entry"
+  "coverage": {
+    "ctf_wiki": {
+      "repo": "CTF-Wiki/CTF-Wiki",
+      "branch": "master",
+      "commit": "197f49fafc7fc5b22b332f1bd1ce8e2dd27d4027",
+      "license": "CC-BY-NC-SA-4.0",
+      "total_md_in_docs_zh": 400,
+      "ingested_md": 318,
+      "skipped": {
+        "empty_stub": 68,
+        "placeholder_stub": 7,
+        "meta_page": 7
+      },
+      "skipped_samples": {
+        "empty_stub": [
+          "ai/ai-for-security/agent/agent-loop/patterns/plan-and-execute.md",
+          "ai/ai-for-security/agent/agent-loop/patterns/reflection.md",
+          "ai/ai-for-security/agent/architecture/components.md",
+          "ai/ai-for-security/agent/architecture/introduction.md",
+          "ai/ai-for-security/agent/memory/introduction.md",
+          "ai/ai-for-security/agent/multi-agent-orchestration/introduction.md",
+          "ai/ai-for-security/agent/multi-agent-orchestration/patterns/introduction.md",
+          "ai/ai-for-security/agent/multi-agent-orchestration/patterns/swarm.md",
+          "ai/ai-for-security/agent/tool-use/introduction.md",
+          "ai/ai-for-security/introduction.md"
+        ],
+        "placeholder_stub": [
+          "ai/security-for-ai/introduction.md",
+          "blockchain/ethereum/reverse.md",
+          "blockchain/introduction.md",
+          "crypto/asymmetric/rsa/rsa_pkcs_attack.md",
+          "crypto/streamcipher/special/rc4.md",
+          "pwn/linux/user-mode/heap/mallocng/readme.md",
+          "reverse/platform/windows/anti-debug/thread_local_storage.md"
+        ],
+        "meta_page": [
+          "contribute/basic-contribute-approach.md",
+          "contribute/before-contributing.md",
+          "contribute/documentation-requirement.md",
+          "contribute/translation.md",
+          "discussion.md",
+          "index.md",
+          "usage.md"
+        ]
+      },
+      "not_checked_out": {
+        "docs/zh-tw": "translation duplicates excluded from sparse checkout (~360 md / ~75 MB)",
+        "docs/en": "12 md checked out for reference, not ingested (stale/incomplete translation)",
+        "images": "~121 MB image assets excluded from sparse checkout"
+      },
+      "model_selection": {
+        "pwn": {
+          "quota": 32,
+          "available": 120,
+          "selected": 32,
+          "subgroups": 10
+        },
+        "crypto": {
+          "quota": 20,
+          "available": 60,
+          "selected": 20,
+          "subgroups": 36
+        },
+        "reverse": {
+          "quota": 14,
+          "available": 36,
+          "selected": 14,
+          "subgroups": 13
+        },
+        "executable": {
+          "quota": 8,
+          "available": 16,
+          "selected": 8,
+          "subgroups": 8
+        },
+        "assembly": {
+          "quota": 3,
+          "available": 3,
+          "selected": 3,
+          "subgroups": 3
+        },
+        "misc": {
+          "quota": 6,
+          "available": 9,
+          "selected": 6,
+          "subgroups": 9
+        },
+        "misc-forensics": {
+          "quota": 10,
+          "available": 18,
+          "selected": 10,
+          "subgroups": 11
+        },
+        "misc-osint": {
+          "quota": 1,
+          "available": 1,
+          "selected": 1,
+          "subgroups": 1
+        },
+        "web": {
+          "quota": 6,
+          "available": 6,
+          "selected": 6,
+          "subgroups": 6
+        },
+        "ai": {
+          "quota": 5,
+          "available": 5,
+          "selected": 5,
+          "subgroups": 2
+        },
+        "blockchain": {
+          "quota": 10,
+          "available": 20,
+          "selected": 10,
+          "subgroups": 10
+        },
+        "android": {
+          "quota": 7,
+          "available": 14,
+          "selected": 7,
+          "subgroups": 8
+        },
+        "ics": {
+          "quota": 2,
+          "available": 4,
+          "selected": 2,
+          "subgroups": 4
+        },
+        "introduction": {
+          "quota": 2,
+          "available": 6,
+          "selected": 2,
+          "subgroups": 6
+        }
+      },
+      "model_selected_total": 126
+    },
+    "ctf_skills": {
+      "repo": "ljagiello/ctf-skills",
+      "branch": "main",
+      "commit": "2454bf231ce42316a78aa31d6f677519ffc8aad1",
+      "license": "MIT",
+      "content_md_ingested": 183,
+      "skill_md_ingested": 12,
+      "references_ingested": 171,
+      "pwnable_tw_writeups_ingested": 44,
+      "scripts_ingested": 11,
+      "scripts_ingested_paths": [
+        "ctf-pwn/scripts/fmtstr_payload_suite.py",
+        "ctf-pwn/scripts/ret2libc_two_stage.py",
+        "ctf-pwn/scripts/seccomp_orw_generator.py",
+        "ctf-pwn/scripts/shellcraft_asm.py",
+        "ctf-pwn/scripts/srop_execve.py",
+        "ctf-web/scripts/async_fuzz.py",
+        "ctf-similar-search/search.py",
+        "ctf-similar-search/search.sh",
+        "scripts/install_ctf_tools.sh",
+        "scripts/skill_security_auditor.py",
+        "scripts/verify_crypto_examples.py"
+      ],
+      "scripts_missing": [],
+      "skipped": [
+        "README.md (repository overview; not a knowledge entry)",
+        ".opencode/agents/*.md (agent prompts; not CTF reference content)",
+        "evals/** (fixtures and test harness)",
+        "tests/**",
+        "scripts/generate_catalog.py (repository site-generation tooling)",
+        "CONTRIBUTING.md / SECURITY.md / CODE_OF_CONDUCT.md (not checked out in sparse cache)"
+      ],
+      "model_selection": {
+        "ctf-pwn": {
+          "quota": 16,
+          "available_md": 66,
+          "skill_md": 1,
+          "selected": 16,
+          "refs_available_excluding_pwnable_tw": 21
+        },
+        "ctf-web": {
+          "quota": 14,
+          "available_md": 24,
+          "skill_md": 1,
+          "selected": 14,
+          "refs_available_excluding_pwnable_tw": 23
+        },
+        "ctf-reverse": {
+          "quota": 13,
+          "available_md": 23,
+          "skill_md": 1,
+          "selected": 13,
+          "refs_available_excluding_pwnable_tw": 22
+        },
+        "ctf-crypto": {
+          "quota": 12,
+          "available_md": 21,
+          "skill_md": 1,
+          "selected": 12,
+          "refs_available_excluding_pwnable_tw": 20
+        },
+        "ctf-forensics": {
+          "quota": 10,
+          "available_md": 16,
+          "skill_md": 1,
+          "selected": 10,
+          "refs_available_excluding_pwnable_tw": 15
+        },
+        "ctf-misc": {
+          "quota": 9,
+          "available_md": 15,
+          "skill_md": 1,
+          "selected": 9,
+          "refs_available_excluding_pwnable_tw": 14
+        },
+        "ctf-malware": {
+          "quota": 4,
+          "available_md": 5,
+          "skill_md": 1,
+          "selected": 4,
+          "refs_available_excluding_pwnable_tw": 4
+        },
+        "ctf-osint": {
+          "quota": 4,
+          "available_md": 5,
+          "skill_md": 1,
+          "selected": 4,
+          "refs_available_excluding_pwnable_tw": 4
+        },
+        "ctf-ai-ml": {
+          "quota": 4,
+          "available_md": 4,
+          "skill_md": 1,
+          "selected": 4,
+          "refs_available_excluding_pwnable_tw": 3
+        },
+        "ctf-similar-search": {
+          "quota": 1,
+          "available_md": 1,
+          "skill_md": 1,
+          "selected": 1,
+          "refs_available_excluding_pwnable_tw": 0
+        },
+        "ctf-writeup": {
+          "quota": 1,
+          "available_md": 1,
+          "skill_md": 1,
+          "selected": 1,
+          "refs_available_excluding_pwnable_tw": 0
+        },
+        "solve-challenge": {
+          "quota": 2,
+          "available_md": 2,
+          "skill_md": 1,
+          "selected": 2,
+          "refs_available_excluding_pwnable_tw": 1
+        }
+      },
+      "model_selected_total": 90
+    },
+    "model_targets": {
+      "total": 216,
+      "by_repo": {
+        "ctf-wiki": 126,
+        "ctf-skills": 90
+      },
+      "map_reduce": 10,
+      "used_in_kb": 216,
+      "fallbacks": 0,
+      "fallback_missing_checkpoint": 0,
+      "fallback_failed": 0,
+      "by_group": {
+        "skills:ctf-ai-ml": 4,
+        "skills:ctf-crypto": 12,
+        "skills:ctf-forensics": 10,
+        "skills:ctf-malware": 4,
+        "skills:ctf-misc": 9,
+        "skills:ctf-osint": 4,
+        "skills:ctf-pwn": 16,
+        "skills:ctf-reverse": 13,
+        "skills:ctf-similar-search": 1,
+        "skills:ctf-web": 14,
+        "skills:ctf-writeup": 1,
+        "skills:solve-challenge": 2,
+        "wiki:ai": 5,
+        "wiki:android": 7,
+        "wiki:assembly": 3,
+        "wiki:blockchain": 10,
+        "wiki:crypto": 20,
+        "wiki:executable": 8,
+        "wiki:ics": 2,
+        "wiki:introduction": 2,
+        "wiki:misc": 6,
+        "wiki:misc-forensics": 10,
+        "wiki:misc-osint": 1,
+        "wiki:pwn": 32,
+        "wiki:reverse": 14,
+        "wiki:web": 6
+      }
+    },
+    "entry_status_counts": {
+      "model": 216,
+      "script_only": 296
+    },
+    "model_mode_used": {
+      "map_reduce": 10,
+      "digest": 206
+    }
   },
-  "2026-ICSC-ICS-Champ": {
-   "entries": 10,
-   "note": "10 meaningful of 18; 2 one-line/empty in blog; 6 no public WP"
+  "model_enrichment": {
+    "selected_total": 216,
+    "cached_ok_at_start": 100,
+    "cached_failed_at_start": 0,
+    "processed_now": 116,
+    "newly_ok": 116,
+    "newly_failed": 0,
+    "chunks_cached": 0,
+    "chunks_ok": 0,
+    "chunks_failed": 0,
+    "prompt_tokens": 191498,
+    "completion_tokens": 47191,
+    "reasoning_tokens": 0,
+    "attempts_sum": 121,
+    "finished_at": "2026-12-20T05:20:51Z",
+    "duration_s": 555.82,
+    "checkpoint_corrupt_lines_recovered": 0,
+    "checkpoint_entries_ok_total": 216,
+    "checkpoint_entries_failed_total": 0,
+    "checkpoint_chunks_ok_total": 30,
+    "checkpoint_chunks_failed_total": 0,
+    "model": "qwen4-35b-a3b-gsq-rco-iq3_xxs",
+    "base_url": "http://127.0.0.1:8080/v1",
+    "prompt_version": "kb-enrich-v1",
+    "enhance_version": "local-qwen4-v1",
+    "workers": 3,
+    "failures": []
   },
-  "2026-Zeekr-Cybersecurity-Quals": {
-   "entries": 12,
-   "note": "official challenges covered incl PnC; 2 env challenges have no WP; repo also has methodology entries"
+  "category_overviews": {
+    "pwn": {
+      "overview": "Pwn类题目以Linux x86/x86-64 ELF二进制为主要载体，涵盖用户态栈溢出、格式化字符串、堆利用（ptmalloc2/tcache）、ROP链构造及内核提权等方向。核心方法包括地址泄露、GOT/hook劫持、seccomp绕过ORW读flag，以及QEMU虚拟化设备模拟场景下的漏洞利用。常见检索线索为checksec保护状态、glibc版本标识与pwntools exploit脚本模式。",
+      "key_topics": [
+        "ptmalloc2/tcache poisoning 堆投毒",
+        "ROP chain & ret2csu/__libc_csu_init gadget",
+        "Format string %n GOT hijack 格式化字符串劫持",
+        "seccomp sandbox escape ORW (open-read-write)",
+        "Linux kernel exploitation: KASLR/KPTI/SMEP bypa…",
+        "UAF (Use-After-Free) & page-level buddy system…",
+        "Stack overflow / stack pivot 栈迁移",
+        "QEMU device emulation MMIO/PMIO VM-exit",
+        "io_uring SQE injection UAF",
+        "FSOP (FILE structure oriented programming) & __…"
+      ],
+      "common_material_traits": [
+        "32位或64位ELF可执行文件（\\x7fELF magic），通常附带checksec输出显示NX/PIE/RELRO/CANARY保护状态",
+        "指定glibc版本（如libc-2.23、libc-2.29）及对应.so共享库文件，用于LibcSearcher或偏移计算",
+        ".ko内核模块文件或vmlinux ELF带DWARF调试符号，配合initramfs.cpio.gz构建内核利用环境",
+        "pwntools exploit脚本模式：fmtstr_payload、ROP chain构造、seccomp白名单ORW payload等特征字符串",
+        "QEMU磁盘映像（.qcow2/.iso）或KVM_EXIT_IO/MMIO相关设备模拟场景附件",
+        "GDB调试输出含__libc_csu_init gadget地址、arena/fastbin/unsorted bin堆布局信息",
+        "seccomp BPF过滤器规则（白名单syscall列表），禁用execve/open等关键调用"
+      ],
+      "entry_count": 191,
+      "generated_by": "local-qwen4",
+      "sample_entry_ids": [
+        "ctfskill:ctf-pwn/advanced-exploits-4.md",
+        "ctfwiki:pwn/browser/chrome/js-engine/mutable-heap-numbers",
+        "ctfwiki:pwn/linux/kernel-mode/exploitation/heap/buddy/page-uaf",
+        "ctfwiki:pwn/virtualization/qemu/basic-knowledge/dev",
+        "ctfwiki:pwn/linux/user-mode/heap/ptmalloc2/implementation/malloc",
+        "ctfwiki:pwn/linux/user-mode/fmtstr/fmtstr-example",
+        "ctfwiki:pwn/virtualization/basic-knowledge/basic-knowledge",
+        "ctfskill:ctf-pwn/kernel-bypass.md",
+        "ctfwiki:pwn/linux/user-mode/stackoverflow/x86/medium-rop",
+        "ctfwiki:pwn/sandbox/seccomp/c-sandbox-escape",
+        "ctfskill:ctf-pwn/format-string.md",
+        "ctfskill:ctf-pwn/advanced-exploits-2.md"
+      ]
+    },
+    "web": {
+      "overview": "Web安全类CTF题目围绕HTTP请求/响应交互展开，常见材料包括网页源码、PHP/Python/Node.js后端代码片段、浏览器交互场景及流量抓包数据。核心方法涵盖SQL注入、SSTI模板注入、XSS客户端攻击、SSRF服务端请求伪造、路径穿越、反序列化、认证绕过及WAF过滤绕过等，常借助Burp Suite、sqlmap、ffuf等工具进行探测与利用。",
+      "key_topics": [
+        "SQL Injection (UNION/盲注/WAF bypass)",
+        "SSTI Server-Side Template Injection (Jinja2/Pon…",
+        "XSS & DOM Clobbering & AngularJS sandbox escape",
+        "SSRF (Gopher协议/DNS rebinding/OOB回调)",
+        "CSRF Cross-Site Request Forgery",
+        "NoSQL/MongoDB Injection ($where/$regex盲注)",
+        "PHP Type Juggling & Deserialization (pickle/PHP…",
+        "CRLF Injection & HTTP Header注入",
+        "Path Traversal / LFI 与 basename绕过",
+        "Auth Bypass (Cookie篡改/JWT爆破/弱哈希截断)"
+      ],
+      "common_material_traits": [
+        "preg_replace单次过滤可绕过的嵌套payload模式（如ununionion）及SQLi关键词碎片拼接",
+        "UNION SELECT + information_schema/sqlite_master schema枚举查询特征",
+        "模板注入探测载荷如 {{7*7}}、{% include '/flag.txt' %}、<%= 7*7 %> 返回49",
+        "MongoDB正则盲注测试串 a^/)||true&&(/a 及 $gt/$regex 二分探测",
+        "Cookie字段 role=admin / isAdmin=true 篡改及 .slice()/.substring() 截断哈希校验代码片段",
+        "Burp Suite proxy history、Collaborator OOB回调域名及ffuf FUZZ占位符扫描特征",
+        "ng-app/ng-controller AngularJS指令引用及{{ }}表达式绑定反射用户输入",
+        "password[]=数组参数触发PHP hash_hmac/strcmp返回NULL的类型混淆特征"
+      ],
+      "entry_count": 30,
+      "generated_by": "local-qwen4",
+      "sample_entry_ids": [
+        "ctfskill:ctf-web/server-side-exec-2.md",
+        "ctfskill:ctf-web/server-side-advanced-4.md",
+        "ctfwiki:web/csrf",
+        "ctfskill:ctf-web/server-side.md",
+        "ctfskill:ctf-web/tools-mcp.md",
+        "ctfskill:ctf-web/server-side-exec.md",
+        "ctfskill:ctf-web/client-side-advanced.md",
+        "ctfskill:ctf-web/SKILL.md",
+        "ctfskill:ctf-web/auth-and-access.md",
+        "ctfskill:ctf-web/sql-injection.md",
+        "ctfskill:ctf-web/field-notes.md",
+        "ctfskill:ctf-web/client-side.md"
+      ]
+    },
+    "reverse": {
+      "overview": "逆向工程类题目要求分析二进制程序（PE/ELF）或平台特定产物（APK、.NET、WASM等），通过静态反汇编与动态调试还原程序逻辑、提取flag。核心技术涵盖文件格式解析、反调试绕过、加壳脱壳、符号执行自动化及多架构指令集理解，常用工具包括IDA Pro、Ghidra、GDB、angr和Frida。",
+      "key_topics": [
+        "PE/ELF 文件结构解析 (MZ/\\x7fELF, Section Header)",
+        "反调试绕过 (IsDebuggerPresent, ptrace, PEB, NtGlobal…",
+        "自修改代码 SMC 还原 (mprotect + XOR decrypt)",
+        "符号执行与自动化分析 (angr, SimState, claripy)",
+        "导入表/重定位机制 (IAT, INT, PLT/GOT, _dl_runtime_resol…",
+        "多平台逆向 (Android JNI/Frida, .NET dnSpy, HarmonyOS…",
+        "加壳与脱壳 (unpack, OEP 定位, Pyarmor 脱壳)",
+        "RISC-V / 非x86架构汇编分析",
+        "动态插桩与 Hook (Frida, LD_PRELOAD, Unicorn emulatio…"
+      ],
+      "common_material_traits": [
+        "MZ (4D 5A) 开头的 Windows PE 可执行文件或 \\x7fELF magic 开头的 Linux ELF 二进制",
+        "stripped .so 中 JNI_OnLoad 导出符号及 RegisterNatives JNINativeMethod 结构数组",
+        "IDA/Ghidra 反汇编输出显示 int 3 / Trap to Debugger 或 dw/dq 原始数据而非正常指令（SMC/反调试特征）",
+        "angr.Project 加载日志含 base address 0x400000 及 claripy.BVS 约束求解输出",
+        "Python .pyc 字节码文件或 pyarmor_runtime.so 伴生共享库",
+        ".hap ZIP 包内嵌 modules.abc 字节码或 classes.dex XOR-patched 运行时补丁",
+        "ELF header e_machine=0xF3 (RISC-V) 或非标准架构标识"
+      ],
+      "entry_count": 78,
+      "generated_by": "local-qwen4",
+      "sample_entry_ids": [
+        "ctfskill:ctf-reverse/languages-platforms.md",
+        "ctfwiki:executable/pe/pe-excutable",
+        "ctfskill:ctf-reverse/languages.md",
+        "ctfwiki:executable/elf/linking/symbol-resolve",
+        "ctfwiki:executable/pe/pe-import-table",
+        "ctfwiki:reverse/obfuscate/smc",
+        "ctfwiki:reverse/tools/simulate-execution/angr",
+        "ctfskill:ctf-reverse/anti-analysis.md",
+        "ctfwiki:reverse/platform/windows/anti-debug/example",
+        "ctfwiki:assembly/risc-v/readme",
+        "ctfskill:ctf-reverse/tools.md",
+        "ctfwiki:executable/elf/structure/basic-info"
+      ]
+    },
+    "crypto": {
+      "overview": "CTF密码学题目涵盖古典密码、对称/非对称加密、哈希函数及流密码等方向，核心攻击技术包括RSA变体攻击（共模/Wiener/Coppersmith）、格基约简（LLL/BKZ）、ECC缺陷利用（Pohlig-Hellman/无效曲线/nonce重用）以及Padding Oracle等协议级攻击。常见材料为Python/SageMath脚本、密钥文件与加密密文，解题依赖数论工具库与自动化攻击框架。",
+      "key_topics": [
+        "RSA攻击（共模/Wiener/Boneh-Durfee/Coppersmith）",
+        "格基约简 LLL/BKZ 与 LWE/HNP 攻击",
+        "ECC攻击：Pohlig-Hellman/Smart异常曲线/无效曲线/ECDSA nonce…",
+        "Padding Oracle Attack（AES-CBC/PKCS7）",
+        "哈希长度扩展攻击 Merkle-Damgård/hashpump",
+        "LFSR流密码 Berlekamp-Massey 与 RC4偏差区分",
+        "ElGamal离散对数加密与解密",
+        "古典多表代换密码（Vigenere/Playfair/Hill）",
+        "Merkle-Hellman背包密码与子集和分治",
+        "HMAC-CRC线性攻击与压缩预言机CRIME"
+      ],
+      "common_material_traits": [
+        ".sage SageMath脚本文件，含Matrix(ZZ,...)格基矩阵构建或small_roots调用",
+        "RSA公钥三元组(n, e, d)及.pem/.pub密钥文件，常伴随RsaCtfTool.py输出",
+        "ECDSA签名文件中r值重复（nonce重用特征）或曲线阶等于域特征p（异常曲线）",
+        "AES-CBC密文附件配合服务端unpad错误反馈差异，PKCS7填充验证失败报错",
+        "hash(key+s)已知值与Merkle-Damgård padding结构，hashpump工具输出含new_signature和padding字节",
+        "LFSR keystream位序列或tap多项式，flag.txt.encrypted二进制加密文件及连续字节异或密文",
+        "5×5棋盘密码矩阵/Playfair square密钥表格，密文仅含少量字符暗示编码方式",
+        "ElGamal密文对(y1, y2)输出格式与g^r mod p加密公式脚本"
+      ],
+      "entry_count": 82,
+      "generated_by": "local-qwen4",
+      "sample_entry_ids": [
+        "ctfskill:ctf-crypto/rsa-attacks.md",
+        "ctfwiki:crypto/asymmetric/rsa/rsa_coppersmith_attack",
+        "ctfwiki:crypto/streamcipher/prng/problem",
+        "ctfwiki:crypto/asymmetric/discrete-log/elgamal",
+        "ctfwiki:crypto/hash/attack",
+        "ctfskill:ctf-crypto/lattice-and-lwe.md",
+        "ctfskill:ctf-crypto/ecc-attacks.md",
+        "ctfskill:ctf-crypto/advanced-math.md",
+        "ctfwiki:crypto/blockcipher/mode/padding-oracle-attack",
+        "ctfwiki:crypto/classical/polyalphabetic",
+        "ctfskill:ctf-crypto/stream-ciphers.md",
+        "ctfskill:ctf-crypto/modern-ciphers-2.md"
+      ]
+    },
+    "misc": {
+      "overview": "CTF Misc（杂项）类题目涵盖隐写取证、编码解码、沙箱逃逸、约束求解及工控安全等多元方向。常见材料包括图片/音频文件、二进制附件、受限Shell环境及网络流量包，核心方法涉及binwalk分析、Z3求解器、Python/Bash Jail绕过与容器逃逸技术。检索线索以文件magic特征、编码模式及特定工具输出为主要标识。",
+      "key_topics": [
+        "Python/Bash Jail Escape (沙箱逃逸)",
+        "Steganography & Forensics (隐写取证)",
+        "Z3 Constraint Solver (约束求解)",
+        "binwalk / file magic analysis (文件结构分析)",
+        "ICS/PLC Protocol Scanning (工控协议扫描)",
+        "Linux Privilege Escalation (提权技术)",
+        "Advanced Encoding Formats (高级编码格式)",
+        "Docker/K8s Container Escape (容器逃逸)",
+        "QR Code & Image Metadata (二维码与图像元数据)",
+        "WASM Patching & PyInstaller Extraction"
+      ],
+      "common_material_traits": [
+        "文件magic特征：PNG IHDR/GIF89a头、Zip archive v2.0+、Zlib compressed data",
+        "binwalk输出显示内嵌文件结构或多格式Polyglot（如PNG+Zip）",
+        "base64编码字符串模式（A-Za-z0-9+/=填充）及hex dump输出",
+        "rbash受限Shell提示符或字符黑名单过滤环境",
+        "工控协议端口特征：102/TCP(S7)、502/TCP(Modbus)、2404/TCP(IEC 104)",
+        "zbarimg QR码解码输出及ImageMagick identify元数据格式",
+        ".wasm/.wat WebAssembly文件或pyinstxtractor提取的PYZ-*.pyz文件",
+        "challenge-state.json含declared_difficulty/tier字段及CTFd API路径特征"
+      ],
+      "entry_count": 46,
+      "generated_by": "local-qwen4",
+      "sample_entry_ids": [
+        "ctfskill:ctf-misc/pyjails.md",
+        "ctfwiki:ics/discover",
+        "ctfskill:ctf-misc/linux-privesc.md",
+        "ctfskill:ctf-misc/games-and-vms-3.md",
+        "ctfskill:solve-challenge/SKILL.md",
+        "ctfwiki:misc/prefix",
+        "ctfskill:ctf-misc/SKILL.md",
+        "ctfskill:ctf-misc/bashjails.md",
+        "ctfskill:solve-challenge/difficulty-routing.md",
+        "ctfwiki:misc/picture/introduction",
+        "ctfskill:ctf-misc/encodings-advanced.md",
+        "ctfskill:ctf-misc/games-and-vms.md"
+      ]
+    },
+    "forensics": {
+      "overview": "取证与隐写类题目以磁盘镜像、内存转储、PCAP流量包、图片/音频文件及日志为主要材料，核心方法涵盖网络流量分析（Wireshark/tshark）、磁盘与内存取证（Volatility3/binwalk）、Windows/Linux日志解析、恶意软件行为监控及多种编码解码与隐写提取技术。检索线索集中在文件格式魔数修复、协议字段提取、注册表/事件日志解析及侧信道信号还原等方向。",
+      "key_topics": [
+        "PCAP流量分析与tcpdump/tshark会话追踪",
+        "Volatility3内存取证与进程注入检测",
+        "USB HID键盘鼠标数据提取（usb.capdata）",
+        "Windows事件日志(.evtx)与注册表SAM/NTUSER.DAT解析",
+        "磁盘镜像恢复与VMDK/VHD隐藏分区提取",
+        "恶意软件脱壳与Shellcode提取（WinDbg/IDA/JADX）",
+        "C2 Beaconing流量识别与加密协议解密（RC4/AES-CBC）",
+        "PCAP文件修复（pcapfix）与损坏格式重建",
+        "硬件信号取证（VGA/HDMI TMDS解码、UART串口提取）",
+        "Linux日志取证与Docker镜像敏感数据恢复"
+      ],
+      "common_material_traits": [
+        ".pcap/.pcapng/.cap文件扩展名，Section Header魔数0xA1B2C3D4，Wireshark提示文件损坏或不完整",
+        ".vmdk/.ova磁盘镜像文件，含FAT/NTFS/EXT分区表特征及目录项首字节e5删除标记",
+        ".evtx事件日志、SAM/SOFTWARE/NTUSER.DAT注册表hive、$MFT与USN Journal元数据文件",
+        "vga.bin原始二进制（5字节采样结构R,G,B,HSync,VSync）或HDMI TMDS 10-bit对齐数据",
+        "usb.capdata字段十六进制击键/鼠标数据，usbmon接口名称及lsusb设备ID输出",
+        "PAGE_EXECUTE_READWRITE内存区域dump、LUKS header魔数'LUKS\\x01\\x00'、aeskeyfind候选密钥输出",
+        "strace/ltrace系统调用跟踪日志、tcpdump ASCII包转储含reverse shell特征字符串",
+        ".xlsm/.docm文件中VBA宏Cells(i,j).Value编码模式及olevba提取输出"
+      ],
+      "entry_count": 36,
+      "generated_by": "local-qwen4",
+      "sample_entry_ids": [
+        "ctfskill:ctf-malware/scripts-and-obfuscation.md",
+        "ctfskill:ctf-malware/tools-mcp.md",
+        "ctfskill:ctf-forensics/linux-forensics.md",
+        "ctfskill:ctf-forensics/disk-and-memory.md",
+        "ctfskill:ctf-forensics/network.md",
+        "ctfskill:ctf-forensics/signals-and-hardware.md",
+        "ctfwiki:misc/traffic/fix",
+        "ctfskill:ctf-malware/c2-and-protocols.md",
+        "ctfwiki:misc/traffic/protocols/usb",
+        "ctfwiki:misc/disk-memory/introduction",
+        "ctfskill:ctf-forensics/windows.md",
+        "ctfskill:ctf-forensics/disk-recovery.md"
+      ]
+    },
+    "osint": {
+      "overview": "OSINT 类 CTF 题目要求选手通过公开信息源（搜索引擎、社交媒体、DNS记录、图像元数据、地理定位工具等）收集线索并推导出 flag。核心方法涵盖 Google Dorking、Shodan 扫描、反向图片搜索、EXIF 提取、跨平台用户名追踪及坐标系统转换，材料通常以图片、域名、用户名或社交账号为起点。",
+      "key_topics": [
+        "Google Dorking（高级搜索语法）",
+        "DNS TXT/CNAME/区域传输查询 (dig, axfr)",
+        "Shodan 端口与服务指纹扫描",
+        "EXIF 元数据提取 (exiftool)",
+        "反向图片搜索 (Google Lens, TinEye)",
+        "社交媒体账号追踪 (Twitter/X ID, BlueSky, Tumblr)",
+        "Wayback Machine CDX API 归档检索",
+        "地理定位与坐标转换 (MGRS, What3Words, Plus Codes)",
+        "Unicode 同形字隐写 (homoglyph)",
+        "用户名跨平台枚举 (WhatsMyName, Sherlock)"
+      ],
+      "common_material_traits": [
+        "JPEG/PNG 图片文件内嵌 EXIF 元数据（GPS坐标、设备信息）",
+        "域名或子域名作为起点，需查询 TXT/CNAME/MX 记录获取隐藏字符串",
+        "Twitter/X 用户名或 t.co 短链接，配合 Wayback CDX JSON 归档响应",
+        "MGRS 坐标字符串（如 '4V FH 246 677'）或 What3Words 三词地址格式",
+        "nmap/Shodan banner 输出中异常服务版本或伪造 Banner 指纹",
+        "Unicode 同形字混排文本，表面正常但编码层含隐藏信息",
+        "跨平台相同用户名（Tumblr、BlueSky、Baidu Images）用于关联追踪"
+      ],
+      "entry_count": 5,
+      "generated_by": "local-qwen4",
+      "sample_entry_ids": [
+        "ctfskill:ctf-osint/web-and-dns.md",
+        "ctfskill:ctf-osint/SKILL.md",
+        "ctfskill:ctf-osint/social-media.md",
+        "ctfskill:ctf-osint/geolocation-and-media.md",
+        "ctfskill:ctf-osint/tools-mcp.md"
+      ]
+    },
+    "blockchain": {
+      "overview": "区块链类 CTF 题目以 Ethereum 智能合约安全为核心，附件通常为 Solidity 源码（.sol）、EVM 字节码或 ABI JSON。核心方法涵盖合约漏洞分析（storage 覆盖、delegatecall 滥用、未初始化指针等）、EVM opcode 逆向及通过 web3/Remix/MetaMask 与链上合约交互完成利用。常见工具包括 Mythril、Slither、Echidna 等静态/动态分析器。",
+      "key_topics": [
+        "Solidity 智能合约漏洞（Uninitialized Storage Pointer /…",
+        "EVM Opcodes 逆向与字节码利用（SLOAD/SSTORE/delegatecall/…",
+        "ABI Function Selector 编码与 keccak256 哈希前缀",
+        "Storage Slot 布局与 mapping/动态数组寻址规则",
+        "web3.py / web3.js 合约交互与 Infura RPC 自动化",
+        "静态分析工具链（Mythril / Slither / MythX / Echidna）",
+        "DeFi 场景合约利用（Damn Vulnerable DeFi / Ethernaut）",
+        "公有链共识机制弱点（51% 攻击 / 双花攻击 / PoW-PoS）",
+        "Remix IDE 调试与 MetaMask 签名认证流程"
+      ],
+      "common_material_traits": [
+        ".sol Solidity 智能合约源文件，含 pragma solidity ^0.4.x/0.5.x 版本声明",
+        ".bin / .hex EVM 字节码文件及 opcode 汇编片段（PUSH/SSTORE/CALL/JUMPDEST）",
+        "ABI JSON 编码数据与 4 字节函数选择器十六进制串（如 0x00774360）",
+        "Remix IDE 编译警告输出（Uninitialized Storage Pointer warning）",
+        "Mythril / Slither 静态分析报告及 MythX API key 特征",
+        "web3.eth.sendTransaction 调用代码片段与 Infura RPC URL（含 YOUR-PROJECT-ID 占位符）",
+        "Ethernaut / CaptureTheEther / Damn Vulnerable DeFi 练习平台挑战场景"
+      ],
+      "entry_count": 21,
+      "generated_by": "local-qwen4",
+      "sample_entry_ids": [
+        "ctfwiki:blockchain/ethereum/opcodes",
+        "ctfwiki:blockchain/ethereum/resources",
+        "ctfwiki:blockchain/ethereum/selector-encoding",
+        "ctfwiki:blockchain/challenges",
+        "ctfwiki:blockchain/ethereum/attacks/uninitialized-storage-pointer",
+        "ctfwiki:blockchain/ethereum/basics",
+        "ctfwiki:blockchain/ethereum/storage",
+        "ctfwiki:blockchain/ethereum/introduction",
+        "ctfwiki:blockchain/publicblockchain/introduction",
+        "ctfwiki:blockchain/publicblockchain/weaknesses",
+        "ctfskill:ctf-web/web3.md",
+        "ctfwiki:blockchain/ethereum/attacks/arbitrarywrite"
+      ]
+    },
+    "ai-ml": {
+      "overview": "AI/ML 安全类 CTF 题目围绕两大方向展开：利用 AI 工具解题（AI for Security）和攻击 AI 系统本身（Security for AI）。常见材料包括 PyTorch/safetensors 模型权重文件、LLM API 交互端点及对抗样本数据集。核心技术涵盖对抗攻击（FGSM/PGD/C&W）、模型逆向与权重扰动、提示注入与越狱，以及 Agent Loop 自动解题范式。",
+      "key_topics": [
+        "Adversarial Attack (FGSM/PGD/C&W)",
+        "Prompt Injection & Jailbreak (DAN/角色扮演)",
+        "Agent Loop (ReAct/Naive Agent Loop)",
+        "Model Inversion & Weight Perturbation",
+        "LoRA Adapter Merge & Extraction",
+        "Data Poisoning & Backdoor Detection",
+        "Token Smuggling & Context Window Manipulation",
+        "Multi-Agent Orchestration & Knowledge Sharing",
+        "LLM Tool Use Exploitation",
+        "Model Extraction & Membership Inference"
+      ],
+      "common_material_traits": [
+        "PyTorch 模型文件：model.pt / model.pth / pytorch_model.bin，需 torch.load(map_location='cpu') 加载",
+        "safetensors 权重文件：model.safetensors / adapter_model.safetensors，使用 safe_open 读取张量",
+        "MNIST 数据集文件（.npy / .idx 格式）配合图像分类器模型",
+        "LLM API 交互端点（/api/chat），含 system prompt 提取与 HTTP 请求交互",
+        "ReAct 三段式输出结构：Thought → Action → Observation 日志格式",
+        "state_dict 权重差分脚本（.py）及 LoRA 低秩矩阵 B@A 分解文件",
+        "foolbox / torch.atanh / K.gradients 等对抗攻击库代码片段",
+        "含零宽 Unicode 字符或 Base64 编码的隐藏 payload 文档"
+      ],
+      "entry_count": 9,
+      "generated_by": "local-qwen4",
+      "sample_entry_ids": [
+        "ctfwiki:ai/ai-for-security/agent/agent-loop/patterns/react",
+        "ctfwiki:ai/ai-for-security/agent/agent-loop/intro",
+        "ctfskill:ctf-ai-ml/SKILL.md",
+        "ctfwiki:ai/ai-for-security/agent/introduction",
+        "ctfskill:ctf-ai-ml/model-attacks.md",
+        "ctfskill:ctf-ai-ml/llm-attacks.md",
+        "ctfskill:ctf-ai-ml/adversarial-ml.md",
+        "ctfwiki:ai/ai-for-security/agent/multi-agent-orchestration/knowledge-sharing/introduction",
+        "ctfwiki:ai/introduction"
+      ]
+    },
+    "android": {
+      "overview": "Android逆向类题目以APK文件为核心材料，涵盖Java层（DEX/Smali反编译）与Native层（SO库ELF分析）两大方向。核心技术包括jadx静态反编译、IDA Pro动态调试、smali汇编修改、JNI调用链分析及加密算法还原，常结合AES/Base64等密码学手段定位flag。",
+      "key_topics": [
+        "APK反编译与jadx静态分析",
+        "Smali语法与smali2dex汇编/反汇编",
+        "DEX文件格式与Dalvik字节码",
+        "SO文件ELF分析与IDA Pro逆向",
+        "JNI调用链与System.loadLibrary加载机制",
+        "ptrace动态调试与android_server注入",
+        "AES-CBC/PKCS5Padding加密还原",
+        "AndroidManifest.xml组件与权限分析",
+        "自定义Base64变种解码",
+        "关键代码定位（字符串/敏感API/Hook）"
+      ],
+      "common_material_traits": [
+        "APK文件（ZIP格式），内含classes.dex、AndroidManifest.xml、resources.arsc及libs/目录下SO文件",
+        "Smali源码特征：.class public L开头声明、.super继承Activity、invoke-direct等Dalvik指令",
+        "IDA Pro反编译伪代码中出现JNI函数名如Java_com_xxx_check、check函数逻辑",
+        "加密相关字符串片段：AES/CBC/PKCS5Padding、SecretKeySpec、自定义Base64字符表",
+        "动态调试指纹：android_server可执行文件、端口23946监听、/status中TracerPid字段",
+        "DEX/ODEX文件magic为'dex\\n035\\0'或'dex\\n039\\0'，存放于/data/dalvik-cache目录"
+      ],
+      "entry_count": 14,
+      "generated_by": "local-qwen4",
+      "sample_entry_ids": [
+        "ctfwiki:android/basic_operating_mechanism/native_layer/so",
+        "ctfwiki:android/basic_develop/basic_develop",
+        "ctfwiki:android/basic_operating_mechanism/java_layer/smali/smali",
+        "ctfwiki:android/basic_reverse/static/java-example",
+        "ctfwiki:android/basic_reverse/dynamic/ida_native_debug",
+        "ctfwiki:android/basic_reverse/android_code_location",
+        "ctfwiki:android/basic_reverse/overview",
+        "ctfwiki:android/basic_reverse/static/complex-example",
+        "ctfwiki:android/basic_operating_mechanism/java_layer/dex/dex",
+        "ctfwiki:android/basic_reverse/dynamic/dynamic_debug",
+        "ctfwiki:android/basic_operating_mechanism/java_layer/dex/odex",
+        "ctfwiki:android/basic_reverse/static/so-example"
+      ]
+    }
   },
-  "2026-qwbhy-iov-security": {
-   "entries": 11,
-   "note": "11/20 in notes archive; 9 no public WP"
+  "eval_queries": {
+    "present": true,
+    "file": "eval_queries.jsonl",
+    "total": 160,
+    "corrupt_lines": 0,
+    "by_split": {
+      "dev": 128,
+      "test": 32
+    },
+    "by_language": {
+      "en": 80,
+      "zh": 80
+    },
+    "by_category": {
+      "ai-ml": 8,
+      "android": 8,
+      "blockchain": 10,
+      "crypto": 22,
+      "forensics": 12,
+      "misc": 14,
+      "osint": 8,
+      "pwn": 44,
+      "reverse": 22,
+      "web": 12
+    },
+    "by_generated_by": {
+      "local-qwen4": 160
+    },
+    "unique_target_kb_ids": 80,
+    "missing_target_kb_ids": 0,
+    "missing_target_samples": [],
+    "title_leak_warning_count": 9
+  },
+  "paths": {
+    "sources_lock": "sources_lock.json",
+    "eval_queries": "eval_queries.jsonl",
+    "existing_legacy_kb_untouched": "data/knowledge.jsonl"
+  },
+  "by_namespace": {
+    "ctfskill": 194,
+    "ctfwiki": 318,
+    "cve": 1122,
+    "tech": 190,
+    "wp": 300
+  },
+  "cve_by_year": {
+    "2014": 1,
+    "2016": 1,
+    "2017": 4,
+    "2018": 1,
+    "2019": 2,
+    "2020": 107,
+    "2021": 171,
+    "2022": 214,
+    "2023": 196,
+    "2024": 217,
+    "2025": 88,
+    "2026": 120
+  },
+  "cve_by_component": {
+    "chrome": 578,
+    "firefox": 107,
+    "webkit": 61,
+    "gitlab": 60,
+    "linux-kernel": 55,
+    "redis": 31,
+    "media": 27,
+    "k8s": 24,
+    "wordpress-plugin": 19,
+    "apache": 18,
+    "edge": 17,
+    "confluence": 14,
+    "nginx": 12,
+    "openssl": 11,
+    "spring": 8,
+    "log4j": 7,
+    "tomcat": 5,
+    "cups": 5,
+    "mongodb": 4,
+    "dbus": 4,
+    "jira": 4,
+    "gitea": 4,
+    "openssh": 3,
+    "mysql": 3,
+    "solr": 3,
+    "glibc": 3,
+    "exim": 3,
+    "silabs": 3,
+    "dns": 3,
+    "postgresql": 3,
+    "sudo": 2,
+    "jenkins": 2,
+    "systemd": 2,
+    "modbus": 2,
+    "java-middleware": 2,
+    "polkit": 1,
+    "chrome-extension": 1,
+    "haproxy": 1,
+    "undertow": 1,
+    "libxml2": 1,
+    "jboss": 1,
+    "github": 1,
+    "zlib": 1,
+    "zoom": 1,
+    "siemens": 1,
+    "airflow": 1,
+    "samba": 1,
+    "weblogic": 1
+  },
+  "tech_by_topic": {
+    "general": 139,
+    "ics": 19,
+    "iov": 32
+  },
+  "cve_title_uniqueness": {
+    "distinct_titles": 1122,
+    "total": 1122
+  },
+  "wp_dedup": {
+    "qwbs10_entries_before": 118,
+    "qwbs10_entries_after": 38,
+    "removed": 80,
+    "note": "merge by normalized wp_challenge / id name; keeps richest entry and merges keywords, fingerprints, highlights, commands, sources, tags"
+  },
+  "coverage_notes": {
+    "aggregated_by": "2026-12-24 quality round; see Baton-KnowledgeBase-Quality-Evolution-Audit.md"
+  },
+  "cve_affected_backfill": {
+    "before_unspecified": 114,
+    "after_unspecified": 1,
+    "remaining": [
+      "CVE-2020-16884"
+    ],
+    "component_corrected": 13,
+    "source": "CVE AWG + NVD fallback"
+  },
+  "coverage_round2": {
+    "2025-OpenHarmonyCTF": {
+      "entries": 16,
+      "note": "ChaMd5 PDF 18 challenges; 16 extracted, 2 one-line skipped"
+    },
+    "2026-NCO-Quals": {
+      "entries": 14,
+      "note": "delta pwn existing + 13 substantive from ZianTT multi page; 7 one-line skipped; 9 no public WP"
+    },
+    "energyCTF2025": {
+      "entries": 10,
+      "note": "10/10 after adding 这网页怪怪的 LFI entry"
+    },
+    "2026-ICSC-ICS-Champ": {
+      "entries": 10,
+      "note": "10 meaningful of 18; 2 one-line/empty in blog; 6 no public WP"
+    },
+    "2026-Zeekr-Cybersecurity-Quals": {
+      "entries": 12,
+      "note": "official challenges covered incl PnC; 2 env challenges have no WP; repo also has methodology entries"
+    },
+    "2026-qwbhy-iov-security": {
+      "entries": 11,
+      "note": "11/20 in notes archive; 9 no public WP"
+    }
+  },
+  "wp_by_year": {
+    "2023": 5,
+    "2024": 14,
+    "2025": 111,
+    "2026": 116,
+    "CCB2": 6,
+    "GuJi": 1,
+    "HKCE": 36,
+    "NEST": 1,
+    "ener": 10
+  },
+  "v2_fields": {
+    "schema_version_2": 2124,
+    "difficulty": {
+      "medium": 2010,
+      "hard": 114
+    },
+    "review_status": {
+      "legacy": 2066,
+      "draft": 31,
+      "reviewed": 27
+    },
+    "tech_kind": {
+      "tool": 11,
+      "guide": 18,
+      "dataset": 1,
+      "article": 1,
+      "standard": 9,
+      "paper": 6,
+      "writeup": 5,
+      "technique": 94,
+      "gadget": 32,
+      "overview": 2,
+      "trap": 7,
+      "playbook": 4
+    },
+    "trap_cards": 7,
+    "playbook_cards": 4
   }
- }
 }

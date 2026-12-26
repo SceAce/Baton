@@ -47,7 +47,8 @@ test('tools: template parsing and shell escaping', () => {
   assert.equal(renderCommandTemplate('{msg}', { msg: "a'b c" }), `'a'\\''b c'`)
   assert.throws(() => renderCommandTemplate('{msg}', { msg: '' }), /不能为空/)
   assert.throws(() => renderCommandTemplate('{msg}', {}), /缺少必填字段/)
-  assert.throws(() => renderCommandTemplate('{msg}', { msg: 1 }), /必须是非空字符串/)
+  assert.equal(renderCommandTemplate('{msg}', { msg: 1 }), "'1'")
+  assert.throws(() => renderCommandTemplate('{msg}', { msg: { nested: true } }), /必须是字符串/)
 })
 
 test('tools: config validation rejects remote/ssh and supports defaults', () => {
@@ -141,11 +142,16 @@ test('tools: execute local CLI with clean env, output capture and non-zero exit'
     assert.equal(echo.stdout, "hello 'world'\n")
     assert.equal(echo.stderr, '')
     assert.equal(echo.truncated, false)
+    // Numeric/boolean parameters are stringified (e.g. strings min_len=5).
+    const numeric = await executeLocalCliTool(manager, 'echoer', { msg: 5 }, { cwd: dir })
+    assert.equal(numeric.ok, true)
+    assert.equal(numeric.stdout, '5\n')
 
     const failed = await executeLocalCliTool(manager, 'failer', {}, { cwd: dir })
     assert.equal(failed.ok, false)
     assert.equal(failed.exit_code, 3)
     assert.ok(failed.error?.includes('退出码 3'))
+    assert.ok(failed.hints?.some(hint => hint.includes('退出码不等于')), 'non-zero exit should suggest checking partial output')
 
     process.env.BATON_TEST_SECRET = 'should-not-leak'
     try {
@@ -154,6 +160,7 @@ test('tools: execute local CLI with clean env, output capture and non-zero exit'
       assert.equal(env.stdout.includes('BATON_TEST_SECRET'), false)
       assert.ok(env.stdout.includes(`HOME=${dir}`))
       assert.ok(env.stdout.includes('LANG=C.UTF-8'))
+      assert.ok(env.stdout.includes('TERM=xterm'))
     } finally {
       delete process.env.BATON_TEST_SECRET
     }
@@ -176,6 +183,22 @@ test('tools: execute local CLI with clean env, output capture and non-zero exit'
     assert.equal(truncated.ok, true)
     assert.equal(truncated.truncated, true)
     assert.ok(truncated.stdout.length <= 10)
+    assert.ok(truncated.hints?.some(hint => hint.includes('被截断')), 'truncation should surface a hint')
+
+    // Web scanners that return nothing get the soft-404 / binary-response reminder.
+    layer.cli_tools.webscan = {
+      ...localLayer().cli_tools.echoer,
+      title: 'Web scan',
+      description: 'Web scanner that prints nothing',
+      path: '/bin/true',
+      args_template: '',
+      tags: ['web', 'scanner'],
+    }
+    const scanManager = ToolManager.fromLayer(layer)
+    const scan = await executeLocalCliTool(scanManager, 'webscan', {}, { cwd: dir })
+    assert.equal(scan.ok, true)
+    assert.ok(scan.hints?.some(hint => hint.includes('软 404')))
+    assert.ok(scan.hints?.some(hint => hint.includes('二进制')))
 
     // Invalid working directory resolves to a structured error (no rejection).
     const badCwd = await executeLocalCliTool(manager, 'echoer', { msg: 'x' }, {

@@ -17,7 +17,9 @@ import { createHash } from 'node:crypto'
 import type { FingerprintCandidate, FingerprintResult } from '../types.ts'
 
 export const DEFAULT_AUTO_INTERVAL_MS = 30_000
-export const DEFAULT_PEEK_TIMEOUT_MS = 1_500
+// Local-model queries on CPU take ~2-2.6s; 1.5s made every fresh peek stale.
+// 4s keeps the cache useful while still bounding the synchronous fallback.
+export const DEFAULT_PEEK_TIMEOUT_MS = 4_000
 /** Must fit goal + two observations + hypothesis without silently dropping the newest evidence. */
 export const DEFAULT_DIGEST_MAX_CHARS = 800
 export const DIGEST_GOAL_MAX_CHARS = 120

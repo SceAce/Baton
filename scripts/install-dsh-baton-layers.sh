@@ -6,7 +6,7 @@
 #   ./scripts/install-dsh-baton-layers.sh --check-only --profile web
 #
 # It installs the plugin into a DSH profile, prepares $DSH_HOME/config/baton-layers,
-# fetches the model if missing (private GitHub release), starts the local
+# fetches the model if missing (public GitHub release; gh or curl), starts the local
 # embedding service, auto-detects local CLI tools, and validates the layers.
 # It never overwrites an existing config.toml/tools.toml unless --force-config.
 set -Eeuo pipefail
@@ -17,9 +17,9 @@ CONFIG_TEMPLATE="$PLUGIN_DIR/examples/config/config.local-model.toml"
 TOOLS_CATALOG="$ROOT_DIR/scripts/install/tools_catalog.json"
 TOOLS_HELPER="$ROOT_DIR/scripts/install/configure_tools.py"
 REPO_SLUG="${BATON_REPO_SLUG:-SceAce/Baton}"
-RELEASE_TAG="${BATON_RELEASE_TAG:-v0.2.0-dsh-layers-kb2069}"
+RELEASE_TAG="${BATON_RELEASE_TAG:-v0.2.1-dsh-layers-kb2124}"
 MODEL_RELEASE_TAG="${BATON_MODEL_RELEASE_TAG:-v0.1.0-state-v2-kb-v2}"
-KB_ASSET="${BATON_KB_ASSET:-baton-knowledge-data-v3.tar.zst}"
+KB_ASSET="${BATON_KB_ASSET:-baton-knowledge-data-v4.tar.zst}"
 MODEL_ASSET="${BATON_MODEL_ASSET:-baton-embedding-0.6b-ctf-model.tar.zst}"
 
 PROFILE="${DSH_PROFILE:-web}"
@@ -34,6 +34,7 @@ SKIP_VENV=0
 SKIP_SERVICE=0
 SKIP_TESTS=0
 FORCE_CONFIG=0
+REFRESH_KB=0
 KB_ARCHIVE="${BATON_KB_ARCHIVE:-}"
 MODEL_ARCHIVE="${BATON_MODEL_ARCHIVE:-}"
 FP_PYTHON="${BATON_FP_PYTHON:-}"
@@ -59,6 +60,7 @@ Options:
   --skip-service           Do not start serve_embeddings.py
   --skip-tests             Do not run plugin unit tests
   --force-config           Overwrite existing config.toml / tools.toml (backup as .bak-<time>)
+  --refresh-kb             Re-download/extract the release KB even if local KB files already exist
   --kb-archive <file>      Use this local KB archive instead of GitHub release download
   --model-archive <file>   Use this local model archive instead of GitHub release download
   --check-only             Only run the post-install validation checks
@@ -80,6 +82,7 @@ while (($#)); do
     --skip-service) SKIP_SERVICE=1; shift ;;
     --skip-tests) SKIP_TESTS=1; shift ;;
     --force-config) FORCE_CONFIG=1; shift ;;
+    --refresh-kb) REFRESH_KB=1; shift ;;
     --kb-archive) KB_ARCHIVE="${2:?}"; shift 2 ;;
     --model-archive) MODEL_ARCHIVE="${2:?}"; shift 2 ;;
     --check-only) CHECK_ONLY=1; shift ;;
@@ -136,11 +139,25 @@ gh_ready() {
 fetch_asset() {
   local tag="$1" asset="$2" dest="$3"
   mkdir -p "$dest"
-  if ! gh_ready; then
-    die "trying to download private GitHub asset '$asset' from $REPO_SLUG, but gh is missing or not authenticated. Install gh + 'gh auth login', or download the asset manually and pass --kb-archive/--model-archive."
-  fi
   log "downloading $asset ($tag) from $REPO_SLUG ..."
-  run gh release download "$tag" -R "$REPO_SLUG" -p "$asset" -D "$dest" --clobber
+  if gh_ready; then
+    run gh release download "$tag" -R "$REPO_SLUG" -p "$asset" -D "$dest" --clobber
+    return 0
+  fi
+  if have curl; then
+    # Public repository: direct release download without requiring gh auth.
+    run curl -fL --retry 3 --retry-delay 2 -o "$dest/$asset" \
+      "https://github.com/${REPO_SLUG}/releases/download/${tag}/${asset}"
+    if have sha256sum; then
+      local sums
+      sums="$(curl -fsSL --max-time 30 "https://github.com/${REPO_SLUG}/releases/download/${tag}/SHA256SUMS" 2>/dev/null || true)"
+      if [[ -n "$sums" ]] && grep -q " ${asset}$" <<<"$sums"; then
+        ( cd "$dest" && grep " ${asset}$" <<<"$sums" | sha256sum -c - ) || die "SHA256 mismatch for $asset"
+      fi
+    fi
+    return 0
+  fi
+  die "trying to download release asset '$asset' from $REPO_SLUG, but gh is unauthenticated and curl is missing. Install gh or curl, or download the asset manually and pass --kb-archive/--model-archive."
 }
 
 extract_archive() {
@@ -194,7 +211,7 @@ fi
 
 # ---------------------------------------------------------------- KB / model
 if [[ "$CHECK_ONLY" == 0 ]]; then
-  if [[ ! -f "$KB_FILE" || ! -f "$INDEX_FILE" || ! -f "$META_FILE" ]]; then
+  if [[ ! -f "$KB_FILE" || ! -f "$INDEX_FILE" || ! -f "$META_FILE" || "$REFRESH_KB" == 1 ]]; then
     if [[ "$SKIP_KB" == 1 ]]; then
       warn "data/knowledge is incomplete and --skip-kb was set"
     else
@@ -368,7 +385,22 @@ kb,emb,meta=sys.argv[1:4]
 n=sum(1 for _ in open(kb)); e=sum(1 for _ in open(emb)); m=json.load(open(meta))
 assert n==e==m['count'], f'count mismatch kb={n} emb={e} meta={m["count"]}'
 assert hashlib.sha256(open(kb,'rb').read()).hexdigest()==m['kb_sha256']
-print(f'OK  KB {n} entries / index {e} / meta {m["count"]} hashes match')
+assert hashlib.sha256(open(emb,'rb').read()).hexdigest()==m['index_sha256'], 'index_sha256 mismatch'
+assert m.get('doc_text_version')=='kbtext-v1', f'doc_text_version={m.get("doc_text_version")}'
+assert m.get('max_length')==320 and m.get('doc_text_max_chars')==800, 'index text limits mismatch'
+hashes=m.get('entry_doc_hashes') or {}
+assert len(hashes)==n, f'entry_doc_hashes={len(hashes)} != {n}'
+kb_ids=[json.loads(l)['id'] for l in open(kb)]
+emb_ids=[json.loads(l)['kb_id'] for l in open(emb)]
+assert kb_ids==emb_ids, 'KB/index id order mismatch'
+assert all(i in hashes for i in kb_ids), 'entry_doc_hashes missing ids'
+stats_path=kb.rsplit('/',1)[0]+'/kb_stats.json'
+try:
+    st=json.load(open(stats_path))
+    assert st.get('total_entries')==n, f'kb_stats total={st.get("total_entries")} != {n}'
+except FileNotFoundError:
+    pass
+print(f'OK  KB {n} entries / index {e} / meta {m["count"]}; kb/index sha256 + doc_text_version + entry_doc_hashes match')
 PY
     then :; else warn "FAIL KB/index/meta consistency"; FAILURES=$((FAILURES+1)); fi
   else
@@ -397,12 +429,30 @@ const loaded = loadAppConfig(process.argv[3])
 const svc = new FingerprintService(loaded.config.fingerprint)
 const r = await svc.matchText('Java 反序列化 CommonsCollections6 TiedMapEntry LazyMap HashSet Runtime.exec 链', makeSharePolicy([]))
 if (r.status !== 'ok' || !r.candidates.length) throw new Error('fingerprint smoke failed: ' + JSON.stringify({status:r.status,error:r.error}))
-console.log(`OK  fingerprint smoke: ${r.candidates[0].kb_id} (${r.candidates[0].score.toFixed(3)})`)
+const t = await svc.matchText('fuzz 扫不到 www.zip 备份文件 目录扫描无结果 软404 二进制', makeSharePolicy([]))
+const trap = t.candidates.find(c => c.kb_id === 'tech:trap-web-backup-source-recon')
+if (!trap) throw new Error('trap smoke failed: expected tech:trap-web-backup-source-recon in top candidates: ' + t.candidates.map(c => c.kb_id).join(','))
+if (!(trap.steps?.length && trap.pitfalls?.length && trap.negative_result_checks?.length && trap.commands?.length)) {
+  throw new Error('trap candidate missing v2 fields: ' + JSON.stringify({steps: trap.steps?.length, pitfalls: trap.pitfalls?.length, checks: trap.negative_result_checks?.length}))
+}
+console.log(`OK  fingerprint smoke: ${r.candidates[0].kb_id} (${r.candidates[0].score.toFixed(3)}); trap card + v2 fields OK`)
 NODE
       then :; else warn "FAIL fingerprint smoke query (see above)"; FAILURES=$((FAILURES+1)); fi
     fi
   else
     warn "WARN embedding service not healthy at $HEALTH_URL; fingerprint live smoke skipped"
+  fi
+  if [[ -f "$ROOT_DIR/scripts/eval/run_trap_eval.py" && -f "$ROOT_DIR/data/knowledge/eval/trap_cases.jsonl" ]]; then
+    if http_ok "$HEALTH_URL"; then
+      if ( cd "$ROOT_DIR" && python3 scripts/eval/run_trap_eval.py --tier smoke >/tmp/baton-trap-smoke.log 2>&1 ); then
+        log "OK  trap replay smoke: $(grep -E '^summary:' /tmp/baton-trap-smoke.log | tail -1)"
+      else
+        warn "FAIL trap replay smoke; see /tmp/baton-trap-smoke.log"
+        FAILURES=$((FAILURES+1))
+      fi
+    else
+      warn "WARN trap replay smoke skipped (embedding service not healthy)"
+    fi
   fi
   if [[ "$SKIP_TESTS" == 0 && "$DRY_RUN" == 0 ]]; then
     log "running plugin unit tests (node --test test/*.test.ts) ..."
@@ -425,14 +475,16 @@ if [[ "$FAILURES" -gt 0 ]]; then
 else
   log "all automated checks passed."
 fi
+KB_COUNT="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["count"])' "$META_FILE" 2>/dev/null || echo "<meta count>")"
 cat <<EOF
 
 Next steps:
   1. Restart DSH if it was already running, e.g.  dsh web
   2. Open the Web UI -> sidebar "Baton Layers" -> 总览 / 指纹 / 工具 / 搜索 / 对话 / 观察.
   3. In a new session, verify layers:
-       baton_fingerprint_status      -> entries should be 2069
+       baton_fingerprint_status      -> entries should be ${KB_COUNT}
        baton_fingerprint_match       -> e.g. 'Java 反序列化 CommonsCollections6...'
+                                        or trap symptom 'fuzz 扫不到 www.zip 备份 软404'
        baton_tools_list              -> local tools from $CONFIG_DIR/tools.toml
        baton_tool_run                -> e.g. checksec/file on a scratch binary
        baton_search                  -> only if DEEPSEEK_API_KEY (or configured provider) is set

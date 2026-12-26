@@ -1,0 +1,457 @@
+{
+  "created_at": "2026-12-26T03:25:47Z",
+  "summary": {
+    "tier": "full",
+    "selected": 14,
+    "passed": 14,
+    "failed": 0,
+    "top1_hits": 14,
+    "top3_hits": 14,
+    "duration_seconds": 1.76,
+    "kb_entries": 2124
+  },
+  "results": [
+    {
+      "id": "web-soft404-binary-wwwzip",
+      "domain": "web",
+      "tier": "smoke",
+      "status": "pass",
+      "errors": [],
+      "detail": {
+        "top3": [
+          {
+            "kb_id": "tech:trap-web-backup-source-recon",
+            "score": 0.6844
+          },
+          {
+            "kb_id": "tech:playbook-web-recon-to-rce",
+            "score": 0.4903
+          },
+          {
+            "kb_id": "tech:osint-google-dorking",
+            "score": 0.4342
+          }
+        ],
+        "card": {
+          "steps": 6,
+          "pitfalls": 6,
+          "negative_result_checks": 5,
+          "sources": 4
+        },
+        "baseline_status": 200,
+        "soft404": true,
+        "/www.zip_status": 200,
+        "/www.zip_magic": "504b0304",
+        "/www.zip_words_lines": [
+          1,
+          1
+        ],
+        "/backup.zip_status": 200,
+        "/backup.zip_magic": "504b0304",
+        "/backup.zip_words_lines": [
+          1,
+          1
+        ],
+        "binary_hit": true,
+        "naive_words_filter_drops": true
+      }
+    },
+    {
+      "id": "web-hard404-backup",
+      "domain": "web",
+      "tier": "full",
+      "status": "pass",
+      "errors": [],
+      "detail": {
+        "top3": [
+          {
+            "kb_id": "tech:trap-web-backup-source-recon",
+            "score": 0.6844
+          },
+          {
+            "kb_id": "tech:playbook-web-recon-to-rce",
+            "score": 0.4903
+          },
+          {
+            "kb_id": "tech:osint-google-dorking",
+            "score": 0.4342
+          }
+        ],
+        "card": {
+          "steps": 6,
+          "pitfalls": 6,
+          "negative_result_checks": 5,
+          "sources": 4
+        },
+        "baseline_status": 404,
+        "soft404": false,
+        "/www.zip_status": 200,
+        "/www.zip_magic": "504b0304",
+        "/www.zip_words_lines": [
+          1,
+          1
+        ],
+        "binary_hit": true,
+        "naive_words_filter_drops": true
+      }
+    },
+    {
+      "id": "web-extension-matrix",
+      "domain": "web",
+      "tier": "full",
+      "status": "pass",
+      "errors": [],
+      "detail": {
+        "top3": [
+          {
+            "kb_id": "tech:trap-web-backup-source-recon",
+            "score": 0.4928
+          },
+          {
+            "kb_id": "wp:2026-NCO-Quals-Rev-入门夺旗-unzip-13871bab",
+            "score": 0.4202
+          },
+          {
+            "kb_id": "wp:2026-NCO-Quals-Forensics-中等夺旗-碎影-a3102343",
+            "score": 0.3716
+          }
+        ],
+        "card": {
+          "steps": 6,
+          "pitfalls": 6,
+          "negative_result_checks": 5,
+          "sources": 4
+        }
+      }
+    },
+    {
+      "id": "web-truncation-guidance",
+      "domain": "web",
+      "tier": "full",
+      "status": "pass",
+      "errors": [],
+      "detail": {
+        "top3": [
+          {
+            "kb_id": "tech:trap-web-backup-source-recon",
+            "score": 0.4356
+          },
+          {
+            "kb_id": "tech:trap-false-negative-checklist",
+            "score": 0.4225
+          },
+          {
+            "kb_id": "cve:CVE-2024-29943",
+            "score": 0.3679
+          }
+        ],
+        "card": {
+          "steps": 6,
+          "pitfalls": 6,
+          "negative_result_checks": 5,
+          "sources": 4
+        }
+      }
+    },
+    {
+      "id": "rev-utf16-strings",
+      "domain": "reverse",
+      "tier": "smoke",
+      "status": "pass",
+      "errors": [],
+      "detail": {
+        "top3": [
+          {
+            "kb_id": "tech:trap-reverse-extraction",
+            "score": 0.3594
+          },
+          {
+            "kb_id": "tech:misc-encoding-detect",
+            "score": 0.3573
+          },
+          {
+            "kb_id": "tech:trap-false-negative-checklist",
+            "score": 0.3314
+          }
+        ],
+        "card": {
+          "steps": 6,
+          "pitfalls": 5,
+          "negative_result_checks": 5,
+          "sources": 4
+        },
+        "ascii_misses": true,
+        "utf16_finds": true
+      }
+    },
+    {
+      "id": "rev-upx-smc",
+      "domain": "reverse",
+      "tier": "full",
+      "status": "pass",
+      "errors": [],
+      "detail": {
+        "top3": [
+          {
+            "kb_id": "tech:trap-reverse-extraction",
+            "score": 0.5767
+          },
+          {
+            "kb_id": "wp:2025-ccb-final-Time_Capsule-icrypt-vm_c-aba2f1d4",
+            "score": 0.5538
+          },
+          {
+            "kb_id": "wp:energyCTF2025-Lava-40e3d2b3",
+            "score": 0.5326
+          }
+        ],
+        "card": {
+          "steps": 6,
+          "pitfalls": 5,
+          "negative_result_checks": 5,
+          "sources": 4
+        }
+      }
+    },
+    {
+      "id": "pwn-retrieval-contract",
+      "domain": "pwn",
+      "tier": "smoke",
+      "status": "pass",
+      "errors": [],
+      "detail": {
+        "top3": [
+          {
+            "kb_id": "tech:trap-pwn-triage",
+            "score": 0.6236
+          },
+          {
+            "kb_id": "tech:rev-anti-debug",
+            "score": 0.4257
+          },
+          {
+            "kb_id": "tech:pwn-srop",
+            "score": 0.4089
+          }
+        ],
+        "card": {
+          "steps": 6,
+          "pitfalls": 5,
+          "negative_result_checks": 5,
+          "sources": 5
+        }
+      }
+    },
+    {
+      "id": "pwn-one-gadget",
+      "domain": "pwn",
+      "tier": "full",
+      "status": "pass",
+      "errors": [],
+      "detail": {
+        "top3": [
+          {
+            "kb_id": "tech:trap-pwn-triage",
+            "score": 0.4234
+          },
+          {
+            "kb_id": "tech:java-deser-jrmpclient",
+            "score": 0.3867
+          },
+          {
+            "kb_id": "tech:java-deser-jndi-ldap-rmi",
+            "score": 0.3638
+          }
+        ],
+        "card": {
+          "steps": 6,
+          "pitfalls": 5,
+          "negative_result_checks": 5,
+          "sources": 5
+        }
+      }
+    },
+    {
+      "id": "crypto-base64-encoding",
+      "domain": "crypto",
+      "tier": "smoke",
+      "status": "pass",
+      "errors": [],
+      "detail": {
+        "top3": [
+          {
+            "kb_id": "tech:trap-crypto-oracle-encoding",
+            "score": 0.6341
+          },
+          {
+            "kb_id": "tech:misc-encoding-detect",
+            "score": 0.4869
+          },
+          {
+            "kb_id": "tech:playbook-crypto-oracle-to-key",
+            "score": 0.4683
+          }
+        ],
+        "card": {
+          "steps": 6,
+          "pitfalls": 5,
+          "negative_result_checks": 4,
+          "sources": 3
+        },
+        "raw_misses": true,
+        "decode_finds": true
+      }
+    },
+    {
+      "id": "crypto-prng-reuse",
+      "domain": "crypto",
+      "tier": "full",
+      "status": "pass",
+      "errors": [],
+      "detail": {
+        "top3": [
+          {
+            "kb_id": "tech:trap-crypto-oracle-encoding",
+            "score": 0.4109
+          },
+          {
+            "kb_id": "wp:2026-qwbs10-quals-NeuronShuffle-6929d572",
+            "score": 0.3705
+          },
+          {
+            "kb_id": "tech:crypto-prng-mt19937",
+            "score": 0.3547
+          }
+        ],
+        "card": {
+          "steps": 6,
+          "pitfalls": 5,
+          "negative_result_checks": 4,
+          "sources": 3
+        }
+      }
+    },
+    {
+      "id": "forensics-trailing-data",
+      "domain": "forensics",
+      "tier": "smoke",
+      "status": "pass",
+      "errors": [],
+      "detail": {
+        "top3": [
+          {
+            "kb_id": "tech:trap-forensics-hidden-data",
+            "score": 0.6466
+          },
+          {
+            "kb_id": "tech:playbook-forensics-timeline",
+            "score": 0.548
+          },
+          {
+            "kb_id": "wp:2026-qwbhy-iov-security-misc-90a1ea6c",
+            "score": 0.4805
+          }
+        ],
+        "card": {
+          "steps": 6,
+          "pitfalls": 5,
+          "negative_result_checks": 5,
+          "sources": 4
+        },
+        "tail_has_marker": true,
+        "zip_opens": true,
+        "bytes": 159
+      }
+    },
+    {
+      "id": "forensics-pcap-port",
+      "domain": "forensics",
+      "tier": "full",
+      "status": "pass",
+      "errors": [],
+      "detail": {
+        "top3": [
+          {
+            "kb_id": "tech:trap-forensics-hidden-data",
+            "score": 0.5343
+          },
+          {
+            "kb_id": "ctfwiki:misc/traffic/protocols/readme",
+            "score": 0.4539
+          },
+          {
+            "kb_id": "ctfwiki:misc/traffic/fix",
+            "score": 0.4444
+          }
+        ],
+        "card": {
+          "steps": 6,
+          "pitfalls": 5,
+          "negative_result_checks": 5,
+          "sources": 4
+        }
+      }
+    },
+    {
+      "id": "misc-appended-zip",
+      "domain": "misc",
+      "tier": "smoke",
+      "status": "pass",
+      "errors": [],
+      "detail": {
+        "top3": [
+          {
+            "kb_id": "tech:trap-misc-stego-encoding",
+            "score": 0.5952
+          },
+          {
+            "kb_id": "tech:misc-video-stego",
+            "score": 0.4669
+          },
+          {
+            "kb_id": "tech:misc-audio-stego",
+            "score": 0.4546
+          }
+        ],
+        "card": {
+          "steps": 6,
+          "pitfalls": 5,
+          "negative_result_checks": 5,
+          "sources": 4
+        },
+        "offset_gt0": true,
+        "extract_finds": true,
+        "offset": 56
+      }
+    },
+    {
+      "id": "meta-false-negative",
+      "domain": "cross",
+      "tier": "smoke",
+      "status": "pass",
+      "errors": [],
+      "detail": {
+        "top3": [
+          {
+            "kb_id": "tech:trap-false-negative-checklist",
+            "score": 0.5484
+          },
+          {
+            "kb_id": "cve:CVE-2023-24805",
+            "score": 0.3036
+          },
+          {
+            "kb_id": "cve:CVE-2023-1829",
+            "score": 0.2933
+          }
+        ],
+        "card": {
+          "steps": 5,
+          "pitfalls": 5,
+          "negative_result_checks": 4,
+          "sources": 4
+        }
+      }
+    }
+  ]
+}
