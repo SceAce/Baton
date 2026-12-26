@@ -36,10 +36,11 @@
 | `build_kb.py` | 合并候选 + 模型检查点（无模型时回退纯脚本字段），校验唯一 ID/必填字段/HTTPS 来源/非空去重关键词，写 `data/knowledge/ctf_kb.jsonl`、`kb_stats.json`、`sources_lock.json`、`README.md`。 |
 | `migrate_kb_v2.py` | 把 KB 迁移到 schema v2（新增 `difficulty/when/steps/verify/pitfalls/negative_result_checks/trap_tags/evidence_wp/review_status`，并回填旧 WP/CVE/tech 元数据）；**不修改 `build_kb_text` 输入字段**，幂等，支持 `--check/--dry-run/--write`。 |
 | `import_cards.py` | 校验并导入新卡片 JSONL（trap/P0/playbook/WP），拒绝重复 ID（除非 `--replace`），要求新卡 `sources>=2` 与 v2 字段完整；新卡追加在 KB 末尾以配合增量嵌入。 |
-| `enrich_card_v2.py` | 用本地 qwen4 为已有卡片补 `pitfalls/negative_result_checks`（或完整 v2 字段）；不修改 `build_kb_text` 输入字段；检查点 `scrape/enrich_v2_checkpoint.jsonl`。 |
-| `extract_wp_v2.py` | 从 `scrape/hardwp/selected.jsonl` + 页面正文提炼 2023–2026 高难 WP 为完整 v2 卡片（含步骤/坑点/负结果复核）；真实 flag/ticket 先脱敏；增量追加 `scrape/hardwp/cards_v2.jsonl` 并支持断点续跑。 |
+| `enrich_card_v2.py` | 用本地 qwen4 为已有卡片补 `pitfalls/negative_result_checks`（或完整 v2 字段）；不修改 `build_kb_text` 输入字段；检查点 `scrape/enrich_v2_checkpoint.jsonl`。支持 `--only-missing`、`--batch-size N`（多卡一次调用，仅 pitfalls/negative）、`--no-think`（`chat_template_kwargs.enable_thinking=false`，本机实测快 3–5 倍且质量可用）；失败自动退回单卡重试。 |
+| `extract_wp_v2.py` | 从 `scrape/hardwp/selected.jsonl` + 页面正文提炼 2023–2026 高难 WP 为完整 v2 卡片（含步骤/坑点/负结果复核）；真实 flag/ticket 先脱敏；增量追加 `scrape/hardwp/cards_v2.jsonl` 并支持断点续跑；支持 `--difficulty hard|medium` 与 `--no-think`（本轮 medium 用 no-think ~19s/张，hard 用 thinking ~65s/张）。 |
 | `generate_cards_v2.py` | 按 `docs/reports/cards/p0_specs_20261226.json` 的人工大纲 + 已知 KB/新 WP 证据生成 P0 技法卡与 4 张组合 playbook；sources/evidence 由脚本填入，不由模型编造。 |
 | `refresh_artifacts.py` | 只读 `ctf_kb.jsonl` 重算 `kb_stats.json`、更新 `sources_lock.json` 总数/扩展来源说明；做 v2 字段、重复 ID、`evidence_wp` 引用与残留 flag 模式校验；不读写 512 candidates。 |
+| `p2_doc_text_analysis.py` | 只读 tokenizer 分析：当前 `build_kb_text` 截断率、v2 字段拼入后的 token 分布，用于评估是否 bump `doc_text_version`/`max_length`；写 `docs/reports/p2_doc_text_v2_analysis_20261226.md`。 |
 
 ## 默认路径与环境变量
 

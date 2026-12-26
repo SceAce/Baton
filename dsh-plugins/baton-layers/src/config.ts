@@ -236,6 +236,16 @@ export function loadAppConfig(configDirInput?: string): LoadedAppConfig {
     if (b === undefined) throw new Error('fingerprint.fusion 必须是布尔值')
     fingerprint.fusion = b
   }
+  if (fp.trap_supplement !== undefined) {
+    const b = bool(fp.trap_supplement)
+    if (b === undefined) throw new Error('fingerprint.trap_supplement 必须是布尔值')
+    fingerprint.trap_supplement = b
+  }
+  if (fp.trap_timeout_ms !== undefined) {
+    const ms = int(fp.trap_timeout_ms)
+    if (ms === undefined || ms <= 0) throw new Error('fingerprint.trap_timeout_ms 必须大于 0')
+    fingerprint.trap_timeout_ms = ms
+  }
   if (fp.kb_share_allowed !== undefined) {
     const b = bool(fp.kb_share_allowed)
     if (b === undefined) throw new Error('fingerprint.kb_share_allowed 必须是布尔值')

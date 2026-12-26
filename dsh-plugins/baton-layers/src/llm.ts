@@ -106,6 +106,41 @@ export function resolveApiKey(direct?: string, envName?: string): string | undef
   return envValue ? envValue : undefined
 }
 
+/**
+ * Normalize a legacy `[dialogue].base_url` into an OpenAI-compatible API root.
+ *
+ * Many OpenAI-compatible gateways (e.g. `https://host`) serve chat completions
+ * under `/v1/chat/completions`; legacy dialogue requests used to be sent to
+ * `/chat/completions` and failed with 403/timeouts. We therefore only append
+ * `/v1` when the base URL has no path or just `/`. A base URL that already has
+ * `/v1` or any other non-root path is left untouched, so custom provider
+ * prefixes (e.g. `https://host/api`) keep working. Only dialogue config should
+ * call this; provider `base_url` values are handled by `normalizeChatUrl` and
+ * stay untouched.
+ */
+export function normalizeDialogueBaseUrl(baseUrl: string): string {
+  const trimmed = baseUrl.trim()
+  if (!trimmed) throw new RouterError('invalid_url', 'base_url 为空')
+  let url: URL
+  try {
+    url = new URL(trimmed)
+  } catch {
+    throw new RouterError('invalid_url', 'base_url 配置无效（需要 http/https URL）')
+  }
+  if (!['http:', 'https:'].includes(url.protocol) || !url.hostname) {
+    throw new RouterError('invalid_url', 'base_url 配置无效（需要 http/https URL）')
+  }
+  url.search = ''
+  url.hash = ''
+  const path = url.pathname.replace(/\/+$/, '')
+  if (path === '') {
+    url.pathname = '/v1'
+    return url.toString()
+  }
+  url.pathname = path
+  return url.toString()
+}
+
 export function normalizeChatUrl(baseUrl: string, style: 'openai_compatible' | 'legacy_dialogue' = 'openai_compatible'): string {
   const trimmed = baseUrl.trim()
   if (!trimmed) throw new RouterError('invalid_url', 'base_url 为空')
@@ -123,7 +158,12 @@ export function normalizeChatUrl(baseUrl: string, style: 'openai_compatible' | '
   const path = url.pathname.replace(/\/+$/, '')
   let endpointPath: string
   if (style === 'legacy_dialogue') {
-    endpointPath = path.endsWith('/chat/completions') ? path : `${path}/chat/completions`
+    // Dialogue roots without a path historically hit `/chat/completions`; most
+    // gateways only expose `/v1/chat/completions`. Keep `/v1` and custom
+    // non-root prefixes (e.g. `/api`) as configured.
+    if (path.endsWith('/chat/completions')) endpointPath = path
+    else if (path === '' || path === '/v1') endpointPath = '/v1/chat/completions'
+    else endpointPath = `${path}/chat/completions`
   } else if (path.endsWith('/chat/completions')) {
     endpointPath = path
   } else if (path.endsWith('/v1')) {
@@ -681,9 +721,18 @@ export function routerFromDialogueConfig(config: DialogueConfig): ModelRouter {
   const baseUrl = nonEmpty(config.base_url)
   const timeout = Math.max(1, config.timeout_secs)
   if (baseUrl) {
+    // Only legacy dialogue base URLs get the root `/v1` normalization; fall
+    // back to the raw value so invalid URLs still surface as RouterError at
+    // request time (as before) instead of throwing during service setup.
+    let normalizedBaseUrl = baseUrl
+    try {
+      normalizedBaseUrl = normalizeDialogueBaseUrl(baseUrl)
+    } catch {
+      normalizedBaseUrl = baseUrl
+    }
     providers['openai-compatible'] = {
       kind: 'openai_compatible',
-      base_url: baseUrl,
+      base_url: normalizedBaseUrl,
       api_key: nonEmpty(config.api_key),
       api_key_env: nonEmpty(config.api_key_env),
       timeout_secs: timeout,

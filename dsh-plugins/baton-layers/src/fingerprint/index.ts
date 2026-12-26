@@ -1,8 +1,11 @@
 import type {
+  FingerprintCandidate,
   FingerprintConfig,
   FingerprintInput,
+  FingerprintMatchOptions,
   FingerprintResult,
   KbLoadStatus,
+  ModelUsage,
   SharePolicy,
 } from '../types.ts'
 import type { ModelRouter } from '../llm.ts'
@@ -21,6 +24,17 @@ import {
 } from './local.ts'
 import { IndexCache, cachedIndex, matchLocalModel, matchLocalModelText } from './local_model.ts'
 import { loadedStatus, notLoaded, outboundAllowed } from './release.ts'
+import {
+  collectMaterialEvidence,
+  isTrapCandidate,
+  mergeTrapQuery,
+  selectTrapCandidates,
+  suggestTrapQuery,
+  trapConfigFor,
+  trapTimeoutMs,
+  TRAP_MAX_CANDIDATES,
+  type TrapSuggestion,
+} from './trap_suggest.ts'
 
 function failure(status: FingerprintResult['status'], backend: string, error: string): FingerprintResult {
   return { status, candidates: [], backend, error, duration_ms: 0, external_calls: 0 }
@@ -28,6 +42,41 @@ function failure(status: FingerprintResult['status'], backend: string, error: st
 
 function isFailure(status: FingerprintResult['status']): boolean {
   return status === 'unconfigured' || status === 'timeout' || status === 'error'
+}
+
+/** Sum token/call accounting when the trap supplement made an extra call. */
+function mergeUsage(primary: ModelUsage | undefined, extra: ModelUsage | undefined): ModelUsage | undefined {
+  if (!extra) return primary
+  if (!primary) return { ...extra }
+  const sum = (a: number | null | undefined, b: number | null | undefined): number | null => {
+    if (a == null && b == null) return null
+    return (a ?? 0) + (b ?? 0)
+  }
+  return {
+    ...primary,
+    prompt_tokens: sum(primary.prompt_tokens, extra.prompt_tokens),
+    completion_tokens: sum(primary.completion_tokens, extra.completion_tokens),
+    cost_usd: (primary.cost_usd ?? 0) + (extra.cost_usd ?? 0),
+    calls: (primary.calls ?? 0) + (extra.calls ?? 0),
+    latency_ms:
+      primary.latency_ms !== undefined || extra.latency_ms !== undefined
+        ? (primary.latency_ms ?? 0) + (extra.latency_ms ?? 0)
+        : undefined,
+  }
+}
+
+/** Resolve undefined on timeout; a late rejection is already handled by Promise.race. */
+async function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T | undefined> {
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const timeout = new Promise<undefined>(resolve => {
+    timer = setTimeout(() => resolve(undefined), Math.max(1, ms))
+    ;(timer as unknown as { unref?: () => void }).unref?.()
+  })
+  try {
+    return await Promise.race([promise, timeout])
+  } finally {
+    if (timer) clearTimeout(timer)
+  }
 }
 
 function effectiveEmbeddingConfig(
@@ -221,7 +270,88 @@ export class FingerprintService {
     result.backend = `hybrid:${result.backend}`
   }
 
-  async matchMaterial(input: FingerprintInput, policy: SharePolicy): Promise<FingerprintResult> {
+  /**
+   * Evidence→symptom trap supplement. Runs at most one extra retrieval after a
+   * successful primary match and only fills `trap_candidates` / `trap_query`;
+   * `candidates` (primary ranking) is left untouched. Any failure, timeout, or
+   * exception in this pass is swallowed so the primary result still returns.
+   */
+  private async applyTrapSupplement(
+    config: FingerprintConfig,
+    entries: ReturnType<KbCache['load']>,
+    result: FingerprintResult,
+    evidenceText: string,
+    policy: SharePolicy,
+    materialVersionId?: string,
+    trapSupplement = true,
+  ): Promise<void> {
+    if (!trapSupplement || config.trap_supplement === false) return
+    if (isFailure(result.status)) return
+    let suggestion: TrapSuggestion | undefined
+    try {
+      suggestion = suggestTrapQuery(evidenceText)
+    } catch {
+      return
+    }
+    if (!suggestion) return
+    result.trap_query = suggestion.query
+    // Primary ranking already exposes a trap card, or the query already states
+    // an obvious trap symptom: no second retrieval.
+    if (result.candidates.some(isTrapCandidate)) return
+    if (!suggestion.shouldSupplement) return
+
+    const timeoutMs = trapTimeoutMs(config)
+    const trapConfig = trapConfigFor(config, timeoutMs)
+    const secondQuery = mergeTrapQuery(suggestion.query, evidenceText)
+    let second: FingerprintResult | undefined
+    try {
+      const run = (): Promise<FingerprintResult> => {
+        switch (trapConfig.mode) {
+          case 'local':
+            return Promise.resolve(matchTextLocal(trapConfig, entries, secondQuery))
+          case 'embedding':
+            return matchEmbeddingText(trapConfig, entries, secondQuery, policy)
+          case 'local_model':
+            // No shared router: a fresh one built from trapConfig keeps this
+            // supplementary request bounded by the trap time budget.
+            return matchLocalModelText(
+              trapConfig,
+              undefined,
+              entries,
+              secondQuery,
+              policy,
+              this.indexCache,
+            )
+          case 'unconfigured':
+          default:
+            return Promise.resolve(
+              failure('unconfigured', this.backendName(), '指纹服务未配置（mode=unconfigured）'),
+            )
+        }
+      }
+      second = await withTimeout(run(), timeoutMs)
+    } catch {
+      second = undefined
+    }
+    if (!second || isFailure(second.status)) return
+    // The extra call is real: keep the call/usage accounting honest.
+    result.external_calls += second.external_calls
+    result.usage = mergeUsage(result.usage, second.usage)
+    const trapCandidates: FingerprintCandidate[] = selectTrapCandidates(second.candidates, {
+      excludeIds: result.candidates.map(candidate => candidate.kb_id),
+      limit: TRAP_MAX_CANDIDATES,
+    })
+    if (materialVersionId !== undefined) {
+      for (const candidate of trapCandidates) candidate.material_version_id = materialVersionId
+    }
+    result.trap_candidates = trapCandidates
+  }
+
+  async matchMaterial(
+    input: FingerprintInput,
+    policy: SharePolicy,
+    options?: FingerprintMatchOptions,
+  ): Promise<FingerprintResult> {
     const started = performance.now()
     const backend = this.backendName()
     const config = this.snapshot()
@@ -292,11 +422,29 @@ export class FingerprintService {
     }
     result.backend = backend
     if (loaded?.ok) this.applyMaterialFusion(config, loaded.entries, input, result)
+    if (loaded?.ok) {
+      const evidence = collectMaterialEvidence(input, {
+        includeContent: config.mode !== 'embedding' || input.share_allowed === true,
+      })
+      await this.applyTrapSupplement(
+        config,
+        loaded.entries,
+        result,
+        evidence,
+        policy,
+        input.material_id,
+        options?.trapSupplement !== false,
+      )
+    }
     result.duration_ms = Math.round(performance.now() - started)
     return result
   }
 
-  async matchText(text: string, policy: SharePolicy): Promise<FingerprintResult> {
+  async matchText(
+    text: string,
+    policy: SharePolicy,
+    options?: FingerprintMatchOptions,
+  ): Promise<FingerprintResult> {
     const started = performance.now()
     const backend = this.backendName()
     const config = this.snapshot()
@@ -364,6 +512,17 @@ export class FingerprintService {
     }
     result.backend = backend
     if (loaded?.ok) this.applyTextFusion(config, loaded.entries, text, result)
+    if (loaded?.ok) {
+      await this.applyTrapSupplement(
+        config,
+        loaded.entries,
+        result,
+        text,
+        policy,
+        undefined,
+        options?.trapSupplement !== false,
+      )
+    }
     result.duration_ms = Math.round(performance.now() - started)
     return result
   }

@@ -160,7 +160,7 @@ def read_page(path: Path, max_chars: int) -> str:
     return text
 
 
-def call_model(endpoint: str, model: str, key: str, user: str, max_tokens: int, timeout: int = 300) -> str:
+def call_model(endpoint: str, model: str, key: str, user: str, max_tokens: int, timeout: int = 300, no_think: bool = False) -> str:
     import urllib.request
     body = {
         "model": model,
@@ -172,6 +172,8 @@ def call_model(endpoint: str, model: str, key: str, user: str, max_tokens: int, 
         "max_tokens": max_tokens,
         "stream": False,
     }
+    if no_think:
+        body["chat_template_kwargs"] = {"enable_thinking": False}
     req = urllib.request.Request(
         endpoint.rstrip("/") + "/chat/completions",
         data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
@@ -275,6 +277,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--checkpoint", default=str(CKPT))
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--offset", type=int, default=0)
+    parser.add_argument("--difficulty", default="", help="only rows with this difficulty_hint (hard/medium)")
     parser.add_argument("--max-chars", type=int, default=9000)
     parser.add_argument("--max-tokens", type=int, default=4200)
     parser.add_argument("--endpoint", default=DEFAULT_ENDPOINT)
@@ -282,9 +285,12 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--api-key", default=None)
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--fail-fast", action="store_true")
+    parser.add_argument("--no-think", action="store_true", help="disable qwen4 thinking (faster; quality must be reviewed)")
     args = parser.parse_args(argv)
 
     selected = load_jsonl(Path(args.selected).expanduser())
+    if args.difficulty:
+        selected = [r for r in selected if r.get("difficulty_hint") == args.difficulty]
     selected = selected[args.offset :]
     if args.limit > 0:
         selected = selected[: args.limit]
@@ -338,6 +344,7 @@ def main(argv: list[str] | None = None) -> int:
                 content = call_model(
                     args.endpoint, args.model, key, user_attempt,
                     max_tokens=args.max_tokens + attempt * 900,
+                    no_think=args.no_think,
                 )
                 raw = parse_json(content)
                 card, errors = normalize(raw, row, now)

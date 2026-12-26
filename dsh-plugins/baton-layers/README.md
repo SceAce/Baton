@@ -29,7 +29,10 @@ Baton 三层的**临时 DSH 插件实现**：在独立分支上以 TypeScript �
 - 搜索层支持 `searxng` / `tavily` / `brave` / `duckduckgo` / `deepseek`，会发起真实网络请求（可能产生费用）；面板调试按钮会直接调用当前配置。
 - 搜索层在 SharePolicy 脱敏之后做确定性 query 清理（`[search] rewrite_query` 默认 true，`event_terms` 默认 `["DASCTF"]`）：剥离当前赛事/赛季/填充词，保护引号短语、CVE/CWE、版本号、文件名、路径/类名/标识符与操作符；剥空则保留原文；DeepSeek 发生改写时把原脱敏 query 作为 `ori_question` 发送；结果返回实际 `query` 与 `query_notes`。默认 `count = 10`、`max_results = 6`，为合并去重留候选余量。
 - **Trap 防坑协议常驻 guidance**：明确“一个空/非零/超时/截断/被过滤的结果不是不存在”；要求检查 `exit_code`/`stderr`/`truncated`/过滤参数，并用正交通道复核（Web 随机不存在路径基线、软404、200 二进制魔数；Pwn readelf/objdump；RE 多编码/解包；Crypto raw bytes；取证 raw+多解析器）；遇到症状时用 `baton_fingerprint_match` 检索 trap 卡，记录“在 X 条件下未找到”而非“不存在”。
-- **`baton_tool_run` hints**：仅在 `ok:false`、超时、输出截断或 Web scanner 空结果时追加 `hints` 数组（不改变执行语义/退出码），提示检查部分 stdout/stderr、去掉过滤重跑、软404 基线与二进制 200 等；4 个 Web fuzz 工具（ffuf/dirsearch/gobuster/feroxbuster）的 `prompt_usage` 已更新为带具体坑点的版本。
+- **`baton_tool_run` hints**：仅在 `ok:false`、超时、输出截断、Web scanner 空结果，或 pcap 工具空/非零/超时/截断/触达上限时追加 `hints` 数组（不改变执行语义/退出码），提示检查部分 stdout/stderr、去掉过滤重跑、软404 基线与二进制 200、pcap 先 overview 看全部端口等；4 个 Web fuzz 工具（ffuf/dirsearch/gobuster/feroxbuster）的 `prompt_usage` 已更新为带具体坑点与 `extra_args` 用法的版本。
+- **受控 `extra_args`**：`baton_tool_run` 的 CLI 工具输入新增可选 `extra_args`（`string[]`），仅对 4 个 Web fuzz 工具（ffuf/gobuster/dirsearch/feroxbuster）开放；每个工具有独立 flag/值格式白名单，未知 flag、孤立位置参数、含空白/分号/`$`/反引号/管道/重定向/引号/换行的值会被拒绝。校验后的参数以 POSIX shell 单引号形式追加到模板命令末尾；其他工具传 `extra_args` 会得到明确的“不支持”错误。详见下文「受控 extra_args」。
+- **pcap 分诊**：新增只读 `scripts/tools/pcap_triage.py`（`pcap_triage`，catalog 条目）；classic pcap 纯 Python 解析，pcapng 回退 scapy（本机 tshark/tcpdump/capinfos 均缺失）。支持 `overview`/`conversations`/`streams`/`dns`/`http`/`strings`，不写盘、不联网、不执行包内内容，默认最多 5 万包/20 秒/256 KiB 输出，工具层另有 1 MiB 兜底。详见下文「pcap 分诊工具」。
+- **dialogue base_url 归一化**：legacy `[dialogue].base_url` 仅当无路径或根路径时自动补 `/v1`（`https://host`/`https://host/` → `https://host/v1`），已带 `/v1` 或自定义非根路径（如 `/api`）保持不变；仅作用于 dialogue，不改 provider 的 `base_url` 语义。安装器 `--check-only` 会增加非阻断的 dialogue preflight（GET `<normalized>/models`，5s 超时，不输出 key/响应体）。
 - `local_model` 保留了与 Rust 版一致的“本地端点”语义（发送 query 前脱敏），但当前未强制 loopback；若配置指向远端地址，请自行确认外发边界（与 Rust 审计报告中的风险一致）。
 - 插件不读写 Baton 的 SQLite/State；配置只从插件配置目录读取。
 
@@ -44,7 +47,11 @@ Baton 三层的**临时 DSH 插件实现**：在独立分支上以 TypeScript �
 ./scripts/install-dsh-baton-layers.sh --profile web
 # 仅检查已有安装
 ./scripts/install-dsh-baton-layers.sh --check-only --profile web
+# 跳过 dialogue 端点探测（或设置 BATON_SKIP_DIALOGUE_PREFLIGHT=1）
+./scripts/install-dsh-baton-layers.sh --check-only --profile web --skip-dialogue-preflight
 ```
+
+安装脚本在配置/服务校验之后、`--check-only` 时也会运行轻量 **dialogue preflight**：仅当 `[dialogue]` 同时配置了 `api_key`（或可用的 `api_key_env`）与 `base_url` 时，对归一化后的 `<base_url>/models` 发一次 GET（5 秒超时、不跟随重定向、不输出 key/响应体）。HTTP 200 记 OK；401/403/超时/其他错误记 WARN 并提示检查 key/模型/base_url，**不会**让安装失败，也不会修改用户 `config.toml`。
 
 完整说明与「交给另一个 Agent 的安装/验收提示词」见：
 [`docs/DSH_BATON_LAYERS_INSTALL.md`](../../docs/DSH_BATON_LAYERS_INSTALL.md) 与根 [`README.md`](../../README.md)。
@@ -87,11 +94,14 @@ observer/candidates.json  # 观察层候选 Flag 状态（自动创建，0600）
 
 - `[embedding_service]`：`enabled` / `auto_start` / `script_path` / `python_path` / `host`（仅 loopback）/ `port` / `extra_args` / `start_timeout_secs`。
 - `[guidance]`：`enabled` 与可选 `extra`，控制注入 DSH 系统提示词的分层调用引导。
+- `[fingerprint]` 的 trap 补检索（P1）：`trap_supplement`（默认 `true`；设为 `false` 关闭证据→症状补检索）与 `trap_timeout_ms`（默认 `8000`，且不超过主 `timeout_secs`）；也支持调用级 `matchText(..., { trapSupplement:false })`。auto fingerprint 固定用单次主检索（避免超 4s peek 预算），peek 只返回主候选。
 
 - 配置中相对路径（如 `kb_path`、`index_path`）**相对配置文件所在目录**解析。
 - `[fingerprint]` 未指定 `kb_path` 时默认使用 `<configDir>/data/knowledge.jsonl`；该文件缺失时回退到插件内嵌的 16 条 KB（`assets/knowledge.jsonl`）。
 - API key 支持 `api_key` 或 `api_key_env`（运行时读取环境变量，不写入日志/错误）。
 - 对话层可直接在 `[dialogue]` 写 legacy 字段 `base_url/api_key/api_key_env/small_model/reasoning_model`，也可使用统一 `[providers/models/pools/roles]` 中的 `dialogue_organizer` / `dialogue_reasoning` 角色。
+  - **base_url 归一化**：`[dialogue].base_url` 没有路径或只有根路径时自动补 `/v1`（`https://host`、`https://host/` → `https://host/v1` → 请求 `/v1/chat/completions`）；已带 `/v1` 或任何自定义非根路径（如 `https://host/api`）保持原样（请求 `/api/chat/completions`）。该规则只作用于 legacy dialogue 配置；`[providers.*].base_url` 仍按 provider 自身的 `openai_compatible` 规则处理，不改变既有行为。
+  - 对应的安装器 preflight 见「安装」一节；它使用同一套归一化规则（根路径补 `/v1`，`/api` 保持），因此 `[dialogue].base_url` 未写 `/v1` 时也能探测正确端点。
 - `[search]` 对应 Baton 搜索层（`provider/base_url/api_key/api_key_env/timeout_secs/max_results/count/need_content/rewrite_query/event_terms/ori_question/localization`）。
 - 本机已从 `~/.config/baton` 迁移 `config.toml`（模型/provider/pool/role、fingerprint、search、dialogue）与 `tools.toml` 到 `~/.dsh/config/baton-layers/`，文件权限 0600；其中 `kb_path` / `index_path` 已改写为仓库内数据文件的绝对路径。原有 `~/.config/baton` 保持不变。
 
@@ -100,13 +110,68 @@ observer/candidates.json  # 观察层候选 Flag 状态（自动创建，0600）
 | 工具 | 说明 |
 |---|---|
 | `baton_fingerprint_status` | 指纹层状态/后端/配置检查；本地文件校验，不发起网络请求。 |
-| `baton_fingerprint_match` | 自由文本或材料匹配（`local` / `embedding` / `local_model` + `fusion`），返回候选、分数、来源、匹配字段与固定 KB 引用；候选透传 v2 卡片字段：`when`、`steps`、`verify`、`pitfalls`、`negative_result_checks`、`commands`、`highlights`、`trap_tags`、`difficulty`、`tech_kind`、`evidence_wp`、`review_status`（旧卡为空则省略）。 |
-| `baton_fingerprint_peek` | 取回本会话后台预热的指纹快照：同 digest 返回 `source:"cache"`（带 `age_ms` 与 `digest`），digest 变化当场补算（≤4s），超时返回旧快照并标 `stale:true`；不往对话里推送消息。 |
+| `baton_fingerprint_match` | 自由文本或材料匹配（`local` / `embedding` / `local_model` + `fusion`），返回候选、分数、来源、匹配字段与固定 KB 引用；候选透传 v2 卡片字段：`when`、`steps`、`verify`、`pitfalls`、`negative_result_checks`、`commands`、`highlights`、`trap_tags`、`difficulty`、`tech_kind`、`evidence_wp`、`review_status`（旧卡为空则省略）。证据型查询主候选无 trap 卡时，额外返回 `trap_candidates`（仅 `tech_kind=trap`，最多 3）与可复用 `trap_query`；主 `candidates` 排序不变。 |
+| `baton_fingerprint_peek` | 取回本会话后台预热的指纹快照（仅主候选，不触发 trap 补检索）：同 digest 返回 `source:"cache"`（带 `age_ms` 与 `digest`），digest 变化当场补算（≤4s），超时返回旧快照并标 `stale:true`；不往对话里推送消息。需要 trap 卡/症状查询建议时用 `baton_fingerprint_match`。 |
 | `baton_kb_resolve_reference` | 解析 KB 固定版本历史引用（撤回/授权/归档版本校验，不回退到当前版本）。默认 `authorized=false`；需要读取内容时显式传 `authorized=true`。 |
 | `baton_dialogue_ask` | 两阶段对话咨询，返回建议、依据与每步状态/错误/用量。 |
 | `baton_search` | 调用搜索层查询公开搜索服务；按 SharePolicy 脱敏后剥离当前赛事/赛季噪声（保留版本/CVE/引号/标识符），返回实际发送的 `query`、合并来源后的结果与状态（未配置/超时/错误/无结果）。 |
 | `baton_tools_list` | 工具层目录与可用性（内置元数据 + 本地 CLI），含 warnings。 |
-| `baton_tool_run` | 执行 `tools.toml` 中 enabled 且 `scope="local"` 的本地 CLI 工具：按模板渲染、POSIX shell 转义、会话工作目录、干净环境、输出上限与超时；非零退出/超时/截断/Web scanner 空结果时返回 `hints`。 |
+| `baton_tool_run` | 执行 `tools.toml` 中 enabled 且 `scope="local"` 的本地 CLI 工具：按模板渲染、POSIX shell 转义、会话工作目录、干净环境、输出上限与超时；Web fuzz 工具支持受控 `extra_args`；非零退出/超时/截断/Web scanner 空结果/pcap 空或触达上限时返回 `hints`。 |
+
+## 受控 extra_args（Web fuzz）
+
+CTF2 实测发现固定模板无法追加 `-ac` / `--exclude-length` / `-e .zip` 等必要过滤参数。现在 `baton_tool_run` 的 CLI 输入可传可选 `extra_args: string[]`（schema 中为可选 array of strings），**仅**以下 4 个工具开放：
+
+| 工具 | 允许的 flag（白名单） | 值格式 | 示例 |
+|---|---|---|---|
+| `ffuf` | `-ac`（无值）、`-e`、`-fs`、`-fl`、`-fw`、`-fc` | 扩展名列表 / 数字或范围列表 / 3 位状态码或范围列表 | `extra_args:["-ac","-e",".zip,.bak"]` |
+| `gobuster` | `--exclude-length`、`--xl`、`-x`、`--extensions`、`--force`（无值） | 长度/范围列表 / 扩展名列表 | `extra_args:["--exclude-length","28","-x","zip,bak"]` |
+| `dirsearch` | `-e`、`--extensions`、`-f`、`--force-extensions`、`-x`、`--exclude-status` | 扩展名列表 / 状态码或范围列表 | `extra_args:["-e","zip,bak","-f"]` |
+| `feroxbuster` | `-x`、`--extensions`、`-B`、`--collect-backups`（可选值）、`-C`、`--filter-status` | 扩展名列表 / 状态码或范围列表 | `extra_args:["-x","zip,bak"]`、`["--collect-backups"]` |
+
+- **按实际工具帮助校准**：ffuf 的 `-x` 是代理参数（不是扩展名），因此**不在**白名单内，扩展名请用 `-e`；ffuf 也没有 `--exclude-length`（用 `-fs`），gobuster 才有 `--exclude-length`/`--xl`。dirsearch 的 `-x` 是 `--exclude-status` 的别名；feroxbuster 的 `-B` 是 `--collect-backups` 的别名、`-C` 是 `--filter-status`。
+- **值格式**：扩展名列表匹配 `^[A-Za-z0-9_.-]+(,[A-Za-z0-9_.-]+)*$`；数字/长度列表支持 `28`、`100-200`、`10,20`；状态码列表支持 `404`、`403,404`、`500-599`。长 flag 也支持 `--flag=value` 单 token 形式（如 `--exclude-length=28`）。
+- **拒绝规则**：未知 flag、孤立的位置参数、缺少值、非字符串/非数组、空字符串、单 token >128 字符、总长度 >400 字符、超过 24 项，以及值/flag 中含空白、分号、`$`、反引号、管道、重定向、引号、括号、反斜杠或控制字符，都会返回明确的 `input.extra_args ...` 错误，不会生成部分命令。
+- **命令拼接**：通过校验的 token 会逐个用 POSIX 单引号转义后追加到模板命令末尾（与模板占位符同一套 `escapeShellArg`），例如：
+
+  ```text
+  '/usr/bin/ffuf' -w '/tmp/words.txt' -u 'http://target/FUZZ' '-ac' '-e' '.zip,.bak'
+  ```
+
+  校验发生在渲染前；不会把原始字符串直接拼进 shell。
+- **其他工具**：`echoer`/`pcap_triage`/`nmap` 等未开放工具传 `extra_args`（即使在 `baton_tool_run` 里）会被明确拒绝：`工具 X 不支持 extra_args：仅 ffuf、gobuster、dirsearch、feroxbuster 开放受控 extra_args；其他工具请使用模板字段或 DSH bash`。白名单外的 fuzz 参数仍请走 DSH `bash` 并保留原始输出。
+- 实现位于 `src/tools.ts`：`EXTRA_ARGS_PROFILES`、`extraArgsProfileFor`、`validateExtraArgs`、`buildCustomToolInputSchema`、`validateCustomToolInput`、`ToolManager.renderCommand`。`tools_catalog.json` 与本机 `tools.toml` 的 4 个工具 `prompt_usage` 已同步说明 `extra_args`。
+
+## pcap 分诊工具（`pcap_triage`）
+
+本机没有 tshark/tcpdump/capinfos；`pcap_triage` 是只读的 pcap/pcapng 分诊脚本，经 `baton_tool_run` 调用（catalog 条目 `pcap_triage`）：
+
+```sh
+# 通过 baton_tool_run（filename 必须是绝对路径；cwd 是当前会话目录）
+# tool: pcap_triage, input: {"filename": "/abs/path/capture.pcap", "mode": "overview"}
+# 或直接运行脚本
+python3 scripts/tools/pcap_triage.py --file /abs/path/capture.pcap --mode overview
+python3 scripts/tools/pcap_triage.py --file capture.pcap --mode dns
+python3 scripts/tools/pcap_triage.py --file capture.pcap --mode streams --top 10
+```
+
+`args_template` 为 `--file {filename} --mode {mode}`：通过 `baton_tool_run` 调用时 `filename` 与 `mode` 都是模板必填项（`filename` 建议绝对路径，也接受相对当前 cwd 的路径；首轮传 `mode=overview`）；直接运行脚本时 `--mode` 省略默认 `overview`。模式：
+
+| mode | 输出 |
+|---|---|
+| `overview`（默认，先跑） | 文件大小/格式/linktype、包数、时间范围、协议分布（包数/字节/占比）、top 双向会话（`IP:端口 <-> IP:端口`、包数/字节/时长）、DNS/HTTP 摘要 |
+| `conversations` | 全部双向会话（`--top` 控制数量，默认 20），含 TCP/UDP/ICMP/IP 会话 |
+| `streams` | 按方向聚合的 TCP/UDP 流：包数/字节/载荷字节 + 可打印载荷预览（二进制比例高时附 hex 前缀）；**不做完整 TCP 重组** |
+| `dns` | UDP/TCP 53（含 5353/5355）DNS 消息：id、查询名/类型、rcode、回答（A/AAAA/CNAME/NS/PTR/TXT/MX/SRV/SOA，支持压缩指针） |
+| `http` | TCP 载荷中的 HTTP 请求/响应首行、状态码、Host/Content-Type/Length/Server 等摘要（按包解析，不做完整重组） |
+| `strings` | 载荷中的可打印 ASCII（>=4）与 UTF-16LE 字符串，去重、带方向上下文 |
+
+- **只读/安全**：脚本只以 `rb` 打开输入；不写任何文件（无临时文件/导出）、不联网、不执行/反序列化包内容；pcapng 走 scapy 时会把 `XDG_CACHE_HOME`/`XDG_CONFIG_HOME`/`XDG_DATA_HOME` 指向 `/dev/null`，避免 scapy 导入时写 `~/.cache/scapy`（已用空 `HOME`/工作目录验证零落盘）；拒绝目录、设备、FIFO、套接字，符号链接只在目标为普通文件时只读解析；所有来自抓包的内容（DNS 名、HTTP 行、预览）都会转成终端安全文本，避免控制字符/ANSI 注入。
+- **解析后端**：classic pcap（LE/BE、微秒/纳秒）用**纯 Python** 解析（无第三方依赖）；pcapng 回退到 **scapy**（本机 2.8.0）。若缺少 scapy，classic pcap 仍可解析，pcapng 会明确报错 `pcapng 需要 scapy`。支持 linktype：Ethernet（含 VLAN）、Raw IP、Linux SLL/SLL2、BSD loopback；其他 linktype 仍统计包数/字节并在输出中提示未解析 L3/L4。
+- **有界**：默认 `--max-packets 50000`、`--max-seconds 20`（软超时，保留部分结果并标 `reached=max_seconds`）、`--top 20`、输出上限 256 KiB（`--max-output-bytes`，可调至 1 MiB）；工具层另有 1 MiB 输出上限与 60s 超时。触达上限时输出 `limit_note`，不能据此判定“无流量/不存在”。
+- **错误**：文件不存在/为空/非普通文件、格式不支持（含 magic）、pcap 截断、pcapng 缺 scapy、非法参数均以中文错误写入 stderr 并 exit 2，stdout 为空；正常/触达上限 exit 0。
+- **catalog/安装器复现**：`scripts/install/tools_catalog.json` 的 `pcap_triage` 条目带 `script: "scripts/tools/pcap_triage.py"` 与 `command: "pcap-triage"`；`scripts/install/configure_tools.py` 遇到 `script` 条目会生成 `wrappers/pcap-triage`（`exec <当前 python> <repo>/scripts/tools/pcap_triage.py "$@"`），并写入 `tools.toml` 的 `path`。因此重新运行安装器并加 `--force-config`（会先备份现有 `tools.toml`），或直接执行 `python3 scripts/install/configure_tools.py --catalog scripts/install/tools_catalog.json --output ~/.dsh/config/baton-layers/tools.toml --wrappers-dir ~/.dsh/config/baton-layers/wrappers`，即可复现本机 `~/.dsh/config/baton-layers/tools.toml` 中的条目，无需手工修改 `~/.local/bin`。已有安装若未加 `--force-config`，安装器按原策略保留现有 `tools.toml`，此时新工具不会自动出现。本机 `tools.toml` 更新前已备份为 `tools.toml.bak-p1-<timestamp>`。
+- **hints**：`baton_tool_run` 在 pcap 工具非零退出、空输出、超时、工具层截断，或脚本输出显示 `packets: 0` / `reached=max_packets|max_seconds` / `[output truncated` 时追加 pcap 提示：先跑 `overview` 看协议/时间/全部端口会话，再选 `conversations/streams/dns/http/strings`，必要时用 bash 加 `--max-packets/--top`。
 
 ## 控制面板
 
@@ -116,7 +181,7 @@ observer/candidates.json  # 观察层候选 Flag 状态（自动创建，0600）
 - **指纹**：**本地嵌入服务**卡（启动/停止、PID、健康、日志，以及可直接编辑并保存的 `script_path`/`python_path`/`host`/`port`/`start_timeout_secs`）；完整编辑 `[fingerprint]`（mode / kb_path / index_path / base_url / model / api_key_env / 只写 api_key / min_score / max_candidates / timeout / fusion / kb_share_allowed），展示 KB 全部状态字段，并可直接测试文本匹配。
 - **搜索**：编辑 `[search]` 全部字段（provider / base_url / api_key_env / 只写 api_key / timeout / max_results / count / need_content / ori_question / localization），展示 provider 状态并可执行真实测试搜索。
 - **对话**：编辑 legacy `[dialogue]` 字段与角色解析状态，展示两阶段调试结果（每步状态、模型、耗时、字符数、usage、错误）。
-- **工具**：内置工具启停、37+ 本地 CLI 工具的筛选/新增/编辑/删除/开关/标签/模板，以及只渲染不执行的命令预览。
+- **工具**：内置工具启停、39 个本地 CLI 工具（含 `pcap_triage`）的筛选/新增/编辑/删除/开关/标签/模板，以及只渲染不执行的命令预览。
 - **模型**：角色路由可视化与下拉选择、providers（含只写密钥与清除）、models 全参数、pools 管理；模型/角色状态解析结果实时展示。
 - **观察**：**会话范围**切换（当前会话 / 其他会话桶 / 全部会话聚合）、候选 Flag 列表（按状态筛选：全部/待确认/已确认/已排除）、来源（工具名 / call_id / 行号 / 摘录）、首次与决定时间、确认为 Flag / 排除 / 恢复待确认、清除已排除或清空全部、手动扫描任意文本；重复扫描同一文本不会产生重复候选。
 
@@ -144,9 +209,11 @@ node --test test/*.test.ts
 
 - `privacy`：私有标记/密钥/候选 Flag 脱敏与查询清洗。
 - `fingerprint`：KB 解析校验、v2 卡片字段解析/候选透传（`when/steps/verify/pitfalls/negative_result_checks/commands/trap_tags/evidence_wp`，不再因与 `steps`/`commands` 重复而隐藏 `highlights`/`verify`）、本地匹配评分/边界、内嵌回退、KB V2 发布包（CURRENT/manifest/APPROVED/哈希/撤回）、`resolve_reference` 各状态、embedding 外发门控与 mock 请求、local_model 索引与 meta 校验（含 `doc_text_version` 不一致 fail-closed）、RRF 融合。
-- `dialogue`：两阶段 mock 流程、organizer 失败回退、reasoning 失败/畸形 JSON 诊断、未配置/全脱敏不调用模型、建议与引用上限。
+- `dialogue`：两阶段 mock 流程、organizer 失败回退、reasoning 失败/畸形 JSON 诊断、未配置/全脱敏不调用模型、建议与引用上限，以及 **[dialogue] base_url 归一化**（根路径补 `/v1`、`/v1` 与自定义 `/api` 保持不变；router 层与 mock server 黑盒两种验证）。
 - `search`：provider 端点归一化、URL 合并/追踪参数清理、查询脱敏、DeepSeek/SearXNG/Tavily/Brave/DuckDuckGo mock 响应、错误/无结果/未配置区分。
 - `tools`：模板解析与 shell 转义、配置校验（拒绝 remote）、ToolManager 目录/校验/可用性、本地 CLI 执行（干净环境、非零退出、截断、取消、失败/截断/Web scanner 空结果的 `hints`）。
+- `extra_args`：4 个 Web fuzz 工具的 schema/白名单/值格式/最大数量与长度、`--flag=value`、渲染后 shell 单引号转义、未知 flag/孤立值/缺值/注入 payload 拒绝、非支持工具（含 `pcap_triage`）明确拒绝、执行时作为字面 argv 传入，以及 catalog prompt_usage 同步。
+- `pcap_triage`：合成 classic pcap 覆盖 `overview`/`conversations`/`dns`/`http`/`streams`/`strings`、时间/协议/会话/DNS 压缩指针/HTTP 头/字符串、只读（内容+mtime+目录不变）、相对路径与符号链接、缺失/格式不支持/截断/目录/空文件错误、`--max-packets`/`--max-seconds`/`--max-output-bytes` 上限、pcapng+scapy 与缺 scapy 行为、`configure_tools.py` 生成 wrapper、`baton_tool_run` 风格执行与 pcap hints。
 - `panel`：状态脱敏（不泄露密钥）、配置写入/回滚/保留未知段、工具保存保留 remote 条目、owner 路由鉴权与命令预览。
 - `observer`：检测形态/CJK/行号、跳过代码构造与 `*_t{数字}`、长行摘录窗口、规范化、候选入库/重复事件幂等/来源合并/持久化重载、人工决定与清除、工作区相对日志的安全读取（拒绝 `..`、绝对路径、符号链接）、`tools/result` 与 `tools/pre-execute` 钩子集成，以及 **ObserverHub 按会话分桶**（隔离、跨桶聚合、跨桶按 id 决定、会话键哈希防路径逃逸）。
 - `plugin`：8 个工具注册（含 `baton_fingerprint_peek`）、默认内嵌 KB 状态查询、配置目录加载、legacy 对话字段、工具执行入口、`systemPrompt` 引导段注册与 `enabled=false` 行为。
@@ -168,6 +235,8 @@ python3 scripts/eval/run_trap_eval.py --tier full
 - 基线：`data/knowledge/eval/trap_baseline.json`；依赖 8090 嵌入服务（query 向量）与当前 KB/索引。
 
 已用临时 `DSH_HOME` + 本机 loopback SSE mock 模型验证：DSH profile 可加载该包，模型请求中列出全部 8 个 `baton_*` 工具，并能实际调用 `baton_fingerprint_status`。另外用 headless Chrome 实际打开 DSH Web UI：左侧边栏出现 **Baton Layers** 入口，点击直接打开主面板；切换全部 7 个页签（含观察层）渲染无异常；预置 observer 候选后观察层正确显示 `待确认 1` 与候选详情；`/baton-layers/api/state` 在 owner 会话下返回迁移后的配置状态。
+
+安装器 dialogue preflight 已用本地 mock HTTP server 验证：根 base_url 请求 `/v1/models`、显式 `/v1` 与 `/api` 保持、200→OK、401→WARN（非阻断）、超时 5s→WARN（非阻断）、无配置/无 key→SKIP、`--skip-dialogue-preflight` 与 `BATON_SKIP_DIALOGUE_PREFLIGHT=1` 跳过，且输出不泄露 key/响应体。本机 `--check-only` 实测 `GET https://www.aivalux.com/v1/models -> HTTP 200`。
 
 ## 目录结构
 
@@ -192,3 +261,10 @@ dsh-plugins/baton-layers/
   test/*.test.ts               # 含 service_guidance.test.ts / fingerprint_auto.test.ts
   lib/client.js                   # DSH 设置面板浏览器侧 bundle（lazy-CJS）
 ```
+
+相关仓库文件（不在插件目录内）：
+
+- `scripts/tools/pcap_triage.py`：只读 pcap/pcapng 分诊脚本（可执行；经 catalog `script` 条目安装为 `wrappers/pcap-triage`）。
+- `scripts/install/tools_catalog.json`：`pcap_triage` 条目与 Web fuzz 工具的 `extra_args` prompt_usage。
+- `scripts/install/configure_tools.py`：解析 catalog，包括 `script` 条目 wrapper 生成；`--help` 可查看选项。
+- `scripts/install-dsh-baton-layers.sh`：安装/校验，含 dialogue preflight 与 `--skip-dialogue-preflight`。

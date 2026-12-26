@@ -1,5 +1,6 @@
 import { spawn } from 'node:child_process'
 import { existsSync, statSync } from 'node:fs'
+import { basename } from 'node:path'
 import { parseToml, type TomlObject } from './toml.ts'
 import { loadToolsConfigText } from './config.ts'
 import { charCount } from './util.ts'
@@ -25,6 +26,98 @@ const CLI_TITLE_MAX_CHARS = 100
 const CLI_TIMEOUT_DEFAULT_SECS = 60
 const CLI_TIMEOUT_MIN_SECS = 1
 const CLI_TIMEOUT_MAX_SECS = 600
+const EXTRA_ARGS_MAX_TOKEN_CHARS = 128
+const EXTRA_ARGS_MAX_CHARS = 400
+/** Reject shell metacharacters, whitespace, quotes and control characters before any allowlist check. */
+const EXTRA_ARGS_FORBIDDEN_RE = /[\s;|&$`<>()\\'"\x00-\x1f\x7f]/
+const EXTENSION_LIST_RE = /^[A-Za-z0-9_.-]+(?:,[A-Za-z0-9_.-]+)*$/
+const NUMBER_RANGE_LIST_RE = /^[0-9]+(?:-[0-9]+)?(?:,[0-9]+(?:-[0-9]+)?)*$/
+const HTTP_STATUS_LIST_RE = /^[0-9]{3}(?:-[0-9]{3})?(?:,[0-9]{3}(?:-[0-9]{3})?)*$/
+
+/** How an allowlisted extra flag consumes its value. */
+export type ExtraArgValueMode = 'none' | 'required' | 'optional'
+
+export interface ExtraArgFlagSpec {
+  flag: string
+  value: ExtraArgValueMode
+  valuePattern?: RegExp
+  valueHint?: string
+}
+
+export interface ExtraArgsProfile {
+  /** Human-readable tool/profile name used in error messages. */
+  tool: string
+  flags: ExtraArgFlagSpec[]
+  maxTokens: number
+  maxChars: number
+}
+
+const EXT_HINT = '扩展名列表，如 .zip,.bak 或 zip,bak（仅字母/数字/下划线/点/连字符/逗号）'
+const NUM_HINT = '数字或范围/列表，如 28、100-200、10,20'
+const STATUS_HINT = 'HTTP 状态码或范围/列表，如 404、403,404、500-599'
+
+/**
+ * Strict per-tool allowlist for `baton_tool_run` `input.extra_args`.
+ *
+ * Only Web fuzz tools are opened up. ffuf's `-x` is a proxy flag (not an
+ * extension flag), so it is intentionally NOT allowlisted; use `-e` for
+ * extensions. Flags not listed here must be passed via DSH `bash` instead.
+ */
+export const EXTRA_ARGS_PROFILES: Readonly<Record<string, ExtraArgsProfile>> = {
+  ffuf: {
+    tool: 'ffuf',
+    flags: [
+      { flag: '-ac', value: 'none' },
+      { flag: '-e', value: 'required', valuePattern: EXTENSION_LIST_RE, valueHint: EXT_HINT },
+      { flag: '-fs', value: 'required', valuePattern: NUMBER_RANGE_LIST_RE, valueHint: `响应大小过滤；${NUM_HINT}` },
+      { flag: '-fl', value: 'required', valuePattern: NUMBER_RANGE_LIST_RE, valueHint: `响应行数过滤；${NUM_HINT}` },
+      { flag: '-fw', value: 'required', valuePattern: NUMBER_RANGE_LIST_RE, valueHint: `响应词数过滤；${NUM_HINT}` },
+      { flag: '-fc', value: 'required', valuePattern: HTTP_STATUS_LIST_RE, valueHint: `响应状态码过滤；${STATUS_HINT}` },
+    ],
+    maxTokens: 24,
+    maxChars: EXTRA_ARGS_MAX_CHARS,
+  },
+  gobuster: {
+    tool: 'gobuster',
+    flags: [
+      { flag: '--exclude-length', value: 'required', valuePattern: NUMBER_RANGE_LIST_RE, valueHint: `排除的响应长度；${NUM_HINT}` },
+      { flag: '--xl', value: 'required', valuePattern: NUMBER_RANGE_LIST_RE, valueHint: `--exclude-length 的别名；${NUM_HINT}` },
+      { flag: '-x', value: 'required', valuePattern: EXTENSION_LIST_RE, valueHint: EXT_HINT },
+      { flag: '--extensions', value: 'required', valuePattern: EXTENSION_LIST_RE, valueHint: EXT_HINT },
+      { flag: '--force', value: 'none' },
+    ],
+    maxTokens: 24,
+    maxChars: EXTRA_ARGS_MAX_CHARS,
+  },
+  dirsearch: {
+    tool: 'dirsearch',
+    flags: [
+      { flag: '-e', value: 'required', valuePattern: EXTENSION_LIST_RE, valueHint: EXT_HINT },
+      { flag: '--extensions', value: 'required', valuePattern: EXTENSION_LIST_RE, valueHint: EXT_HINT },
+      { flag: '-f', value: 'none' },
+      { flag: '--force-extensions', value: 'none' },
+      { flag: '-x', value: 'required', valuePattern: HTTP_STATUS_LIST_RE, valueHint: `排除状态码；${STATUS_HINT}` },
+      { flag: '--exclude-status', value: 'required', valuePattern: HTTP_STATUS_LIST_RE, valueHint: `排除状态码；${STATUS_HINT}` },
+    ],
+    maxTokens: 24,
+    maxChars: EXTRA_ARGS_MAX_CHARS,
+  },
+  feroxbuster: {
+    tool: 'feroxbuster',
+    flags: [
+      { flag: '-x', value: 'required', valuePattern: EXTENSION_LIST_RE, valueHint: EXT_HINT },
+      { flag: '--extensions', value: 'required', valuePattern: EXTENSION_LIST_RE, valueHint: EXT_HINT },
+      { flag: '-B', value: 'optional', valuePattern: EXTENSION_LIST_RE, valueHint: `可选备份扩展名列表；${EXT_HINT}` },
+      { flag: '--collect-backups', value: 'optional', valuePattern: EXTENSION_LIST_RE, valueHint: `可选备份扩展名列表；${EXT_HINT}` },
+      { flag: '-C', value: 'required', valuePattern: HTTP_STATUS_LIST_RE, valueHint: `过滤状态码；${STATUS_HINT}` },
+      { flag: '--filter-status', value: 'required', valuePattern: HTTP_STATUS_LIST_RE, valueHint: `过滤状态码；${STATUS_HINT}` },
+    ],
+    maxTokens: 24,
+    maxChars: EXTRA_ARGS_MAX_CHARS,
+  },
+}
+
+export const EXTRA_ARGS_TOOL_NAMES: readonly string[] = Object.keys(EXTRA_ARGS_PROFILES)
 
 export interface CliToolConfig {
   title: string
@@ -202,13 +295,58 @@ export function autoPromptUsage(fields: string[], description: string): string {
   return `${obj}；${description.trim()}`
 }
 
-export function buildCustomToolInputSchema(fields: string[]): Record<string, unknown> {
+/** Resolve the extra_args allowlist profile by tool name or executable basename. */
+export function extraArgsProfileFor(toolName: string, toolPath?: string): ExtraArgsProfile | undefined {
+  const candidates: string[] = [toolName.trim().toLowerCase()]
+  if (toolPath) {
+    const base = basename(toolPath.trim()).toLowerCase()
+    candidates.push(base, base.replace(/\.(py|sh)$/, ''))
+  }
+  for (const candidate of candidates) {
+    if (candidate && Object.prototype.hasOwnProperty.call(EXTRA_ARGS_PROFILES, candidate)) {
+      return EXTRA_ARGS_PROFILES[candidate]
+    }
+  }
+  return undefined
+}
+
+function extraArgsProfileForSpec(spec: ToolSpec): ExtraArgsProfile | undefined {
+  // If a template itself declares `{extra_args}`, treat it as a normal field.
+  if (spec.fields.includes('extra_args')) return undefined
+  return extraArgsProfileFor(spec.name, spec.cli?.path)
+}
+
+function allowedExtraFlagsHint(profile: ExtraArgsProfile): string {
+  return profile.flags
+    .map(flag => {
+      if (flag.value === 'none') return flag.flag
+      if (flag.value === 'optional') return `${flag.flag}[=值]`
+      return `${flag.flag} <值>`
+    })
+    .join('、')
+}
+
+export function buildCustomToolInputSchema(
+  fields: string[],
+  extraArgsProfile?: ExtraArgsProfile,
+): Record<string, unknown> {
   const properties: Record<string, unknown> = {}
   for (const field of fields) {
     properties[field] = {
       type: 'string',
       minLength: 1,
       description: `必填参数 ${field}`,
+    }
+  }
+  if (extraArgsProfile && !fields.includes('extra_args')) {
+    properties.extra_args = {
+      type: 'array',
+      maxItems: extraArgsProfile.maxTokens,
+      items: { type: 'string', minLength: 1, maxLength: EXTRA_ARGS_MAX_TOKEN_CHARS },
+      description:
+        `可选受控额外参数（仅 ${extraArgsProfile.tool} 白名单）：${allowedExtraFlagsHint(extraArgsProfile)}。` +
+        '每个 flag 及其值各占一项；未知 flag、孤立位置参数、含空白/分号/$/反引号/管道/重定向/引号/换行的值会被拒绝。' +
+        '白名单外参数请改用 bash 并保留原始输出。示例见 prompt_usage。',
     }
   }
   return { type: 'object', required: [...fields], properties }
@@ -596,13 +734,16 @@ function compileCliSpec(name: string, cfg: CliToolConfig): ToolSpec {
   const fields = parseCommandTemplate(cfg.args_template)
   const description = cfg.description.trim()
   const promptUsage = cfg.prompt_usage?.trim() || autoPromptUsage(fields, description)
+  const extraArgsProfile = fields.includes('extra_args')
+    ? undefined
+    : extraArgsProfileFor(name, cfg.path)
   return {
     kind: 'custom',
     name,
     title: cfg.title.trim(),
     description,
     prompt_usage: promptUsage,
-    input_schema: buildCustomToolInputSchema(fields),
+    input_schema: buildCustomToolInputSchema(fields, extraArgsProfile),
     requires_materials: cfg.requires_materials,
     network: 'local',
     side_effects: ['在本地工作区执行 CLI 工具（非 OS 级沙箱）'],
@@ -619,11 +760,157 @@ function compileCliSpec(name: string, cfg: CliToolConfig): ToolSpec {
   }
 }
 
+/**
+ * Validate and flatten `input.extra_args` against the tool's allowlist.
+ * Returns shell-safe tokens in the original flag/value order. The caller is
+ * still responsible for POSIX shell escaping when rendering the command.
+ */
+export function validateExtraArgs(spec: ToolSpec, input: unknown): string[] {
+  const record =
+    typeof input === 'object' && input !== null && !Array.isArray(input)
+      ? (input as Record<string, unknown>)
+      : {}
+  const raw = record.extra_args
+  const profile = extraArgsProfileForSpec(spec)
+  if (!profile) {
+    if (raw !== undefined && raw !== null) {
+      throw new Error(
+        `工具 ${spec.name} 不支持 extra_args：仅 ${EXTRA_ARGS_TOOL_NAMES.join('、')} 开放受控 extra_args；其他工具请使用模板字段或 DSH bash`,
+      )
+    }
+    return []
+  }
+  if (raw === undefined || raw === null) return []
+  if (!Array.isArray(raw)) {
+    throw new Error('input.extra_args 必须是字符串数组（如 ["-ac","-e",".zip,.bak"]）')
+  }
+  if (raw.length > profile.maxTokens) {
+    throw new Error(`input.extra_args 最多允许 ${profile.maxTokens} 项，实际 ${raw.length} 项`)
+  }
+  const tokens: string[] = []
+  let totalChars = 0
+  for (let index = 0; index < raw.length; index += 1) {
+    const item = raw[index]
+    const position = index + 1
+    if (typeof item !== 'string') {
+      throw new Error(`input.extra_args 第 ${position} 项必须是字符串`)
+    }
+    if (!item.trim()) throw new Error(`input.extra_args 第 ${position} 项不能为空字符串`)
+    if (item.length > EXTRA_ARGS_MAX_TOKEN_CHARS) {
+      throw new Error(
+        `input.extra_args 第 ${position} 项过长：最多 ${EXTRA_ARGS_MAX_TOKEN_CHARS} 个字符，实际 ${item.length} 个`,
+      )
+    }
+    if (EXTRA_ARGS_FORBIDDEN_RE.test(item)) {
+      throw new Error(
+        `input.extra_args 第 ${position} 项包含不允许的字符（空白、分号、$、反引号、管道、重定向、引号、括号、反斜杠或换行等）：${JSON.stringify(item)}`,
+      )
+    }
+    totalChars += item.length
+    tokens.push(item)
+  }
+  if (totalChars > profile.maxChars) {
+    throw new Error(
+      `input.extra_args 总长度过长：最多 ${profile.maxChars} 个字符，实际 ${totalChars} 个`,
+    )
+  }
+  const validateValue = (flagSpec: ExtraArgFlagSpec, value: string, position: number): void => {
+    if (!value) {
+      throw new Error(`input.extra_args 第 ${position} 项：${flagSpec.flag} 缺少值（需要${flagSpec.valueHint ?? '受控值'}）`)
+    }
+    if (value.length > EXTRA_ARGS_MAX_TOKEN_CHARS) {
+      throw new Error(
+        `input.extra_args 第 ${position} 项：${flagSpec.flag} 的值过长（最多 ${EXTRA_ARGS_MAX_TOKEN_CHARS} 个字符）`,
+      )
+    }
+    if (EXTRA_ARGS_FORBIDDEN_RE.test(value)) {
+      throw new Error(
+        `input.extra_args 第 ${position} 项：${flagSpec.flag} 的值包含不允许的字符：${JSON.stringify(value)}`,
+      )
+    }
+    if (!flagSpec.valuePattern || !flagSpec.valuePattern.test(value)) {
+      throw new Error(
+        `input.extra_args 第 ${position} 项：${flagSpec.flag} 的值格式非法（需要${flagSpec.valueHint ?? '受控格式'}）：${JSON.stringify(value)}`,
+      )
+    }
+  }
+  const out: string[] = []
+  let cursor = 0
+  while (cursor < tokens.length) {
+    const token = tokens[cursor] as string
+    if (!token.startsWith('-')) {
+      throw new Error(
+        `input.extra_args 第 ${cursor + 1} 项必须是白名单 flag 引导的值，不能是孤立的位置参数：${JSON.stringify(token)}；允许：${allowedExtraFlagsHint(profile)}`,
+      )
+    }
+    let flag = token
+    let inlineValue: string | undefined
+    // Long flags may use the `--flag=value` form; short flags must be separate tokens.
+    if (token.startsWith('--')) {
+      const eq = token.indexOf('=')
+      if (eq >= 0) {
+        flag = token.slice(0, eq)
+        inlineValue = token.slice(eq + 1)
+      }
+    }
+    const flagSpec = profile.flags.find(spec => spec.flag === flag)
+    if (!flagSpec) {
+      throw new Error(
+        `input.extra_args 第 ${cursor + 1} 项：工具 ${spec.name} 不支持 flag ${JSON.stringify(flag)}（白名单：${allowedExtraFlagsHint(profile)}）`,
+      )
+    }
+    if (inlineValue !== undefined) {
+      if (flagSpec.value === 'none') {
+        throw new Error(`input.extra_args 第 ${cursor + 1} 项：${flag} 不接受值`)
+      }
+      validateValue(flagSpec, inlineValue, cursor + 1)
+      out.push(token)
+      cursor += 1
+      continue
+    }
+    if (flagSpec.value === 'none') {
+      out.push(flag)
+      cursor += 1
+      continue
+    }
+    const next = tokens[cursor + 1]
+    const hasSeparateValue = next !== undefined && !next.startsWith('-')
+    if (flagSpec.value === 'required') {
+      if (!hasSeparateValue) {
+        const exampleValue =
+          flagSpec.valuePattern === EXTENSION_LIST_RE
+            ? '.zip,.bak'
+            : flagSpec.valuePattern === HTTP_STATUS_LIST_RE
+              ? '404'
+              : '28'
+        throw new Error(
+          `input.extra_args 第 ${cursor + 1} 项：${flag} 需要一个值（需要${flagSpec.valueHint ?? '受控值'}；示例：["${flag}","${exampleValue}"]）`,
+        )
+      }
+      validateValue(flagSpec, next as string, cursor + 2)
+      out.push(flag, next as string)
+      cursor += 2
+      continue
+    }
+    // optional value
+    if (hasSeparateValue) {
+      validateValue(flagSpec, next as string, cursor + 2)
+      out.push(flag, next as string)
+      cursor += 2
+    } else {
+      out.push(flag)
+      cursor += 1
+    }
+  }
+  return out
+}
+
 export function validateCustomToolInput(spec: ToolSpec, input: unknown): void {
   if (typeof input !== 'object' || input === null || Array.isArray(input)) {
     throw new Error('input 必须是 JSON 对象')
   }
   const record = input as Record<string, unknown>
+  const extraArgsProfile = extraArgsProfileForSpec(spec)
   if (record._tool !== undefined) {
     if (typeof record._tool !== 'string') throw new Error('input._tool 必须是非空字符串')
     if (record._tool.trim() !== spec.name) {
@@ -632,6 +919,14 @@ export function validateCustomToolInput(spec: ToolSpec, input: unknown): void {
   }
   for (const key of Object.keys(record)) {
     if (key === '_tool') continue
+    if (key === 'extra_args' && !spec.fields.includes('extra_args')) {
+      if (!extraArgsProfile) {
+        throw new Error(
+          `工具 ${spec.name} 不支持 extra_args：仅 ${EXTRA_ARGS_TOOL_NAMES.join('、')} 开放受控 extra_args；其他工具请使用模板字段或 DSH bash`,
+        )
+      }
+      continue
+    }
     if (!spec.fields.includes(key)) throw new Error(`input 包含未知字段：${key}`)
   }
   for (const field of spec.fields) {
@@ -641,6 +936,9 @@ export function validateCustomToolInput(spec: ToolSpec, input: unknown): void {
     if (typeof value === 'boolean') continue
     if (typeof value !== 'string') throw new Error(`input.${field} 必须是字符串（数字/布尔会自动转字符串）`)
     if (!value.trim()) throw new Error(`input.${field} 不能为空字符串`)
+  }
+  if (extraArgsProfile && !spec.fields.includes('extra_args')) {
+    validateExtraArgs(spec, record)
   }
 }
 
@@ -877,9 +1175,16 @@ export class ToolManager {
     }
     if (!spec.enabled) throw new Error(`工具已禁用：${spec.name}`)
     validateCustomToolInput(spec, input)
-    const renderedArgs = renderCommandTemplate(spec.cli.args_template, input as Record<string, unknown>)
+    const record = input as Record<string, unknown>
+    const renderedArgs = renderCommandTemplate(spec.cli.args_template, record)
+    // Validated allowlisted extra args are appended after the fixed template
+    // and shell-quoted exactly like template placeholders (never concatenated raw).
+    const extraArgs = validateExtraArgs(spec, record)
     const path = escapeShellArg(spec.cli.path.trim())
-    return renderedArgs.trim() ? `${path} ${renderedArgs}` : path
+    const parts = [path]
+    if (renderedArgs.trim()) parts.push(renderedArgs)
+    if (extraArgs.length) parts.push(extraArgs.map(escapeShellArg).join(' '))
+    return parts.join(' ')
   }
 
   statusViews(availability: Record<string, boolean> = {}): ToolView[] {
@@ -1110,7 +1415,15 @@ export async function executeLocalCliTool(
       const tags = spec.cli.tags ?? []
       if (tags.includes('web') && tags.includes('scanner') && (!ok || !stdout.trim() || timedOut || truncated)) {
         hints.push(
-          'Web 扫描提示：先对随机不存在路径取基线判断硬/软 404；不要用 -fl/-fw 过滤 200 二进制（zip 常是 1 行 1 词）；检查响应原始字节/魔数（如 PK\\x03\\x04）；若命令带 -fc/-fs/-fl/-fw 等过滤，去掉过滤重跑一次核对；若当前模板无法追加 -ac/--exclude-length/-e .zip，改用 bash 执行并保留原始输出。',
+          'Web 扫描提示：先对随机不存在路径取基线判断硬/软 404；不要用 -fl/-fw 过滤 200 二进制（zip 常是 1 行 1 词）；检查响应原始字节/魔数（如 PK\\x03\\x04）；若命令带 -fc/-fs/-fl/-fw 等过滤，去掉过滤重跑一次核对；需要 -ac/--exclude-length/-e 时优先用受控 extra_args（ffuf 如 ["-ac","-e",".zip,.bak"]；gobuster 如 ["--exclude-length","28","-x","zip,bak"]；feroxbuster 如 ["-x","zip,bak"]；dirsearch 如 ["-e","zip,bak","-f"]），白名单外参数改用 bash 执行并保留原始输出。',
+        )
+      }
+      const pcapLike = tags.includes('pcap') || /\.pcap(?:ng)?\b/i.test(command)
+      const pcapLimited =
+        /packets: 0 processed|reached=(?:max_packets|max_seconds)|\[output truncated:/.test(stdout)
+      if (pcapLike && (!ok || !stdout.trim() || timedOut || truncated || pcapLimited)) {
+        hints.push(
+          'pcap 分诊提示：先跑 mode=overview 查看协议分布、时间范围与全部端口的会话，再按需选 conversations/streams/dns/http/strings；单次空/非零/超时/截断不等于无数据，请检查 stderr、max_packets 上限与输出截断；大文件可用 bash 调 scripts/tools/pcap_triage.py 并加 --max-packets/--top 缩小范围。',
         )
       }
       resolve({

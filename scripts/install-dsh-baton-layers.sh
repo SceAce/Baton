@@ -33,6 +33,7 @@ SKIP_TOOLS=0
 SKIP_VENV=0
 SKIP_SERVICE=0
 SKIP_TESTS=0
+SKIP_DIALOGUE_PREFLIGHT=0
 FORCE_CONFIG=0
 REFRESH_KB=0
 KB_ARCHIVE="${BATON_KB_ARCHIVE:-}"
@@ -59,6 +60,7 @@ Options:
   --skip-venv              Do not create an fp Python virtualenv if none exists
   --skip-service           Do not start serve_embeddings.py
   --skip-tests             Do not run plugin unit tests
+  --skip-dialogue-preflight  Do not probe [dialogue] base_url/models (also: BATON_SKIP_DIALOGUE_PREFLIGHT=1)
   --force-config           Overwrite existing config.toml / tools.toml (backup as .bak-<time>)
   --refresh-kb             Re-download/extract the release KB even if local KB files already exist
   --kb-archive <file>      Use this local KB archive instead of GitHub release download
@@ -81,6 +83,7 @@ while (($#)); do
     --skip-venv) SKIP_VENV=1; shift ;;
     --skip-service) SKIP_SERVICE=1; shift ;;
     --skip-tests) SKIP_TESTS=1; shift ;;
+    --skip-dialogue-preflight) SKIP_DIALOGUE_PREFLIGHT=1; shift ;;
     --force-config) FORCE_CONFIG=1; shift ;;
     --refresh-kb) REFRESH_KB=1; shift ;;
     --kb-archive) KB_ARCHIVE="${2:?}"; shift 2 ;;
@@ -176,6 +179,150 @@ find_fp_python() {
     [[ -n "$c" && -x "$c" ]] && { printf '%s\n' "$c"; return 0; }
   done
   return 1
+}
+
+# ---------------------------------------------------------------- dialogue preflight
+# Lightweight, non-blocking check of the legacy [dialogue] endpoint. Only runs
+# when both an api_key (or api_key_env) and base_url are configured. It
+# normalizes a root base_url to /v1 (same rule as src/llm.ts), sends GET
+# <base>/models with a 5s timeout, and never prints the key or response body.
+# A WARN never increments FAILURES; --check-only runs it too; skip with
+# --skip-dialogue-preflight or BATON_SKIP_DIALOGUE_PREFLIGHT=1.
+dialogue_preflight() {
+  if [[ "$SKIP_DIALOGUE_PREFLIGHT" == 1 || "${BATON_SKIP_DIALOGUE_PREFLIGHT:-0}" == "1" ]]; then
+    log "skip dialogue preflight (disabled)"
+    return 0
+  fi
+  if [[ "$DRY_RUN" == 1 ]]; then
+    log "would run dialogue preflight: GET <dialogue base_url>/models (timeout 5s, key/body not printed)"
+    return 0
+  fi
+  if [[ ! -f "$CONFIG_DIR/config.toml" ]]; then
+    log "SKIP dialogue preflight: config.toml missing"
+    return 0
+  fi
+  local raw status url code
+  raw="$(python3 - "$CONFIG_DIR/config.toml" <<'PY'
+import os
+import socket
+import sys
+import urllib.error
+import urllib.request
+from urllib.parse import quote, urlsplit, urlunsplit
+
+
+def emit(status, url, code):
+    print(f"{status}|{url}|{code}")
+
+
+try:
+    import tomllib
+    with open(sys.argv[1], "rb") as fh:
+        data = tomllib.load(fh)
+except Exception:
+    emit("SKIP", "-", "config_parse_error")
+    raise SystemExit(0)
+
+dlg = data.get("dialogue") if isinstance(data.get("dialogue"), dict) else {}
+base = str(dlg.get("base_url") or "").strip()
+key = str(dlg.get("api_key") or "").strip()
+if not key:
+    env_name = str(dlg.get("api_key_env") or "").strip()
+    if env_name:
+        key = os.environ.get(env_name, "").strip()
+if not base or not key:
+    emit("SKIP", "-", "dialogue api_key/base_url not both configured")
+    raise SystemExit(0)
+
+try:
+    parts = urlsplit(base)
+    if parts.scheme not in ("http", "https") or not parts.hostname:
+        emit("WARN", "-", "invalid_url")
+        raise SystemExit(0)
+    host = parts.hostname
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = host + (f":{parts.port}" if parts.port else "")
+    netloc = netloc.replace("|", "%7C")
+    path = parts.path.rstrip("/")
+    if path.endswith("/chat/completions"):
+        path = path[: -len("/chat/completions")]
+    if path == "":
+        path = "/v1"
+    models_url = urlunsplit((parts.scheme, netloc, quote(path + "/models", safe="/%:@!$&'()*+,;=-._~"), "", ""))
+except Exception:
+    emit("WARN", "-", "invalid_url")
+    raise SystemExit(0)
+
+
+class NoRedirect(urllib.request.HTTPRedirectHandler):
+    # Never follow redirects: prevents the bearer key from being forwarded to
+    # another host and keeps the probe single-request.
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
+request = urllib.request.Request(
+    models_url,
+    method="GET",
+    headers={"Authorization": f"Bearer {key}", "Accept": "application/json", "User-Agent": "Baton/0.1"},
+)
+opener = urllib.request.build_opener(NoRedirect)
+try:
+    with opener.open(request, timeout=5) as response:
+        code = response.status
+        response.read(1024)
+    emit("OK", models_url, str(code))
+except urllib.error.HTTPError as exc:
+    try:
+        exc.read(1024)
+    except Exception:
+        pass
+    emit("WARN", models_url, str(exc.code))
+except Exception as exc:
+    reason = getattr(exc, "reason", exc)
+    text = str(reason).lower()
+    if isinstance(reason, (TimeoutError, socket.timeout)) or "timed out" in text or "timeout" in type(exc).__name__.lower():
+        emit("WARN", models_url, "timeout")
+    else:
+        emit("WARN", models_url, f"error:{type(exc).__name__}")
+PY
+)" || raw="WARN|-|script_error"
+  IFS='|' read -r status url code <<<"$raw"
+  case "${status:-WARN}" in
+    OK)
+      log "OK  dialogue preflight: GET $url -> HTTP ${code:-200}（key 与响应体不输出）"
+      ;;
+    WARN)
+      case "${code:-}" in
+        401|403)
+          warn "WARN dialogue preflight: GET $url -> HTTP $code；对话服务鉴权失败，请检查 [dialogue].api_key、模型与 base_url（不阻断安装）"
+          ;;
+        timeout)
+          warn "WARN dialogue preflight: GET $url 超时（5s）；请检查 [dialogue].base_url、网络/代理与对话服务状态（不阻断安装）"
+          ;;
+        invalid_url)
+          warn "WARN dialogue preflight: [dialogue].base_url 无效（需要 http/https URL）；请检查配置（不阻断安装）"
+          ;;
+        *)
+          warn "WARN dialogue preflight: GET $url -> ${code:-unknown}；请检查 [dialogue].base_url、模型端点与对话服务状态（不阻断安装）"
+          ;;
+      esac
+      ;;
+    SKIP)
+      if [[ "$code" == "config_parse_error" ]]; then
+        log "SKIP dialogue preflight: 无法解析 config.toml"
+      elif [[ "$code" == "dialogue api_key/base_url not both configured" ]]; then
+        log "SKIP dialogue preflight: [dialogue] 未同时配置 api_key 与 base_url"
+      else
+        log "SKIP dialogue preflight: ${code:-not configured}"
+      fi
+      ;;
+    *)
+      warn "WARN dialogue preflight: 检查未完成（${code:-unknown}）；不阻断安装"
+      ;;
+  esac
+  return 0
 }
 
 # ---------------------------------------------------------------- basic checks
@@ -442,6 +589,9 @@ NODE
   else
     warn "WARN embedding service not healthy at $HEALTH_URL; fingerprint live smoke skipped"
   fi
+  # Config/service checks are done; probe the optional [dialogue] endpoint.
+  # WARN only (never increments FAILURES) and runs with --check-only too.
+  dialogue_preflight
   if [[ -f "$ROOT_DIR/scripts/eval/run_trap_eval.py" && -f "$ROOT_DIR/data/knowledge/eval/trap_cases.jsonl" ]]; then
     if http_ok "$HEALTH_URL"; then
       if ( cd "$ROOT_DIR" && python3 scripts/eval/run_trap_eval.py --tier smoke >/tmp/baton-trap-smoke.log 2>&1 ); then
@@ -486,7 +636,7 @@ Next steps:
        baton_fingerprint_match       -> e.g. 'Java 反序列化 CommonsCollections6...'
                                         or trap symptom 'fuzz 扫不到 www.zip 备份 软404'
        baton_tools_list              -> local tools from $CONFIG_DIR/tools.toml
-       baton_tool_run                -> e.g. checksec/file on a scratch binary
+       baton_tool_run                -> e.g. checksec/file; pcap_triage overview on a .pcap; ffuf with extra_args
        baton_search                  -> only if DEEPSEEK_API_KEY (or configured provider) is set
        baton_dialogue_ask            -> only if a dialogue model is configured
   4. For full tool/layer configuration + live validation, give the README agent

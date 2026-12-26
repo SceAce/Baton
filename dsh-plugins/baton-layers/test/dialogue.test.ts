@@ -1,7 +1,11 @@
 import test from 'node:test'
 import assert from 'node:assert/strict'
 import { createServer, type IncomingMessage, type ServerResponse } from 'node:http'
-import { DialogueService } from '../src/dialogue.ts'
+import { DialogueService, normalizeDialogueBaseUrl } from '../src/dialogue.ts'
+import {
+  normalizeChatUrl,
+  routerFromDialogueConfig,
+} from '../src/llm.ts'
 import { defaultSharePolicy, makeSharePolicy } from '../src/privacy.ts'
 
 interface Capture {
@@ -11,7 +15,7 @@ interface Capture {
 
 async function startMock(
   handler: (request: Capture, index: number) => { status?: number; body: unknown },
-): Promise<{ url: string; requests: Capture[]; close: () => Promise<void> }> {
+): Promise<{ url: string; root: string; requests: Capture[]; close: () => Promise<void> }> {
   const requests: Capture[] = []
   const server = createServer((req: IncomingMessage, res: ServerResponse) => {
     let raw = ''
@@ -31,8 +35,10 @@ async function startMock(
   await new Promise<void>(resolve => server.listen(0, '127.0.0.1', resolve))
   const address = server.address()
   if (!address || typeof address === 'string') throw new Error('no address')
+  const root = `http://127.0.0.1:${address.port}`
   return {
-    url: `http://127.0.0.1:${address.port}/v1`,
+    url: `${root}/v1`,
+    root,
     requests,
     close: () => new Promise<void>(resolve => server.close(() => resolve())),
   }
@@ -225,5 +231,88 @@ test('dialogue: accepts markdown fenced JSON and caps suggestions/refs', async (
     assert.equal(outcome.suggestions[0]?.evidence_refs.length, 20)
   } finally {
     await mock.close()
+  }
+})
+
+test('dialogue: base_url root normalization adds /v1 only when no path is configured', async () => {
+  // Unit-level contract requested by CTF2: root base URLs get /v1, explicit
+  // /v1 or custom non-root paths are preserved.
+  assert.equal(normalizeDialogueBaseUrl('https://host'), 'https://host/v1')
+  assert.equal(normalizeDialogueBaseUrl('https://host/'), 'https://host/v1')
+  assert.equal(normalizeDialogueBaseUrl('https://host/v1'), 'https://host/v1')
+  assert.equal(normalizeDialogueBaseUrl('https://host/v1/'), 'https://host/v1')
+  assert.equal(normalizeDialogueBaseUrl('https://host/api'), 'https://host/api')
+  assert.equal(normalizeDialogueBaseUrl('https://host/api/'), 'https://host/api')
+  assert.throws(() => normalizeDialogueBaseUrl('not a url'), /base_url/)
+  // legacy_dialogue chat URL: root goes to /v1/chat/completions, custom prefix stays.
+  assert.equal(normalizeChatUrl('https://host', 'legacy_dialogue'), 'https://host/v1/chat/completions')
+  assert.equal(normalizeChatUrl('https://host/', 'legacy_dialogue'), 'https://host/v1/chat/completions')
+  assert.equal(normalizeChatUrl('https://host/v1', 'legacy_dialogue'), 'https://host/v1/chat/completions')
+  assert.equal(normalizeChatUrl('https://host/api', 'legacy_dialogue'), 'https://host/api/chat/completions')
+  // Provider (openai_compatible) URL semantics are untouched by the dialogue fix.
+  assert.equal(normalizeChatUrl('https://host', 'openai_compatible'), 'https://host/v1/chat/completions')
+  assert.equal(normalizeChatUrl('https://host/api', 'openai_compatible'), 'https://host/api/v1/chat/completions')
+  // routerFromDialogueConfig normalizes only the legacy dialogue base URL.
+  const router = routerFromDialogueConfig({
+    base_url: 'https://host',
+    small_model: 'small',
+    reasoning_model: 'reason',
+    timeout_secs: 5,
+  })
+  const internal = router as unknown as { providers: Record<string, { base_url: string }> }
+  assert.equal(internal.providers['openai-compatible']?.base_url, 'https://host/v1')
+  // Invalid URLs still surface at request time instead of throwing during setup.
+  assert.doesNotThrow(() =>
+    routerFromDialogueConfig({
+      base_url: 'not-a-url',
+      small_model: 'small',
+      reasoning_model: 'reason',
+      timeout_secs: 5,
+    }),
+  )
+
+  // Black-box: a root base URL (the CTF2 failure mode) must reach /v1/chat/completions.
+  const mock = await startMock((_req, index) => ({
+    body:
+      index === 0
+        ? chatResponse('summary')
+        : chatResponse(JSON.stringify({ suggestions: [{ text: 's', rationale: 'r' }] })),
+  }))
+  try {
+    const service = new DialogueService({
+      base_url: mock.root,
+      small_model: 'small',
+      reasoning_model: 'reason',
+      timeout_secs: 10,
+    })
+    const outcome = await service.consult({ question: 'q', context: 'c' })
+    assert.equal(outcome.status, 'ok')
+    assert.equal(mock.requests.length, 2)
+    assert.equal(mock.requests[0]?.path, '/v1/chat/completions')
+    assert.equal(mock.requests[1]?.path, '/v1/chat/completions')
+  } finally {
+    await mock.close()
+  }
+
+  // Black-box: custom non-root path stays as configured (no extra /v1).
+  const mockApi = await startMock((_req, index) => ({
+    body:
+      index === 0
+        ? chatResponse('summary')
+        : chatResponse(JSON.stringify({ suggestions: [{ text: 's', rationale: 'r' }] })),
+  }))
+  try {
+    const service = new DialogueService({
+      base_url: `${mockApi.root}/api`,
+      small_model: 'small',
+      reasoning_model: 'reason',
+      timeout_secs: 10,
+    })
+    const outcome = await service.consult({ question: 'q', context: 'c' })
+    assert.equal(outcome.status, 'ok')
+    assert.equal(mockApi.requests[0]?.path, '/api/chat/completions')
+    assert.equal(mockApi.requests[1]?.path, '/api/chat/completions')
+  } finally {
+    await mockApi.close()
   }
 })

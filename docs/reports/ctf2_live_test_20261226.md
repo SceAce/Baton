@@ -69,3 +69,22 @@
 | P2-2 trap 卡需症状措辞 | 设计使然（trap 卡 fingerprint 即症状）；后续可在检索层做“证据→症状”自动改写或候选附带 trap 查询建议 | 记录为 P2 后续 |
 
 > 说明：本报告第二至五节是 10:40–10:48 的 live 快照（2076 条 KB）；11:35 另修复了本地 `[dialogue].base_url` 缺 `/v1`（详见第六节 P0-1），该配置不在 release 资产内、重启 DSH 生效；之后新增 28 张 WP、P0/playbook、ret2text 与 3 张旧卡补全，最终条数与哈希见 `docs/releases/` 与 `kb_stats.json`。最终 live 复测需重启 DSH 加载最新插件/KB（安装器 `--check-only` 与 `scripts/eval/run_trap_eval.py` 可离线验证）。
+
+## 七、P1 轮次修复与复验（12:10–12:30）
+
+> 第六节是 11:05–11:30 的修复记录；以下为收到“继续 P0/P1/P2”后的第二轮实现，已覆盖第六节中列为“未修/待优化”的项。
+
+| 原问题 | 第二轮实现 | 验证 |
+|---|---|---|
+| P1-3 扫描模板无法传过滤参数 | `baton_tool_run` 新增受控 `input.extra_args`（仅 ffuf/gobuster/dirsearch/feroxbuster；白名单 flag + 值格式；拒绝未知 flag、位置参数、shell 元字符/空白/引号/反引号/管道/重定向；schema 可选 array，max 24 项/128 字符/400 总长）。**ffuf 用 `-e`（`-x` 是代理，不进白名单），gobuster 用 `--exclude-length/-x`，dirsearch 用 `-e/-f/--exclude-status`，ferox 用 `-x/-B/-C`**。hints/prompt_usage/工具描述同步 | `test/extra_args.test.ts` 9 pass；真实 ToolManager 渲染 ffuf `["-ac","-e",".zip,.bak"]` 通过；ffuf `-x`、checksec `extra_args` 被拒；全量 129 pass |
+| P1-4 无 pcap 工具 | 新增只读 `scripts/tools/pcap_triage.py`（755 行；classic pcap 纯 Python + pcapng/scapy 回退；overview/conversations/streams/dns/http/strings；不写盘/不联网/不执行内容；`--max-packets/--max-seconds/--top/--max-output-bytes` 有界；tshark 缺失可用）。catalog + `configure_tools.py` script 条目 → wrapper `wrappers/pcap-triage`；本机 tools.toml 39 工具（备份 `tools.toml.bak-p1-20261226-120130`） | `test/pcap_triage.test.ts` 12 pass；合成 6 包 DNS/HTTP/SIP/字符串 pcap 各 mode 通过；`python3 -S` 无 scapy classic 通过；只读/mtime/目录不变；空/截断/坏 magic exit 2 |
+| P0-1 dialogue 403/超时 | 代码侧 `normalizeDialogueBaseUrl`：根路径/无路径自动补 `/v1`，`/v1`、`/api` 保持不变；`normalizeChatUrl(..., 'legacy_dialogue')` 同步；`routerFromDialogueConfig` 应用。安装器增加 dialogue preflight（`GET <normalized>/models`，5s，不打印 key/响应体；200 OK，401/403/超时 WARN 不阻断；`--skip-dialogue-preflight` 可跳过） | `dialogue.test.ts` 新增 mock 黑盒通过；`--check-only --profile web --skip-tests` 实测 `OK dialogue preflight: GET https://www.aivalux.com/v1/models -> HTTP 200`，全部自动校验通过 |
+| P2-2 trap 卡依赖症状措辞 | 新增 `trap_suggest.ts` + `FingerprintResult.trap_candidates/trap_query`：主检索后**至多一次**独立补检索（仅证据型查询、主候选无 trap、无显性症状时）；只把 `tech_kind=trap` 放入 `trap_candidates`（top 3），主 `candidates` 排序逐字段不变；`trap_query` 可复用；失败/超时吞掉不影响主结果；配置 `trap_supplement`/`trap_timeout_ms`（默认开/8s）与 per-call `{trapSupplement:false}`；auto fingerprint 用 per-call false（避免二次调用超出 peek 预算；peek 仍只返回主候选） | `test/fingerprint_trap_suggest.test.ts` 12 pass；集成（2124 KB/8090）：`level0 checksec…` → 主 top1 `tech:pwn-ret2text` 0.513 + `trap_candidates` `tech:trap-pwn-triage` 0.624；`Dangerous RSA n e=3 c` → `trap-crypto-oracle-encoding` 0.642；`voip pcap` → `trap-forensics-hidden-data` 0.592；`ThinkPHP 6.0.0RC4 /www.zip` → `trap-web-backup-source-recon` 0.635；症状查询不重复调用；`external_calls` 2/1 如实记账 |
+| P2-1 旧卡 v2 字段稀疏 | 第二轮对旧 190 tech / 300 wp 中缺字段的卡运行 `enrich_card_v2.py`（`--only-missing --no-think --batch-size 4`；no-think 经本机实测输出质量可用、速度快 3–5 倍）；先 tech 后 wp；最终填充数以 `kb_stats.json` 为准 | 8 张 tech 试跑输出（pitfalls/neg 各 3 条，含具体寄存器/工具坑点）人工抽查通过；全量结果见后续 `kb_stats.json` 与 `p1_improvements_20261226.md` |
+| P2-4 checksec TERM / P2-5 digest URL | 已完成（TERM=xterm；digest 脱敏 system-reminder/URL/env/flag 形态；peek 4s） | 单测 + 全量 129 pass |
+
+补充：
+- `baton_fingerprint_match` 描述与 guidance 已说明 `trap_candidates`（仅 trap）与 `trap_query`、`extra_args` 白名单、`pcap_triage` 用法。
+- `baton_fingerprint_peek` 不触发 trap 补检索、仅主候选；需要 trap 卡/症状建议时调 `baton_fingerprint_match`（已在描述/guidance 标注）。
+- 安装器 `--check-only` 复验（2124 KB，12:25）：KB/index/meta 一致、38→39 local tools、8090 健康、指纹 smoke、Trap 卡+v2、Trap replay 7/7、dialogue preflight 200 全部通过。
+- 本轮尚未重启 DSH：129 全量测试、installer check-only、直接 Node 集成均针对新代码/新 KB；live 复验需用户重启 DSH（加载新插件 + 最终 KB）。

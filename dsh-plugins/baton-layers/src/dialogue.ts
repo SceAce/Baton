@@ -17,6 +17,10 @@ import {
 import { defaultSharePolicy, sanitizeText } from './privacy.ts'
 import { charCount, elapsedMs, nonEmpty, truncateHard } from './util.ts'
 
+// Re-exported so dialogue callers can normalize `[dialogue].base_url` with the
+// same rule used by `routerFromDialogueConfig` (root -> /v1; custom paths kept).
+export { normalizeDialogueBaseUrl } from './llm.ts'
+
 const USER_AGENT = 'Baton/0.1'
 const QUESTION_MAX_CHARS = 1200
 const CONTEXT_MAX_CHARS = 12_000

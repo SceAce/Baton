@@ -58,6 +58,20 @@ export interface FingerprintResult {
   duration_ms: number
   usage?: ModelUsage
   external_calls: number
+  /**
+   * Trap cards (`tech_kind === 'trap'`) found by an evidence→symptom
+   * supplement retrieval. Absent when the supplement was not attempted (main
+   * failure, disabled, already symptom-shaped, or the primary candidates
+   * already contain a trap card). The primary `candidates` ranking is never
+   * reordered, filtered, or extended by this field.
+   */
+  trap_candidates?: FingerprintCandidate[]
+  /**
+   * Domain symptom query suggestion (`trap_query`) the caller/model can reuse
+   * as the next free-text query. Set whenever the query carried usable domain
+   * evidence and the primary retrieval did not fail.
+   */
+  trap_query?: string
 }
 
 export interface ProbeLike {
@@ -198,6 +212,16 @@ export interface DialogueRequest {
 
 export type FingerprintMode = 'local' | 'embedding' | 'local_model' | 'unconfigured'
 
+/** Per-call options for FingerprintService.matchText / matchMaterial. */
+export interface FingerprintMatchOptions {
+  /**
+   * Run the evidence→symptom trap supplement for this call (default true).
+   * Pass false for latency-sensitive internal callers (e.g. auto fingerprint)
+   * to keep the legacy single-call shape and omit trap_query/trap_candidates.
+   */
+  trapSupplement?: boolean
+}
+
 export interface FingerprintConfig {
   mode: FingerprintMode
   base_url?: string
@@ -213,6 +237,13 @@ export interface FingerprintConfig {
   max_candidates: number
   fusion: boolean
   kb_share_allowed: boolean
+  /**
+   * Run one evidence→symptom trap supplement retrieval after a successful
+   * primary match (default true). Set false to keep the legacy single call.
+   */
+  trap_supplement?: boolean
+  /** Time budget in ms for the single supplement call (default capped at 8s). */
+  trap_timeout_ms?: number
 }
 
 export interface ProviderConfig {

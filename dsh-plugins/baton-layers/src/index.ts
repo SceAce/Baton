@@ -251,7 +251,10 @@ export function apply(ctx: Context, rawConfig: BatonLayersConfig = {}): void {
   const holder: RuntimeHolder = createRuntimeHolder(configDir)
   const rt = () => holder.runtime
   const autoFp = new FingerprintAutoCache({
-    match: digest => rt().fingerprint.matchText(digest, defaultSharePolicy()),
+    // Auto pre-warm uses one bounded primary call: the evidence→symptom trap
+    // supplement would double latency and exceed the peek budget, and the
+    // auto snapshot only forwards primary `candidates`.
+    match: digest => rt().fingerprint.matchText(digest, defaultSharePolicy(), { trapSupplement: false }),
   })
   const autoSeeds = new Map<string, { goal: string; observations: string[]; hypothesis: string }>()
   const autoToolNames = new Map<string, string>()
@@ -449,7 +452,7 @@ export function apply(ctx: Context, rawConfig: BatonLayersConfig = {}): void {
   register(
     makeTool(
       'baton_fingerprint_match',
-      'Baton 指纹层：把当前掌握的任何信息拿到知识库匹配，获取提示/技术/教程类参考（全流程可用，不限开局）。text 传入自由文本线索（魔数、报错、函数名、疑似算法、命令输出片段、假设等）；filename/kind/probe/local_text 用于材料结构化匹配。返回候选、分数、来源、匹配字段与固定 KB 引用；候选还带可执行卡片字段（when/steps/verify/pitfalls/negative_result_checks/commands/trap_tags/difficulty/evidence_wp，旧卡或空字段会省略）。遇到“工具说没有/扫不到/失败”时把症状也作为 text 检索 trap 卡。候选是线索，需自行验证。支持 local/embedding/local_model 与 hybrid 融合。',
+      'Baton 指纹层：把当前掌握的任何信息拿到知识库匹配，获取提示/技术/教程类参考（全流程可用，不限开局）。text 传入自由文本线索（魔数、报错、函数名、疑似算法、命令输出片段、假设等）；filename/kind/probe/local_text 用于材料结构化匹配。返回候选、分数、来源、匹配字段与固定 KB 引用；候选还带可执行卡片字段（when/steps/verify/pitfalls/negative_result_checks/commands/trap_tags/difficulty/evidence_wp，旧卡或空字段会省略）。遇到“工具说没有/扫不到/失败”时把症状也作为 text 检索 trap 卡。对证据型查询（主候选未含 trap 卡时），还会额外返回 `trap_candidates`（仅 `tech_kind=trap` 的防坑卡）与可复用的 `trap_query`；主 `candidates` 排序不变，请交叉核对 trap 卡再定结论。候选是线索，需自行验证。支持 local/embedding/local_model 与 hybrid 融合。',
       {
         text: { type: 'string', description: '可选：自由文本线索（魔数、报错、函数名、疑似算法、命令输出片段、假设、想确认的技术方向等）；全流程随时可用。可与 filename/kind/probe 同时传，会合并成一次查询' },
         filename: { type: 'string', description: '可选：材料文件名（没有实际文件名时也可省略；只传 text 即文本检索）' },
@@ -515,7 +518,7 @@ export function apply(ctx: Context, rawConfig: BatonLayersConfig = {}): void {
   register(
     makeTool(
       'baton_fingerprint_peek',
-      '取回本会话后台预热的指纹匹配快照。后台每 30 秒把当前情况摘要成指纹并缓存（不推送消息）；本工具按需返回：缓存命中直接给（含 age_ms 与 digest），状态变了就当场补算（≤4s）；过期只标 stale 不阻塞。',
+      '取回本会话后台预热的指纹匹配快照（主候选；不触发证据→症状 trap 补检索）。后台每 30 秒把当前情况摘要成指纹并缓存（不推送消息）；本工具按需返回：缓存命中直接给（含 age_ms 与 digest），状态变了就当场补算（≤4s）；过期只标 stale 不阻塞。需要 trap 卡/症状查询建议时调用 `baton_fingerprint_match`。',
       {},
       async (_args, exec) => {
         const sessionId = sessionIdFromAgent(asRecord(exec).agent)
@@ -653,7 +656,7 @@ export function apply(ctx: Context, rawConfig: BatonLayersConfig = {}): void {
   register(
     makeTool(
       'baton_tool_run',
-      '按 Baton 工具层配置执行一个本地 CLI 工具。仅支持 tools.toml 中 enabled 且 scope=local 的工具；参数按模板渲染并做 POSIX shell 转义，使用会话工作目录、干净环境和输出上限。路径参数（filename 等）必须传绝对路径：工作目录是当前会话目录，不是此前 bash 里 cd 的目录。内置任务类型（shell/search/等）请使用 dsh 原生工具，不走本入口。',
+      '按 Baton 工具层配置执行一个本地 CLI 工具。仅支持 tools.toml 中 enabled 且 scope=local 的工具；参数按模板渲染并做 POSIX shell 转义，使用会话工作目录、干净环境和输出上限。Web fuzz 工具（ffuf/gobuster/dirsearch/feroxbuster）可在 input 里传受控 extra_args（字符串数组，如 ["-ac","-e",".zip,.bak"]；仅白名单 flag 与受控值被接受，未知 flag/含 shell 元字符的值会被拒绝），其余工具不支持 extra_args。路径参数（filename 等）必须传绝对路径：工作目录是当前会话目录，不是此前 bash 里 cd 的目录。内置任务类型（shell/search/等）请使用 dsh 原生工具，不走本入口。',
       {
         name: { type: 'string', required: true, description: 'tools.toml 中的本地 CLI 工具名' },
         input: {

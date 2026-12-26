@@ -20,4 +20,9 @@
 | `cards/p0_cards_20261226.jsonl` | P0/playbook 卡片（qwen4 按大纲+证据生成，reviewed 后入 KB） |
 | `ctf2_live_test_20261226.md` | CTF2 实测：ThinkPHP/iamthinking、BackupFile、Pwn/Reverse/Crypto/Misc/Forensics 与层问题 |
 
+| `eval_2124_20261226.md` | old_eval 160 条在 2124 KB 的回归评测（与 1957/2069 基线对比；最终 KB 重跑） |
+| `trap_retrieval_20261226.md` | 证据→症状 trap 补检索（`trap_candidates`/`trap_query`）设计与 2124 KB 集成验证 |
+| `p1_improvements_20261226.md` | P1 轮次汇总：extra_args / pcap / dialogue / trap 补检索 / 评测 / P2 评估 |
+| `p2_doc_text_v2_analysis_20261226.md` | P2 评估：v2 字段与 `build_kb_text`/`max_length` 的 token 匹配度（未改索引） |
+
 > 这些记录描述的是开发/评测过程；其中的 flag 为历史占位/已脱敏，不应用于任何实际题目。

@@ -77,7 +77,7 @@
    "description": "目录和文件路径扫描。",
    "scope": "local",
    "args_template": "-u {url} -w {wordlist}",
-   "prompt_usage": "url=目标 URL；wordlist=字典文件路径。本模板固定 -u/-w：默认会自动校准软 404，但普通词不会自动扩展 .zip（www 不会变成 www.zip）；用显式含 www.zip/backup.zip 的字典，或 bash 里加 -e zip -f；注意 429 限速可能被 skip-on-status 跳过。",
+   "prompt_usage": "url=目标 URL；wordlist=字典文件路径。模板固定 -u/-w；可选 extra_args 追加受控参数：-e <扩展名列表，如 zip,bak>、-f（强制扩展名）、--exclude-status <状态码列表，如 301,500-599>（别名 -x），例如 extra_args:[\"-e\",\"zip,bak\",\"-f\"]。默认会自动校准软 404，但普通词不会自动扩展 .zip（www 不会变成 www.zip）；注意 429 限速可能被 skip-on-status 跳过；白名单外参数用 bash。",
    "timeout_secs": 180,
    "requires_materials": false,
    "use_sudo": false,
@@ -111,7 +111,7 @@
    "description": "递归式 Web 内容发现。",
    "scope": "local",
    "args_template": "-u {url} -w {wordlist}",
-   "prompt_usage": "url=目标 URL；wordlist=字典文件路径。本模板固定 -u/-w：默认自动过滤 wildcard/软 404；备份扩展需 -x zip,bak（--collect-backups 默认不含 zip）；命中后看原始字节/魔数。",
+   "prompt_usage": "url=目标 URL；wordlist=字典文件路径。模板固定 -u/-w；可选 extra_args 追加受控参数：-x <扩展名列表，如 zip,bak>、--collect-backups、-C <过滤状态码，如 200>，例如 extra_args:[\"-x\",\"zip,bak\"]。默认自动过滤 wildcard/软 404；备份扩展需 -x zip,bak（--collect-backups 默认不含 zip）；命中后看原始字节/魔数；白名单外参数用 bash。",
    "timeout_secs": 180,
    "requires_materials": false,
    "use_sudo": false,
@@ -128,7 +128,7 @@
    "description": "Web 内容/参数/子域名模糊测试。",
    "scope": "local",
    "args_template": "-w {wordlist} -u {url}",
-   "prompt_usage": "url=目标 URL（FUZZ 占位）；wordlist=字典文件路径。本模板固定 -w/-u，未带过滤参数：先对随机不存在路径取基线判断硬/软 404；需要 -ac 或 -fs <基线长度>、备份扩展 -e .zip,.bak（注意带点）、-x 扩展时用 bash 或改用 curl 复核。不要用 -fl/-fw 过滤 200 二进制（zip 常是 1 行 1 词），命中后看原始响应字节/魔数。",
+   "prompt_usage": "url=目标 URL（FUZZ 占位）；wordlist=字典文件路径。模板固定 -w/-u；可选 extra_args 追加受控参数：-ac、-e <扩展名列表，如 .zip,.bak>、-fs <响应大小>、-fl <行数>、-fw <词数>、-fc <状态码>，例如 extra_args:[\"-ac\",\"-e\",\".zip,.bak\"]（ffuf 的 -x 是代理而非扩展名；--exclude-length 属于 gobuster）。先对随机不存在路径取基线判断硬/软 404；不要用 -fl/-fw 过滤 200 二进制（zip 常是 1 行 1 词），命中后看原始响应字节/魔数；白名单外参数用 bash 或 curl 复核。",
    "timeout_secs": 180,
    "requires_materials": false,
    "use_sudo": false,
@@ -196,7 +196,7 @@
    "description": "目录、子域名、vhost 爆破。",
    "scope": "local",
    "args_template": "dir -u {url} -w {wordlist}",
-   "prompt_usage": "url=目标 URL；wordlist=字典文件路径。本模板固定 dir -u/-w：软 404（任意路径 200 HTML）时 gobuster 默认 exit 1 中止，--force 也无效；需在 bash 里加 --exclude-length <随机不存在路径的实际长度> 与 -x zip,bak；不要用退出码判“无结果”。",
+   "prompt_usage": "url=目标 URL；wordlist=字典文件路径。模板固定 dir -u/-w；可选 extra_args 追加受控参数：--exclude-length <长度，如 28>（别名 --xl）、-x <扩展名列表，如 zip,bak>（别名 --extensions）、--force，例如 extra_args:[\"--exclude-length\",\"28\",\"-x\",\"zip,bak\"]。软 404（任意路径 200 HTML）时 gobuster 默认 exit 1 中止，先取随机不存在路径的实际长度；不要用退出码判“无结果”；白名单外参数用 bash。",
    "timeout_secs": 180,
    "requires_materials": false,
    "use_sudo": false,
@@ -407,6 +407,25 @@
    "tags": [
     "binary",
     "pwn"
+   ]
+  },
+  "pcap_triage": {
+   "name": "pcap_triage",
+   "command": "pcap-triage",
+   "script": "scripts/tools/pcap_triage.py",
+   "title": "pcap 只读分诊",
+   "description": "只读解析 pcap/pcapng：概览（包数/时间范围/协议分布/全部端口会话）、会话、流载荷预览、DNS、HTTP、可打印字符串。不修改输入文件、不写盘、不联网、不执行包内内容；本机无 tshark/tcpdump 时使用。",
+   "scope": "local",
+   "args_template": "--file {filename} --mode {mode}",
+   "prompt_usage": "filename=pcap/pcapng 文件绝对路径（可先 file 确认格式）；mode 必填：overview（首轮先跑：文件大小/包数/时间范围/协议分布/top 会话与 DNS/HTTP 摘要）、conversations（全部双向会话，IP:端口/包数/字节）、streams（按方向载荷预览，不做完整 TCP 重组）、dns（UDP/TCP 53 查询与回答）、http（HTTP 首行/状态码/头摘要）、strings（ASCII>=4 与 UTF-16LE 字符串）；直接运行脚本时 mode 省略默认 overview。只读、不写盘、不联网；tshark/tcpdump 缺失时用本工具。先 overview 看全部端口与协议，再按需选 mode；空/非零/超时/截断/达到 max_packets 不等于无数据，检查 stderr、protocols、limit_note，大文件用 bash 调 scripts/tools/pcap_triage.py 加 --max-packets/--top 缩小范围。",
+   "timeout_secs": 60,
+   "requires_materials": true,
+   "use_sudo": false,
+   "enabled": true,
+   "tags": [
+    "forensics",
+    "pcap",
+    "readonly"
    ]
   },
   "pwninit": {
