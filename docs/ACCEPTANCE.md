@@ -1151,4 +1151,4 @@ BATON_SEARCH_PROVIDER=searxng BATON_SEARCH_BASE_URL=https://searxng.world \
 - **peek digest 脱敏**：剥离附件元数据（`file_id`/`file_name`/`expires_at`/`mime_type`）、原始 `ls -la`、本地绝对路径；保留 `/proc/...` 技术线索。
 - **工具目录**：`baton_tools_list` 增加 `call_via`（CLI → `baton_tool_run` / builtin → native）与 `material_upload_required`（DSH 中 CLI 无需材料上传）。
 - **测试**：插件 **137 passed**（原 133；新增 ida 1、observer 2、digest 1）；wrapper/catalog/`tools.toml` 手测通过。详见 `docs/reports/bugfix_20261227.md`。
-- **未重启 DSH**（本会话运行于 DSH 内）：插件源码改动下次重启生效；wrapper、catalog 与 `tools.toml` 已即时生效。对话层 403、`pcap_triage` RTP 导出、工具层强制验收仍为后续项。
+- **已装入当前 DSH**：经 profile recomposition 触发 HMR 热替换（未重启进程，pid 218053）；live 验证 `baton_tool_run ida_headless funcs` 省略 target/format 成功、`decompile` 省略 target 返回明确错误、`baton_tools_list` 含 `call_via`/`material_upload_required`。wrapper、catalog 与 `tools.toml` 已同步生效。对话层 403、`pcap_triage` RTP 导出、工具层强制验收仍为后续项。
