@@ -1,6 +1,6 @@
 # Trap 防坑体系（D1–D3）实施与回放记录
 
-日期：2026-12-26（Asia/Shanghai）｜分支：`feat/dsh-baton-layers`｜基线提交：`3c60aac`（后续提交见 git log）
+日期：2026-12-26（Asia/Shanghai）｜分支：`feat/dsh-baton-layers`｜基线提交：`d609576`（历史已重写）（后续提交见 git log）
 
 ## 1. 目标与问题定义
 

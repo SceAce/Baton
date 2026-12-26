@@ -1,6 +1,6 @@
 # KB schema v2 对齐、候选透传与增量索引记录
 
-日期：2026-12-26｜分支：`feat/dsh-baton-layers`｜基线：`3c60aac`
+日期：2026-12-26｜分支：`feat/dsh-baton-layers`｜基线：`d609576`（历史已重写）
 
 ## 1. 变更范围
 
