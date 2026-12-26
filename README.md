@@ -96,7 +96,7 @@ cd Baton
    kb/index/model/embedding_service；用 configure_tools.py 生成/修正 tools.toml，只保留本机真实存在的工具，
    缺失的列清单；搜索/对话 key 未配置则明确标 unconfigured。
 4. 重启 DSH，并在新 session 实际调用验证：
-   baton_fingerprint_status（应 entries=2257；含 7 张 trap + 161 WP + 19 P0/playbook 与 v2 字段）；
+   baton_fingerprint_status（应 entries=2257；含 7 张 trap + 161 WP + 19 P0/playbook + 1 ret2text 与 v2 字段）；
    baton_fingerprint_match（例如 "Java 反序列化 CommonsCollections6 TiedMapEntry LazyMap HashSet"；证据查询看 trap_candidates/trap_query；对 2257 用 fuzz 扫不到 www.zip 备份 软404 应 top1 trap-web）；
    baton_tools_list；baton_tool_run（无害 scratch 文件调用 file/checksec 等，exit_code=0；pcap_triage overview；受控 extra_args）；
    baton_fingerprint_peek（如可用）；baton_search / baton_dialogue_ask（仅已配置时）。

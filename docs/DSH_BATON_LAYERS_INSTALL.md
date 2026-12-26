@@ -27,7 +27,7 @@ cd Baton
 4. 自动探测 `fp-venv`（`BATON_FP_PYTHON`、`~/Tools/Model/fp-venv`、`<repo>/.venv-fp` 等）；
    若没有且未加 `--skip-venv`，用 `uv` 建 `.venv-fp` 并安装 torch(cpu)/transformers/numpy；
 5. 生成 `$DSH_HOME/config/baton-layers/config.toml`（`local_model` 模式，路径指向本 checkout）；
-6. 生成 `tools.toml`：`scripts/install/configure_tools.py` 按本机实际存在的 CLI 自动发现 38 个候选工具，
+6. 生成 `tools.toml`：`scripts/install/configure_tools.py` 按本机实际存在的 CLI 自动发现 39 个候选工具（含 pcap_triage），
    并为 nmap/patchelf/seccomp-tools 生成参数/环境包装器；找不到的工具跳过；
 7. 若 `127.0.0.1:8090` 没有健康服务则后台启动 `serve_embeddings.py` 并等待 `/health`；
 8. 校验：profile 组合、KB/索引/meta 计数与哈希（`kb_sha256` + `index_sha256` + `doc_text_version=kbtext-v1` + `max_length=320` + `doc_text_max_chars=800` + `entry_doc_hashes` + `kb_stats.total_entries`）、tools.toml 解析、embedding `/health`、指纹 smoke（Java CC6 + Trap `www.zip/软404` 卡且带 v2 字段）、Trap 回放 smoke、插件单测（可 `--skip-tests`）。

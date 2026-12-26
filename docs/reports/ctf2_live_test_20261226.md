@@ -68,7 +68,7 @@
 | P1-4 无 pcap 工具 | **未新增**：本机缺 tshark/tcpdump/capinfos；建议后续在 tools catalog 加受控 `tshark`（会话/端口统计/流导出）或 scapy 只读分诊脚本，并加对应 trap hint | 记录为 P1 后续 |
 | P2-2 trap 卡需症状措辞 | 设计使然（trap 卡 fingerprint 即症状）；后续可在检索层做“证据→症状”自动改写或候选附带 trap 查询建议 | 记录为 P2 后续 |
 
-> 说明：本报告第二至五节是 10:40–10:48 的 live 快照（2076 条 KB）；11:35 另修复了本地 `[dialogue].base_url` 缺 `/v1`（详见第六节 P0-1），该配置不在 release 资产内、重启 DSH 生效；之后新增 28 张 WP、P0/playbook、ret2text 与 3 张旧卡补全，最终条数与哈希见 `docs/releases/` 与 `kb_stats.json`。最终 live 复测需重启 DSH 加载最新插件/KB（安装器 `--check-only` 与 `scripts/eval/run_trap_eval.py` 可离线验证）。
+> 说明：本报告第二至五节是 10:40–10:48 的 live 快照（2076 条 KB）；14:03 重启后已完成最终 live 复验（第八节），下文“尚未重启/需重启”均为历史表述；11:35 另修复了本地 `[dialogue].base_url` 缺 `/v1`（详见第六节 P0-1），该配置不在 release 资产内、重启 DSH 生效；之后新增 28 张 WP、P0/playbook、ret2text 与 3 张旧卡补全，最终条数与哈希见 `docs/releases/` 与 `kb_stats.json`。最终 live 复测需重启 DSH 加载最新插件/KB（安装器 `--check-only` 与 `scripts/eval/run_trap_eval.py` 可离线验证）。
 
 ## 七、P1 轮次修复与复验（12:10–12:30）
 
@@ -87,7 +87,7 @@
 - `baton_fingerprint_match` 描述与 guidance 已说明 `trap_candidates`（仅 trap）与 `trap_query`、`extra_args` 白名单、`pcap_triage` 用法。
 - `baton_fingerprint_peek` 不触发 trap 补检索、仅主候选；需要 trap 卡/症状建议时调 `baton_fingerprint_match`（已在描述/guidance 标注）。
 - 安装器 `--check-only` 复验（2124 KB，12:25）：KB/index/meta 一致、38→39 local tools、8090 健康、指纹 smoke、Trap 卡+v2、Trap replay 7/7、dialogue preflight 200 全部通过。
-- 本轮尚未重启 DSH：129 全量测试、installer check-only、直接 Node 集成均针对新代码/新 KB；live 复验需用户重启 DSH（加载新插件 + 最终 KB）。
+- 历史说明：12:25 时尚未重启 DSH；**14:03 重启后已于 14:35–14:45 完成最终 live 复验（见第八节）**。
 ## 八、最终 KB 与重启后 live 复验
 
 - 最终 KB **2257 条**（7 Trap + 161 WP + 19 P0/playbook + 1 ret2text；旧 tech 163/163、旧 WP 272/272 pitfalls/negative 补全）；`kb_sha256` `e6ab561678ebada515be2bfab5c7f2055c6545efba13fd4bc0767387520d56e8`，`index_sha256` `e8915954dc6968a197fac6be7a60506955bae9ba4bacb11a0e1019729f59b1cc`。

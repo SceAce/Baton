@@ -106,7 +106,7 @@ timeout_secs = 30
 
 - 相对基座：Top-1 +19.3 个百分点，Top-3 +21.1，MRR +0.1913。
 - 外部 `eval_queries.jsonl`（160 条，本地 Qwen4 合成）：微调模型 Top-1 90.6% / Top-3 98.1% / MRR 0.9468，高于基座（81.2% / 91.9% / 0.8730）与关键词基线（69.4% / 81.9% / 0.7723）。
-- 阈值：2026-12-24 在 1957 条基线 KB 上重新验证（2026-12-26 扩充到 2257 后沿用该阈值），`local_model`/`embedding` 推荐 `min_score=0.35`（old_eval/desc/CVE 正例接受率 100%/96.8%/100%；真实 OOD 放行 6.7%，而 `0.298` 时 OOD 放行 46.7%）。历史 dev 校准值 `0.298`（balanced）/`0.3865`（FPR≤5%）仍可在旧 `eval_report.md` / `eval_metrics.json` 查阅。CVE/CWE/GHSA 精确编号由 identifier 通道优先返回。
+- 阈值：2026-12-24 在 1957 条基线 KB 上重新验证（2026-12-26 由 2124 追加 133 张 WP + 1 张 ret2text 到 2257 后沿用该阈值），`local_model`/`embedding` 推荐 `min_score=0.35`（old_eval/desc/CVE 正例接受率 100%/96.8%/100%；真实 OOD 放行 6.7%，而 `0.298` 时 OOD 放行 46.7%）。历史 dev 校准值 `0.298`（balanced）/`0.3865`（FPR≤5%）仍可在旧 `eval_report.md` / `eval_metrics.json` 查阅。CVE/CWE/GHSA 精确编号由 identifier 通道优先返回。
 - 说明：合成 `weak_short`/`filename_only`/`magic_clue` 查询对纯语义嵌入仍困难；关键词基线在包含显式关键词的合成查询上较强。真实题目接入后建议用实际指纹日志复核阈值与命中质量。
 - 2026-12-24 质量轮次（基线 1957 条）：CVE 标题/版本/子组件去重 + CVE AWG/NVD `affected` 回填（114→1）；CVE 查询 Top-1 为 2020–2023 **90.6%**、2024–2026 **83.5%**，年份正确率 96.1%/93.4%；真实题面 31 条 Top-1 **96.8%**、Top-3 100%；CVE/CWE/GHSA 精确编号由 `identifier` 通道精确置顶；强网杯 2026 重复 WP 合并 118→38；OpenHarmony/NCO/energyCTF 回填 30 条；详见 `Baton-KnowledgeBase-Quality-Evolution-Audit.md`。
 - 训练/评测产物位于本地 `models/fingerprint/` 与 `scripts/fingerprint/results/`；`data/knowledge/fp_*.jsonl` 由 KB 生成，已在 `.gitignore` 中忽略，可按上述命令复现。知识库来源与许可证见 `data/knowledge/README.md` 与 `docs/KNOWLEDGE_BASE.md`。

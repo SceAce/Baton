@@ -177,7 +177,7 @@ PY
 ## 已知限制
 
 - 模型输出为概率性结果，摘要/关键词/指纹可能有个别不准确或泛化词；`keywords` 会经过过滤与脚本词合并，但仍建议在下游检索中加入人工抽查与原始来源链接。
-- 初始 512 条中模型目标占约 42%（216/512）；其余为脚本抽取（含 pwnable.tw 44 篇写题报告）。当前扩展 KB 中新增 WP/P0/playbook 多数经 qwen4 提炼，旧 163 tech/1122 CVE 等仍保留原生成方式；旧 tech/WP 的 `pitfalls/negative_result_checks` 可用 `enrich_card_v2.py` 续补。
+- 初始 512 条中模型目标占约 42%（216/512）；其余为脚本抽取（含 pwnable.tw 44 篇写题报告）。当前扩展 KB 中新增 WP/P0/playbook 多数经 qwen4 提炼，旧 163 tech/1122 CVE 等仍保留原生成方式；旧 tech 163/163 与旧 WP 272/272 的 `pitfalls/negative_result_checks` 已补全（623 条非空）；后续新增旧卡可继续用 `enrich_card_v2.py --only-missing` 续补。
 - 长文 map-reduce 仅对最长的 10 篇选中文档执行；其余长文使用最多 4 个章节分块的代表性摘要，可能遗漏长尾内容（章节标题列表仍提供给模型）。
 - `docs/zh-tw` 翻译重复未纳入；若未来需要繁体条目可扩展 `fetch_sources.py` 稀疏规则与 `extract_candidates.py` 并去重。
 - CTF-Wiki 的 CC BY-NC-SA 4.0 非商业条款约束其衍生内容的使用；商业使用前请获得许可或移除相关条目。

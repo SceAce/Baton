@@ -31,7 +31,7 @@
 - 命令：
   - `python3 scripts/eval/run_trap_eval.py --tier smoke`（7 条，目标 <15s）
   - `python3 scripts/eval/run_trap_eval.py --tier full`（14 条，目标 <5min）
-- 结果（最终 2257 条 KB）：**smoke 7/7、full 14/14 通过；top1=14/14、top3=14/14；smoke 0.7s、full 1.8s**（首次冷启动查询缓存约 18s；8090 查询缓存命中后 1.8s）。
+- 结果（最终 2257 条 KB）：**smoke 7/7、full 14/14 通过；top1=14/14、top3=14/14；smoke 1.29s、full 1.77s**（最终基线 `trap_baseline.json`；冷缓存首跑 full 5.78s）。
 - 用例类型：
   - Web：mock 软404 + `/www.zip` 二进制 200（1 行 zip 会被 `-fl 1` 误杀）+ 硬404 备份 + 扩展名/截断卡文断言；
   - Reverse：UTF-16LE 字符串（ASCII 扫描漏、UTF-16 扫描命中）；
@@ -40,7 +40,7 @@
   - Forensics：zip 尾部附加数据、pcap 非标准端口检索；
   - Misc：PNG 后附加 zip（offset>0，仍可解包）；
   - Cross：负结果清单卡契约（`exit_code/stderr/truncated/正交`）。
-- 基线文件：`data/knowledge/eval/trap_baseline.json`（最终 2257 条 KB 已重跑写入，14/14 pass）。
+- 基线文件：`data/knowledge/eval/trap_baseline.json`（最终 2257 条 KB，`created_at=2026-12-26T06:59:42Z`，full 1.77s / 14 pass）。
 - 注册表：`data/knowledge/trap_registry.jsonl`（14 项，含默认行为、复核方式、卡 ID、用例 ID、severity）。
 
 ## 4. 已验证的回归测试

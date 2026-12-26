@@ -1,5 +1,7 @@
 # P1 检索：证据 → 症状 trap 补检索验证（2026-12-26）
 
+> **后续状态（14:35 已解决）**：最终 KB 2257 的 meta 已同步（`kb_sha256=e6ab5616…`），真实配置不再 fail-closed；证据查询 live 结果见 `post_reboot_live_20261226.md` §3。文中“阻断/需 lead 处理”为 14:15 的中间快照；`config.ts` 已支持 `trap_supplement`/`trap_timeout_ms`，guidance/工具描述已补齐。
+
 任务：task-2（写范围 `src/types.ts`、`src/fingerprint/index.ts`、新增 `src/fingerprint/trap_suggest.ts`、新增 `test/fingerprint_trap_suggest.test.ts`；本报告为额外允许新增的单个文件）。
 验证对象：**最终 2257 条 KB**（`data/knowledge/ctf_kb.jsonl`）+ 预计算索引（`data/knowledge/embeddings.jsonl`，2257 条，`doc_text_version=kbtext-v1`）+ 本机 8090 嵌入服务，只读调用（2026-12-26 14:12 最终 KB 复验；2124 首轮数据保留在消息/报告历史中）。
 

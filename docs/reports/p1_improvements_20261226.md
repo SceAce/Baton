@@ -62,9 +62,9 @@
 ## 5. 验证汇总（最终 KB 2257 条）
 
 - 插件全量：**129 passed / 0 failed**（原 95 + P1 新增 34：extra_args 9、pcap 12、trap_suggest 12、dialogue 1）。
-- 安装器 `--check-only --profile web --skip-tests`：KB/index/meta=2124、39 tools、8090 健康、指纹 smoke、Trap 卡+v2、Trap replay 7/7、dialogue preflight 200，全部通过。
+- 安装器 `--check-only --profile web --skip-tests`：KB/index/meta=**2257**、39 tools、8090 健康、指纹 smoke、Trap 卡+v2、Trap replay 7/7、dialogue preflight 200，全部通过（14:38 与独立复验子代理 14:54–14:59 各复跑一次）。
 - `bash -n scripts/install-dsh-baton-layers.sh`、`python3 -m py_compile scripts/tools/pcap_triage.py scripts/knowledge/enrich_card_v2.py scripts/knowledge/extract_wp_v2.py` 通过；`git diff --check` 通过。
-- 最终 KB 冻结：`build_index.py --reuse-index`（`reused=2257 encoded=0`，meta `kb_sha256=e6ab561678ebada515be2bfab5c7f2055c6545efba13fd4bc0767387520d56e8`）、`refresh_artifacts --write`（errors=0/flag=0）、Trap 回放 full 14/14（5.78s）、installer check-only 通过（KB/index/meta 2257、39 tools、dialogue preflight 200、trap smoke 7/7）、live 复验见 `post_reboot_live_20261226.md`；`kb_stats.json`：pitfalls/neg 非空 623 条。
+- 最终 KB 冻结：`build_index.py --reuse-index`（`reused=2257 encoded=0`，meta `kb_sha256=e6ab561678ebada515be2bfab5c7f2055c6545efba13fd4bc0767387520d56e8`）、`refresh_artifacts --write`（errors=0/flag=0）、Trap 回放 full 14/14（最终基线 1.77s，见 `trap_baseline.json`）、installer check-only 通过（KB/index/meta 2257、39 tools、dialogue preflight 200、trap smoke 7/7）、live 复验见 `post_reboot_live_20261226.md`；`kb_stats.json`：pitfalls/neg 非空 623 条。
 
 ## 6. 遗留/风险
 
