@@ -209,6 +209,7 @@ node --test test/*.test.ts
 
 - `privacy`：私有标记/密钥/候选 Flag 脱敏与查询清洗。
 - `fingerprint`：KB 解析校验、v2 卡片字段解析/候选透传（`when/steps/verify/pitfalls/negative_result_checks/commands/trap_tags/evidence_wp`，不再因与 `steps`/`commands` 重复而隐藏 `highlights`/`verify`）、本地匹配评分/边界、内嵌回退、KB V2 发布包（CURRENT/manifest/APPROVED/哈希/撤回）、`resolve_reference` 各状态、embedding 外发门控与 mock 请求、local_model 索引与 meta 校验（含 `doc_text_version` 不一致 fail-closed）、RRF 融合。
+- `fingerprint_trap_suggest`：证据→症状 trap 补检索（领域/症状识别、仅 `tech_kind=trap`、去重/排除主候选、top 3、症状查询不重复、主失败/超时/500 不补、per-call `{trapSupplement:false}`、`external_calls`/`usage` 如实记账、主候选排序逐字段不变、local/local_model/embedding 与 `matchMaterial` 的 `material_version_id`）。
 - `dialogue`：两阶段 mock 流程、organizer 失败回退、reasoning 失败/畸形 JSON 诊断、未配置/全脱敏不调用模型、建议与引用上限，以及 **[dialogue] base_url 归一化**（根路径补 `/v1`、`/v1` 与自定义 `/api` 保持不变；router 层与 mock server 黑盒两种验证）。
 - `search`：provider 端点归一化、URL 合并/追踪参数清理、查询脱敏、DeepSeek/SearXNG/Tavily/Brave/DuckDuckGo mock 响应、错误/无结果/未配置区分。
 - `tools`：模板解析与 shell 转义、配置校验（拒绝 remote）、ToolManager 目录/校验/可用性、本地 CLI 执行（干净环境、非零退出、截断、取消、失败/截断/Web scanner 空结果的 `hints`）。
@@ -218,6 +219,7 @@ node --test test/*.test.ts
 - `observer`：检测形态/CJK/行号、跳过代码构造与 `*_t{数字}`、长行摘录窗口、规范化、候选入库/重复事件幂等/来源合并/持久化重载、人工决定与清除、工作区相对日志的安全读取（拒绝 `..`、绝对路径、符号链接）、`tools/result` 与 `tools/pre-execute` 钩子集成，以及 **ObserverHub 按会话分桶**（隔离、跨桶聚合、跨桶按 id 决定、会话键哈希防路径逃逸）。
 - `plugin`：8 个工具注册（含 `baton_fingerprint_peek`）、默认内嵌 KB 状态查询、配置目录加载、legacy 对话字段、工具执行入口、`systemPrompt` 引导段注册与 `enabled=false` 行为。
 - `fingerprint_auto`：自动缓存首次 peek 补算、同 digest 命中/age、digest 变化 fresh、并发 single-flight、超时 stale、digest 规范化与长度上限。
+- `plugin`：**129 tests** 全量通过（含 `trap_suggest` 12、`extra_args` 9、`pcap_triage` 12、dialogue base_url 1）。
 - `service_guidance`：服务配置校验（仅 loopback / 端口 / 超时）、脚本与解释器缺失时拒绝启动、不接管外部监听、启动等待健康、只停止自己启动的进程、并发启动只 spawn 一次、启动超时保留失败原因、请求停止后状态为 stopped、启动中子进程提前退出立即失败并带日志尾部、插件卸载时中断启动并回收子进程（无 unhandledRejection）、超时子进程的迟到 exit 不会清掉新子进程；引导文本（含 false-negative traps 协议）与动态配置求值；`[embedding_service]` 与 `[guidance]` 解析。
 - `panel`：`[guidance]` 与 `[embedding_service]` 通过 `PUT /config` 真正写盘并热重建。
 

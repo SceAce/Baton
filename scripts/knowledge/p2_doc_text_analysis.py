@@ -91,20 +91,26 @@ def main() -> int:
     ]
     for name, vals in [
         ("当前 v1 文本（全体）", base_tokens),
-        ("v1 + 全部 v2 字段（58 张卡）", full_tokens),
-        ("v1 + 仅 pitfalls/negative（58 张卡）", pitfall_only_tokens),
+        (f"v1 + 全部 v2 字段（{len(v2_rows)} 张卡）", full_tokens),
+        (f"v1 + 仅 pitfalls/negative（{len(v2_rows)} 张卡）", pitfall_only_tokens),
     ]:
         lines.append(
             f"| {name} | {int(statistics.median(vals))} | {pct(vals, 0.9)} | {max(vals)} | "
             f"{over(vals, 320)} | {over(vals, 512)} | {over(vals, 640)} | {over(vals, 768)} | {over(vals, 1024)} |"
         )
+    full_med = int(statistics.median(full_tokens)) if full_tokens else 0
+    full_p90 = pct(full_tokens, 0.9)
+    full_max = max(full_tokens) if full_tokens else 0
+    pit_med = int(statistics.median(pitfall_only_tokens)) if pitfall_only_tokens else 0
+    pit_p90 = pct(pitfall_only_tokens, 0.9)
+    pit_max = max(pitfall_only_tokens) if pitfall_only_tokens else 0
     lines += [
         "",
         "## 3. 建议",
         "",
-        "- **不建议只把 `max_length` 从 320 提到 512/640 就宣称 v2 进向量**：即使只拼 pitfalls/negative，58 张卡中位已 646 token、p90 762、最大 920；全量 v2 中位 1060、p90 1328、最大 1604，512/640 仍会截断大部分。",
-        "- 若目标是“pitfalls/negative 可被语义检索”：`max_length >= 768`（建议 1024 留余量），并只把 pitfalls/negative（+when 可选）拼入 `build_kb_text` 尾部；`doc_text_version` bump 为 `kbtext-v2`，全量重嵌（当前 2124 条约 26–30 分钟 CPU 编码，2280+ 条约 30–35 分钟）并重跑 old_eval/trap 回放/回归。",
-        "- 若目标是“整张 v2 卡片进向量”：`max_length >= 1280`（或 1536），全量重嵌 + 重评；旧卡 2069 中仅有 3 张已补全 v2 字段，全量补全后文本膨胀更大，需先完成 `enrich_card_v2.py` 再评估。",
+        f"- **不建议只把 `max_length` 从 320 提到 512/640 就宣称 v2 进向量**：即使只拼 pitfalls/negative，当前 v2 卡中位已 {pit_med} token、p90 {pit_p90}、最大 {pit_max}；全量 v2 中位 {full_med}、p90 {full_p90}、最大 {full_max}，512/640 仍会截断大部分。",
+        f"- 若目标是“pitfalls/negative 可被语义检索”：`max_length >= 768`（建议 1024 留余量），并只把 pitfalls/negative（+when 可选）拼入 `build_kb_text` 尾部；`doc_text_version` bump 为 `kbtext-v2`，全量重嵌（当前 {len(rows)} 条约 30–40 分钟 CPU 编码）并重跑 old_eval/trap 回放/回归。",
+        "- 若目标是“整张 v2 卡片进向量”：`max_length >= 1280`（或 1536），全量重嵌 + 重评；旧卡本轮已补全 pitfalls/negative（见 `kb_stats.json`），文本膨胀会更大；如要全量 v2 入向量建议直接按 1280–1536 评估。",
         "- 本次不改变 `build_kb_text` 与 `doc_text_version`：保留旧向量、320-token 约定与既有权重；v2 字段仍通过候选透传/`trap_candidates` 进入 Agent 上下文，不依赖向量。",
         "- 若要执行 P2：先冻结 KB → bump `KB_TEXT_VERSION` → 全量 `build_index.py` → 同步插件/安装器/evaluate 的 `doc_text_version` 断言与 meta → 重跑 old_eval（2124/最终基线）与 trap 回放 → 新 release。预估 1–1.5 小时（编码 30–35 分钟 + 评测 5 分钟 + 文档/发布 20 分钟），且会使旧索引不兼容（需保留 v1 资产回滚）。",
         "",

@@ -357,8 +357,10 @@ def run_batch(
 
 
 def main(argv: list[str] | None = None) -> int:
+    global CHECKPOINT
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--kb", default=str(DEFAULT_KB))
+    parser.add_argument("--checkpoint", default=str(CHECKPOINT), help="checkpoint JSONL path (default scrape/enrich_v2_checkpoint.jsonl)")
     parser.add_argument("--ids", default="", help="comma-separated exact ids")
     parser.add_argument("--prefix", default="", help="id prefix filter, e.g. tech: or wp:")
     parser.add_argument("--difficulty", default="", help="only entries with this difficulty (entry/medium/hard)")
@@ -384,6 +386,7 @@ def main(argv: list[str] | None = None) -> int:
     if bad_fields:
         raise SystemExit(f"unknown fields: {bad_fields}; allowed: {ALL_FIELDS}")
     ids = {x.strip() for x in args.ids.split(",") if x.strip()}
+    CHECKPOINT = Path(args.checkpoint).expanduser()
     key = resolve_key(args.api_key)
     kb_path = Path(args.kb).expanduser()
     rows = load_kb(kb_path)

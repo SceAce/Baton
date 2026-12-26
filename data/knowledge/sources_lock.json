@@ -1,8 +1,8 @@
 {
   "schema": 1,
-  "generated_at": "2026-12-26T03:25:45Z",
+  "generated_at": "2026-12-26T06:34:49Z",
   "kb_file": "ctf_kb.jsonl",
-  "total_entries": 2124,
+  "total_entries": 2257,
   "generator": {
     "pipeline": "scripts/knowledge",
     "prompt_version": "kb-enrich-v1",
@@ -92,13 +92,13 @@
       "ctfwiki": 318,
       "cve": 1122,
       "tech": 190,
-      "wp": 300
+      "wp": 433
     },
     "by_license": {
       "CC-BY-NC-SA-4.0": 318,
       "MIT": 194,
-      "see-sources": 1612
+      "see-sources": 1745
     },
-    "additional_source_repos": 83
+    "additional_source_repos": 101
   }
 }

@@ -37,7 +37,8 @@
 
 - 输入：`scrape/hardwp/selected.jsonl`（按最终 350 页重建：161 条，2023 59 / 2024 65 / 2025 25 / 2026 12；hard 125 / medium 36；覆盖全部 10 方向）。
 - 每页先对真实 flag/ticket/密钥模式脱敏，再送本地 qwen4（`qwen4-35b-a3b-gsq-rco-iq3_xxs`，OpenAI 兼容端点 `127.0.0.1:8080/v1`）；输出完整 v2 字段；真实 flag/token 在页面与输出两端脱敏；按 `page_file` 检查点断点续跑。
-- 输出：`scrape/hardwp/cards_v2.jsonl`；本次因机器重启与 12:00 验收窗口提前收尾，完成 **28 张**（2023:5 / 2024:14 / 2025:7 / 2026:2；hard 16 / medium 12；reverse 6、pwn 5、forensics 5、web 4、crypto 2、misc 2、ai-ml 2、blockchain 2）；已通过 `import_cards.py` 追加导入 KB（ID 形如 `wp:{year}-{event}-{challenge}-{hash8}`），索引增量编码 28 项（26.3s）。剩余 153 页可随时续跑：`python3 scripts/knowledge/extract_wp_v2.py --max-tokens 6000 --max-chars 9000`（按 `page_file` 检查点续跑）。
+- 输出：`scrape/hardwp/cards_v2.jsonl` 最终 **161/161 张**（2023:59 / 2024:65 / 2025:25 / 2026:12；hard:79 / medium:67 / entry:15；类别：web 30、pwn 25、reverse 24、crypto 23、forensics 17、misc 11、ai-ml 10、blockchain 9、osint 9、android 3）；已通过 `import_cards.py --replace` 导入 KB，最终 KB **2257 条**（原 2124 + 新增 133 张 WP）；`build_index.py --reuse-index` 只编码新增 133 项。161 条精选已全部处理（成功 161、未产出 0；失败/重试记录见 `extract_v2_failures.jsonl`；3 张失败页用 thinking 重试成功）。
+- 混合策略：qwen4 单实例下，medium 用 `--no-think`（约 17–19s/张），hard 用 thinking（约 47–65s/张，保留更具体的寄存器/常量/坑点）；试跑对比见 `docs/reports/p1_improvements_20261226.md`。
 - 失败/重试：长页面/长输出失败记录在 `scrape/hardwp/extract_v2_failures.jsonl`；`--max-chars 9000`、`--max-tokens 6000`，重试时缩短页面并提高输出预算（Tsayaki/go-to-jail 重试成功；局部页面仍失败可单独补跑）。
 - 发布前须知：原始页面保留历史 flag/ticket（仅本地 `scrape/`，不提交/不上传）；KB 只保留脱敏后的卡片。
 

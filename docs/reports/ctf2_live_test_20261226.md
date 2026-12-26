@@ -88,3 +88,8 @@
 - `baton_fingerprint_peek` 不触发 trap 补检索、仅主候选；需要 trap 卡/症状建议时调 `baton_fingerprint_match`（已在描述/guidance 标注）。
 - 安装器 `--check-only` 复验（2124 KB，12:25）：KB/index/meta 一致、38→39 local tools、8090 健康、指纹 smoke、Trap 卡+v2、Trap replay 7/7、dialogue preflight 200 全部通过。
 - 本轮尚未重启 DSH：129 全量测试、installer check-only、直接 Node 集成均针对新代码/新 KB；live 复验需用户重启 DSH（加载新插件 + 最终 KB）。
+## 八、最终 KB 与重启后 live 复验
+
+- 最终 KB **2257 条**（7 Trap + 161 WP + 19 P0/playbook + 1 ret2text；旧 tech 163/163、旧 WP 272/272 pitfalls/negative 补全）；`kb_sha256` `e6ab561678ebada515be2bfab5c7f2055c6545efba13fd4bc0767387520d56e8`，`index_sha256` `e8915954dc6968a197fac6be7a60506955bae9ba4bacb11a0e1019729f59b1cc`。
+- 14:03 重启后 live 复验（详见 `post_reboot_live_20261226.md`）：`baton_fingerprint_status` entries=2257；证据查询 `baton_fingerprint_match` 返回 `trap_candidates`（trap-pwn 0.6053）且主 top1 `tech:pwn-ret2text`；症状查询 top1 trap-web 0.6648、external_calls 1；`baton_tool_run` pcap_triage/extra_args/数字 min_len；`baton_dialogue_ask` status=ok（organizer 14.5s + reasoning 10.8s，P0-1 已恢复）。
+- 10:40–10:48 的 live 快照为 2076 条；P1 轮次 129 tests、installer `--check-only`、直接 Node 集成与 old_eval 均针对新代码；最终 live 复验已在 14:35–14:45 完成（无需再次重启 DSH）。

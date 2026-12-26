@@ -6,8 +6,8 @@
 
 | 子任务 | 负责人 | 状态 | 主要产物 |
 |---|---|---|---|
-| P0 WP 续跑（161 篇） | lead + qwen4 | 进行中→见最终 KB | `scrape/hardwp/cards_v2.jsonl` → `data/knowledge/ctf_kb.jsonl` |
-| P0 旧卡补全（tech 163 / WP 272） | lead + qwen4 | 进行中→见 `kb_stats.json` | `scripts/knowledge/enrich_card_v2.py`（新增 `--only-missing`、`--batch-size`、`--no-think`） |
+| P0 WP 续跑（161 篇） | lead + qwen4 | 完成：161/161（2023:59/2024:65/2025:25/2026:12） | `scrape/hardwp/cards_v2.jsonl` → `data/knowledge/ctf_kb.jsonl` |
+| P0 旧卡补全（tech 163 / WP 272 pitfalls/negative） | lead + qwen4 | 完成：tech 163/163、WP 272/272（6 张失败重试补齐） | `scripts/knowledge/enrich_card_v2.py`（新增 `--only-missing`、`--batch-size`、`--no-think`） |
 | P1 工具（extra_args / pcap / dialogue） | `p1-tools` | 完成 | `src/tools.ts`、`scripts/tools/pcap_triage.py`、`src/llm.ts`、安装器 preflight |
 | P1 检索（证据→症状 trap 补检索） | `p1-retrieval` | 完成 | `src/fingerprint/trap_suggest.ts`、`trap_candidates`/`trap_query` |
 | P1 评测（old_eval 回归） | `eval-retrieval` | 2124 初稿完成，最终 KB 重跑 | `docs/reports/eval_2124_20261226.md` |
@@ -51,20 +51,20 @@
 - **0 条 old query 的 Top-1/Top-3 被 2124 新卡抢走/退步**；仅 3 条 rank 后移（r2→3、r4→5、r50→53）。
 - 1957→2069 才是主要退步（Top-1 89.38→85.62，6 条被 112 张 tech 卡中的 4 张抢 top1）；与 2124 新卡无关。
 - 7 张 trap 卡在 old_eval 仅 1 次 Top-3（目标仍 Top1）、无退步；专项回放 full 14/14。
-- 最终 KB 冻结后由 `eval-retrieval` 重跑并更新本报告（命令见原报告 §9）。
+- 已由 `eval-retrieval` 在 2257 最终 KB 重跑并更新 `eval_2124_20261226.md`（见上表）；meta 同步与 live 复验见 `post_reboot_live_20261226.md`。
 
 ## 4. P2 评估（详见 `p2_doc_text_v2_analysis_20261226.md`）
 
-- 现状 v1（800 字符/320 token）下 537/2124 文档已触 800 字符上限；按 tokenizer 算 575/2124 > 320 tokens。
-- 若把 v2 字段拼入文档：全量 v2 文本中位 **1060 tokens**（p90 1328、最大 1604）；仅拼 pitfalls/negative 中位 **646**（p90 762、最大 920）——**320→512/640 不足以容纳 v2**，需 768（仅 pitfalls/neg）或 1024–1280（全量 v2）并 bump `doc_text_version` + 全量重嵌/重评。
+- 现状 v1（800 字符/320 token）下 **657/2257** 文档已触 800 字符上限；按 tokenizer 算 **679/2257** > 320 tokens。
+- 若把 v2 字段拼入文档：全量 v2 文本（623 张）中位 **1079 tokens**（p90 1382、最大 1726）；仅拼 pitfalls/negative 中位 **722**（p90 925、最大 1209）——**320→512/640 不足以容纳 v2**，仅 pitfalls/neg 需 `max_length>=1024`，全量 v2 需 1280–1536，并 bump `doc_text_version` + 全量重嵌/重评。
 - 本轮不 bump：保留旧向量/320 约定；v2 通过候选透传与 `trap_candidates` 进入上下文。若决定做，预估 1–1.5h（全量编码 30–35 分钟 + 评测/回归/文档/发布）；可作为下一轮独立 release。
 
-## 5. 验证汇总（截至 12:25）
+## 5. 验证汇总（最终 KB 2257 条）
 
 - 插件全量：**129 passed / 0 failed**（原 95 + P1 新增 34：extra_args 9、pcap 12、trap_suggest 12、dialogue 1）。
 - 安装器 `--check-only --profile web --skip-tests`：KB/index/meta=2124、39 tools、8090 健康、指纹 smoke、Trap 卡+v2、Trap replay 7/7、dialogue preflight 200，全部通过。
 - `bash -n scripts/install-dsh-baton-layers.sh`、`python3 -m py_compile scripts/tools/pcap_triage.py scripts/knowledge/enrich_card_v2.py scripts/knowledge/extract_wp_v2.py` 通过；`git diff --check` 通过。
-- 待最终 KB 冻结后：`refresh_artifacts --write`、trap baseline、old_eval 重跑、installer check-only、新 tag/release；P0 续跑/旧卡补全的最终数字与 `kb_stats.json` 同步。
+- 最终 KB 冻结：`build_index.py --reuse-index`（`reused=2257 encoded=0`，meta `kb_sha256=e6ab561678ebada515be2bfab5c7f2055c6545efba13fd4bc0767387520d56e8`）、`refresh_artifacts --write`（errors=0/flag=0）、Trap 回放 full 14/14（5.78s）、installer check-only 通过（KB/index/meta 2257、39 tools、dialogue preflight 200、trap smoke 7/7）、live 复验见 `post_reboot_live_20261226.md`；`kb_stats.json`：pitfalls/neg 非空 623 条。
 
 ## 6. 遗留/风险
 

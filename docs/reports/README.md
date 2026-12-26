@@ -13,7 +13,7 @@
 | `cards/qwen4_cards_all_20261225.json` | qwen4 82 张候选（已入 KB） |
 | `cards/gadget_chain_cards_20261225.json` | 手工审校 28 张 gadget 链卡（已入 KB） |
 | `trap_review_20261226.md` | Trap 防坑体系 D1–D3：7 张 trap 卡、14 trap 注册表、14 条六方向回放与基线 |
-| `hardwp_collection_20261226.md` | 2023–2026 高难 WP 收集（350 页）与 161 条精选中首批 28 张 v2 WP 提炼记录 |
+| `hardwp_collection_20261226.md` | 2023–2026 高难 WP 收集（350 页）与 161 条精选提炼（161 张 v2 卡）记录 |
 | `kb_v2_alignment_20261226.md` | KB schema v2 迁移、候选字段透传、增量索引、验证与遗留项 |
 | `cards/trap_cards_20261226.jsonl` | 手工审校 7 张 Trap 卡（已入 KB，`tech:trap-*`） |
 | `cards/p0_specs_20261226.json` | 15 张 P0 技法卡 + 4 张组合 playbook 的人工大纲/来源/证据要求 |
@@ -23,6 +23,7 @@
 | `eval_2124_20261226.md` | old_eval 160 条在 2124 KB 的回归评测（与 1957/2069 基线对比；最终 KB 重跑） |
 | `trap_retrieval_20261226.md` | 证据→症状 trap 补检索（`trap_candidates`/`trap_query`）设计与 2124 KB 集成验证 |
 | `p1_improvements_20261226.md` | P1 轮次汇总：extra_args / pcap / dialogue / trap 补检索 / 评测 / P2 评估 |
+| `post_reboot_live_20261226.md` | 14:03 重启后 live 复验：48 tools、pcap/extra_args/strings/dialogue、2257 指纹 match/trap_candidates/peek |
 | `p2_doc_text_v2_analysis_20261226.md` | P2 评估：v2 字段与 `build_kb_text`/`max_length` 的 token 匹配度（未改索引） |
 
 > 这些记录描述的是开发/评测过程；其中的 flag 为历史占位/已脱敏，不应用于任何实际题目。

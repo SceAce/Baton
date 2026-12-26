@@ -31,7 +31,7 @@
 - 命令：
   - `python3 scripts/eval/run_trap_eval.py --tier smoke`（7 条，目标 <15s）
   - `python3 scripts/eval/run_trap_eval.py --tier full`（14 条，目标 <5min）
-- 结果（最终 2124 条 KB）：**smoke 7/7、full 14/14 通过；top1=14/14、top3=14/14；smoke 0.7s、full 1.8s**（首次冷启动查询缓存约 18s；8090 查询缓存命中后 1.8s）。
+- 结果（最终 2257 条 KB）：**smoke 7/7、full 14/14 通过；top1=14/14、top3=14/14；smoke 0.7s、full 1.8s**（首次冷启动查询缓存约 18s；8090 查询缓存命中后 1.8s）。
 - 用例类型：
   - Web：mock 软404 + `/www.zip` 二进制 200（1 行 zip 会被 `-fl 1` 误杀）+ 硬404 备份 + 扩展名/截断卡文断言；
   - Reverse：UTF-16LE 字符串（ASCII 扫描漏、UTF-16 扫描命中）；
@@ -40,7 +40,7 @@
   - Forensics：zip 尾部附加数据、pcap 非标准端口检索；
   - Misc：PNG 后附加 zip（offset>0，仍可解包）；
   - Cross：负结果清单卡契约（`exit_code/stderr/truncated/正交`）。
-- 基线文件：`data/knowledge/eval/trap_baseline.json`（最终 2124 条 KB 已重跑写入，14/14 pass）。
+- 基线文件：`data/knowledge/eval/trap_baseline.json`（最终 2257 条 KB 已重跑写入，14/14 pass）。
 - 注册表：`data/knowledge/trap_registry.jsonl`（14 项，含默认行为、复核方式、卡 ID、用例 ID、severity）。
 
 ## 4. 已验证的回归测试
@@ -55,3 +55,7 @@
 - 旧 WP/tech 卡的 `pitfalls/negative_result_checks` 由 `enrich_card_v2.py` 补全（见 KB 报告）；未补的旧卡字段为空，候选会省略。
 - `build_kb_text` 不变：trap 卡检索依靠 `title/summary/fingerprints/keywords`（已写入症状短语），不把 v2 字段进向量，避免 2069 条旧向量失效与 320-token 截断。
 - guidance 中的 trap 协议较长；已压缩至一段，前后有 `baton_tool_run` 与固定版本引用规则。若模型上下文预算紧张，可把 `[guidance].enabled=false` 或缩短；默认开启。
+
+## 后续（P1 检索）
+
+- `baton_fingerprint_match` 在证据型查询（主候选无 trap 卡）时额外返回 `trap_candidates`（仅 `tech_kind=trap`，最多 3）与 `trap_query`；主 `candidates` 排序不变，不回退 trap 专项回放。实现与 2257 最终 KB 集成见 `docs/reports/trap_retrieval_20261226.md` 与 `post_reboot_live_20261226.md`。

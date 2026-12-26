@@ -1125,3 +1125,13 @@ BATON_SEARCH_PROVIDER=searxng BATON_SEARCH_BASE_URL=https://searxng.world \
 - **数据/脚本**：`migrate_kb_v2.py`、`import_cards.py`、`extract_wp_v2.py`、`generate_cards_v2.py`、`enrich_card_v2.py`、`refresh_artifacts.py`；`build_index.py --reuse-index`；`build_kb.py` 防覆盖保护。
 - **发布**：`v0.2.1-dsh-layers-kb2124`（源码/插件/KB v4/报告包）；安装器支持 public curl 回退、`--refresh-kb`、索引版本/哈希校验、Trap smoke；文档与统计对齐。
 - **未完成**：旧 163 tech / 272 WP 的 pitfalls/negative 全量 qwen4 补全（脚本已备）；350 篇 WP 仅小批提炼（重启中断，可续跑）；未重跑 512 基线评测；未新增 `http_probe`。
+
+## 34　2026-12-26 第二轮：全量 WP/旧卡补全 + P1 工具/检索 + 重启后 live 复验
+
+- **KB**：最终 **2257 条**（+7 trap、+161 2023–2026 WP、+19 P0/playbook、+1 ret2text；旧 tech 163/163、旧 WP 272/272 补 pitfalls/negative）；`kb_sha256=e6ab561678ebada515be2bfab5c7f2055c6545efba13fd4bc0767387520d56e8`，`index_sha256=e8915954dc6968a197fac6be7a60506955bae9ba4bacb11a0e1019729f59b1cc`，`doc_text_version=kbtext-v1`，`max_length=320`。
+- **P1 工具**：受控 `extra_args`（ffuf/gobuster/dirsearch/feroxbuster）、只读 `pcap_triage`（39 local tools）、dialogue base_url 自动 `/v1` + 安装器 preflight（200）；插件 **129 tests / 129 pass**。
+- **P1 检索**：`trap_candidates`/`trap_query`（证据→症状独立补检索，主排序不变；auto 单次主检索）；`trap_retrieval_20261226.md`。
+- **P1 评测**：old_eval 2257：Top-1 **85.00%** / Top-3 **96.88%** / MRR **0.9078**；相对 2069 仅 1 条 Top-1 被新 WP 抢（`eval-0121`），Top-3 持平；详见 `eval_2124_20261226.md`。
+- **P2**：未改 `build_kb_text`/`doc_text_version`；token 分析见 `p2_doc_text_v2_analysis_20261226.md`（v2 全量中位 1079 tokens；仅 pitfalls/neg 722；需 768–1280 + 全量重嵌）。
+- **重启后 live 复验**：`post_reboot_live_20261226.md`（48 tools、pcap_triage、extra_args 拒绝、数字 min_len、dialogue ok、entries=2257、trap_candidates、peek fresh）；`strata` 显存管理：256K→32K、batch/输出降载、补全后停止 qwen4（GPU 释放至 ~0.6 GiB 用）。
+- **发布**：`v0.2.2-dsh-layers-kb2257`（源码/插件/KB v4/报告与卡片包）；文档/统计/安装器默认 tag 同步；`scrape/` 与密钥/真实 flag 不入库。

@@ -4,8 +4,8 @@
 `dsh-baton-layers`。插件提供工具层、指纹/KB 层、搜索层、对话层、观察层、自动指纹缓存与 Web 控制面板。
 
 - 仓库分支：`feat/dsh-baton-layers`（GitHub `SceAce/Baton`）
-- 当前 Release：`v0.2.1-dsh-layers-kb2124`
-- 当前 KB：**2124 条**（含 7 张 Trap 卡、28 张 2023–2026 WP 卡、19 张 P0/playbook 卡；旧 163 张 tech 与 1122 CVE 保留；v2 字段全量对齐）
+- 当前 Release：`v0.2.2-dsh-layers-kb2257`
+- 当前 KB：**2257 条**（7 Trap + 161 张 2023–2026 WP + 19 P0/playbook + 1 ret2text；旧 tech 163/163、旧 WP 272/272 已补 pitfalls/negative；v2 字段全量对齐）
 - 嵌入模型资产：沿用 `v0.1.0-state-v2-kb-v2` 的 `baton-embedding-0.6b-ctf-model.tar.zst`（未变更，不重复上传）
 
 ## 1. 一键安装
@@ -59,9 +59,9 @@ dsh web --host <host> --port 3080
 
 | 资产 | 内容 | 用途 |
 |---|---|---|
-| `baton-source-v0.2.1-dsh-layers-kb2124.tar.gz` | 该 tag 对应 commit 的 tracked 源码（含 KB/embeddings/docs/installer） | 离线源码包 |
-| `baton-dsh-plugin-v0.2.1.tar.gz` | `dsh-plugins/baton-layers/`（插件独立包） | 只更新插件 |
-| `baton-knowledge-data-v4.tar.zst` | `ctf_kb.jsonl`、`embeddings.jsonl`、`embeddings.meta.json`、README/eval/sources/kb_stats/trap_registry/eval（trap 基线） | 恢复 2124 条 KB 与索引 |
+| `baton-source-v0.2.2-dsh-layers-kb2257.tar.gz` | 该 tag 对应 commit 的 tracked 源码（含 KB/embeddings/docs/installer） | 离线源码包 |
+| `baton-dsh-plugin-v0.2.2.tar.gz` | `dsh-plugins/baton-layers/`（插件独立包） | 只更新插件 |
+| `baton-knowledge-data-v4.tar.zst` | `ctf_kb.jsonl`、`embeddings.jsonl`、`embeddings.meta.json`、README/eval/sources/kb_stats/trap_registry/eval（trap 基线） | 恢复 2257 条 KB 与索引 |
 | `baton-reports-and-cards-20261226.tar.gz` | `docs/reports/` 复盘、审查报告、Trap/P0/hardwp/CTF2 实测与卡片 | 审计/复盘/复用卡片 |
 | `baton-embedding-0.6b-ctf-model.tar.zst`（`v0.1.0-state-v2-kb-v2`） | 合并后的 embedding 模型（~953 MB） | 指纹 `local_model` |
 | `SHA256SUMS` | 资产校验和 | 下载后校验 |
@@ -81,6 +81,9 @@ dsh web --host <host> --port 3080
 - `tools.toml`：由 `configure_tools.py` 生成；缺失的本地工具（例如未安装 IDA 时的 `ida_headless`）
   不会写入，但可稍后安装并用面板「工具」页添加。
 - **Trap 防坑协议 / v2 卡片**：`[guidance]` 包含 false-negative traps 协议；`baton_fingerprint_match` 候选返回 `when/steps/verify/pitfalls/negative_result_checks/commands/highlights/trap_tags/difficulty/tech_kind/evidence_wp/review_status`；`baton_tool_run` 在非零/超时/截断/Web scanner 空结果时返回 `hints`；`tech:trap-*` 卡与 `data/knowledge/eval/trap_cases.jsonl` 回放配套。
+- **证据→症状 trap 补检索（P1）**：`[fingerprint] trap_supplement`（默认 `true`）/`trap_timeout_ms`（默认 8000）；证据型查询主候选不含 trap 卡时，`baton_fingerprint_match` 额外返回 `trap_candidates`（仅 `tech_kind=trap`，最多 3）与 `trap_query`，主 `candidates` 排序不变；auto `peek` 只用单次主检索、不返回 trap 字段。
+- **受控 `extra_args` 与 pcap 分诊（P1）**：`baton_tool_run` 对 ffuf/gobuster/dirsearch/feroxbuster 开放 `input.extra_args`（白名单 flag/值，拒绝 shell 元字符）；新增只读 `pcap_triage`（`scripts/tools/pcap_triage.py`，overview/conversations/streams/dns/http/strings，tshark 缺失时纯 Python/Scapy）。**已有安装需 `--force-config`（或直接运行 `configure_tools.py`）才会写入新工具/新 prompt_usage；旧 `tools.toml` 不会被静默覆盖。**
+- **dialogue `/v1` 归一化与 preflight（P1）**：legacy `[dialogue].base_url` 为根路径/无路径时自动补 `/v1`；安装器 `--check-only` 会 GET `<normalized>/models`（5s、不打印 key/响应体；200 OK、401/403/超时 WARN 不阻断；`--skip-dialogue-preflight` 可跳过）。
 - 本地嵌入服务：面板「指纹 → 本地嵌入服务」可启动/停止；Web profile 加载插件时，若 `fingerprint.mode = "local_model"`、
   `embedding_service.enabled/auto_start = true` 且 `fingerprint.base_url` 指向与 `embedding_service.host/port` 一致的
   loopback 地址，插件会在后台自动 `ensureStarted`（已有健康服务时 no-op，不接管外部进程；失败写面板状态）。
@@ -102,7 +105,7 @@ dsh web --host <host> --port 3080
 仓库与版本：
 - 仓库：SceAce/Baton，分支 feat/dsh-baton-layers。
   若本机已有可用 checkout 就使用它；否则 clone 到合适目录（需要 GitHub 访问权限）。
-- Release：v0.2.1-dsh-layers-kb2124；模型资产在 v0.1.0-state-v2-kb-v2。
+- Release：v0.2.2-dsh-layers-kb2257；模型资产在 v0.1.0-state-v2-kb-v2。
 - 先阅读：README.md、docs/DSH_BATON_LAYERS_INSTALL.md、dsh-plugins/baton-layers/README.md。
 
 执行步骤：
@@ -114,7 +117,7 @@ dsh web --host <host> --port 3080
    的 kb/index/model/embedding_service 正确；确认 tools.toml 只包含本机真实存在的工具；
    没有的工具用 configure_tools.py 重新发现或明确列出缺失，不要伪造可用。
 4. 重启 DSH 并用新 session 实际调用工具验证（至少包含）：
-   - baton_fingerprint_status：entries 应为 2124（并含 trap/v2 字段）；
+   - baton_fingerprint_status：entries 应为 2257（并含 trap/v2 字段）；
    - baton_fingerprint_match：用 "Java 反序列化 CommonsCollections6 TiedMapEntry LazyMap HashSet" 验证 top 候选；
    - baton_tools_list：读取工具数量/warnings；
    - baton_tool_run：用一个无害 scratch 文件调用 file/checksec 或对应工具，确认 exit_code=0；
@@ -133,6 +136,8 @@ dsh web --host <host> --port 3080
 - [ ] `baton_fingerprint_status` → entries 与 `embeddings.meta.json` 的 `count` 一致；KB/index/meta 哈希与 `doc_text_version` 校验通过
 - [ ] `baton_fingerprint_match` 对 Java/PHP gadget 查询返回对应 `tech:*` 卡；对 `fuzz 扫不到 www.zip 备份 软404` 返回 `tech:trap-web-backup-source-recon` 且带 `steps/pitfalls/negative_result_checks/commands`
 - [ ] `baton_tools_list` 能列出本机工具；`baton_tool_run` 执行成功（checksec/file 等）；失败/截断时返回 `hints`
+- [ ] `baton_tool_run` 对 ffuf/gobuster 传入受控 `extra_args`（如 `["-ac","-e",".zip,.bak"]` / `["--exclude-length","28","-x","zip,bak"]`）能正确渲染；白名单外 flag/含 shell 元字符被拒绝；`pcap_triage` 对样例 pcap 的 overview 正常
+- [ ] `baton_fingerprint_match` 证据型查询（主候选无 trap 时）返回 `trap_candidates`/`trap_query`；`baton_fingerprint_peek` 不触发补检索
 - [ ] `python3 scripts/eval/run_trap_eval.py --tier smoke` 通过（7/7）
 - [ ] `baton_fingerprint_peek` 返回 digest 缓存；`baton_kb_resolve_reference` 不回归
 - [ ] `baton_search`、`baton_dialogue_ask` 已配置则成功；未配置明确 `unconfigured`
@@ -140,6 +145,7 @@ dsh web --host <host> --port 3080
 - [ ] 8090 `/health` 正常；重启后若失效，面板可启动
 - [ ] 观察层能显示候选；不自动提交
 - [ ] 插件单测 `cd dsh-plugins/baton-layers && node --test test/*.test.ts` 通过
+- [ ] 安装器 `--check-only` 的 dialogue preflight 为 OK（配置了 dialogue key 时）或明确 WARN/SKIP
 
 ## 6. 常见问题
 
@@ -153,5 +159,7 @@ dsh web --host <host> --port 3080
   `embeddings.meta.json` 的 model 一致。
 - **工具 `available: false`**：路径是绝对路径且被执行器清理 HOME/PATH；用 `configure_tools.py`
   自动生成包装器，或在面板工具页编辑 `path`。
+- **已有安装看不到 `pcap_triage` / 新 `prompt_usage`**：安装器默认保留旧 `tools.toml`；用 `--force-config` 重装（先备份）或直接运行 `configure_tools.py --catalog scripts/install/tools_catalog.json --output ~/.dsh/config/baton-layers/tools.toml --wrappers-dir ~/.dsh/config/baton-layers/wrappers`，然后重启 DSH。
+- **pcapng 解析失败**：`pcap_triage` 的 classic pcap 走纯 Python；pcapng 需要本机 `scapy`，缺失时先 `tcpdump -r x.pcapng -w x.pcap` 或改用 Python 环境安装 scapy；工具不会修改原文件。
 - **没有模型/显存**：模型约 1.2 GB safetensors（CPU 推理可用，加载需十几秒）；可先 `--skip-model` 安装插件，
   再用其他机器/面板补模型。

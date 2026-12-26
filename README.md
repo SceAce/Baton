@@ -48,10 +48,11 @@ Baton 的 DSH 插件版：工具层、指纹/KB 层、搜索层、对话层、�
 插件说明见 [dsh-plugins/baton-layers/README.md](./dsh-plugins/baton-layers/README.md)。
 
 - 当前分支：`feat/dsh-baton-layers`
-- 当前 Release：`v0.2.1-dsh-layers-kb2124`（源码、插件包、KB/索引 2124 条、复盘与卡片包；Trap 防坑层 + KB v2 卡片字段 + 2023–2026 WP + P0/playbook）
+- 当前 Release：`v0.2.2-dsh-layers-kb2257`（源码、插件包、KB/索引 2257 条、复盘与卡片包；Trap 防坑层 + 旧卡补全 + 全量 2023–2026 WP + P0/playbook + P1 工具/检索）
 - 模型资产：`baton-embedding-0.6b-ctf-model.tar.zst` 沿用 `v0.1.0-state-v2-kb-v2`（约 953 MB）
 - 工具自动发现：`scripts/install/configure_tools.py` + `scripts/install/tools_catalog.json`
-- 插件单测：`cd dsh-plugins/baton-layers && node --test test/*.test.ts`
+- 插件单测：`cd dsh-plugins/baton-layers && node --test test/*.test.ts`（当前 129 tests）
+- P1 轮次：`baton_tool_run` 受控 `extra_args`（ffuf/gobuster/dirsearch/feroxbuster）、只读 `pcap_triage`、dialogue base_url 自动补 `/v1` + 安装器 preflight、证据→症状 `trap_candidates`/`trap_query`；详见 `docs/reports/p1_improvements_20261226.md`
 
 ## 一键安装
 
@@ -84,7 +85,7 @@ cd Baton
 
 仓库与版本：
 - 仓库 SceAce/Baton，分支 feat/dsh-baton-layers（已有可用 checkout 就用它，否则 clone）。
-- Release：v0.2.1-dsh-layers-kb2124；模型资产在 v0.1.0-state-v2-kb-v2。
+- Release：v0.2.2-dsh-layers-kb2257；模型资产在 v0.1.0-state-v2-kb-v2。
 - 先读 README.md、docs/DSH_BATON_LAYERS_INSTALL.md、dsh-plugins/baton-layers/README.md。
 
 步骤：
@@ -95,9 +96,9 @@ cd Baton
    kb/index/model/embedding_service；用 configure_tools.py 生成/修正 tools.toml，只保留本机真实存在的工具，
    缺失的列清单；搜索/对话 key 未配置则明确标 unconfigured。
 4. 重启 DSH，并在新 session 实际调用验证：
-   baton_fingerprint_status（应 entries=2124；含 7 张 trap 卡与 v2 字段）；
-   baton_fingerprint_match（例如 "Java 反序列化 CommonsCollections6 TiedMapEntry LazyMap HashSet"）；
-   baton_tools_list；baton_tool_run（无害 scratch 文件调用 file/checksec 等，exit_code=0）；
+   baton_fingerprint_status（应 entries=2257；含 7 张 trap + 161 WP + 19 P0/playbook 与 v2 字段）；
+   baton_fingerprint_match（例如 "Java 反序列化 CommonsCollections6 TiedMapEntry LazyMap HashSet"；证据查询看 trap_candidates/trap_query；对 2257 用 fuzz 扫不到 www.zip 备份 软404 应 top1 trap-web）；
+   baton_tools_list；baton_tool_run（无害 scratch 文件调用 file/checksec 等，exit_code=0；pcap_triage overview；受控 extra_args）；
    baton_fingerprint_peek（如可用）；baton_search / baton_dialogue_ask（仅已配置时）。
    如 Web UI 可用，打开 Baton Layers 面板检查总览/指纹/工具/搜索/对话/观察各页。
 5. 启动失败时做最小修复并复验（例如 8090 未拉起、路径失效），保留无关配置；无法解决的问题列清单。
@@ -108,7 +109,7 @@ cd Baton
 ## 复盘与卡片资产
 
 - `docs/reports/`：会话分析、qwen4 卡片审查、gadget 链审查与候选 JSON（已脱敏，不含真实 flag）
-- Release 资产：`baton-source-v0.2.1-dsh-layers-kb2124.tar.gz`、`baton-dsh-plugin-v0.2.1.tar.gz`、`baton-knowledge-data-v4.tar.zst`、
+- Release 资产：`baton-source-v0.2.2-dsh-layers-kb2257.tar.gz`、`baton-dsh-plugin-v0.2.2.tar.gz`、`baton-knowledge-data-v4.tar.zst`、
   `baton-reports-and-cards-20261226.tar.gz`、`SHA256SUMS`；模型复用 `v0.1.0-state-v2-kb-v2`
 
 # BUILD

@@ -6,20 +6,20 @@
 
 ## 概览
 
-- **条目总数**：**2124**（2026-12-26 新增：7 张 Trap 卡 + 28 张 2023–2026 高难 WP 卡 + 19 张 P0/playbook 卡 + 1 张 ret2text 补卡 + 3 张高频旧卡 v2 补全；此前 2026-12-25 已有 163 张 `tech:` 卡）
-- **命名空间**：`ctfwiki:` 318、`ctfskill:` 194、`wp:` 300、`cve:` 1122、`tech:` **190**
-- **来源**：CTF-Wiki（318）、ljagiello/ctf-skills（194）、赛事 writeup 提炼（300，覆盖 2023–2026；含 2025/2026 大赛与工控/车联网专项；2026-12-26 起补 2023/2024 高难 WP）、CVE 条目（1122，trickest/NVD + 经典手工条目）、工控/车联网通用技术资料（51）与通用技法/gadget/trap/playbook 卡（139）
-- **生成方式**：`local-qwen4` 587、`script` 1418、`manual-curated` 38、其他 81
-- **类别覆盖**：`pwn` 1150、`web` 255、`crypto` 159、`reverse` 131、`misc` 280、`forensics` 76、`android` 21、`blockchain` 26、`ai-ml` 18、`osint` 8
-- **语言**：`zh` 1928、`en` 196
-- **关键词**：平均每条 13.71 个，去重 16633 个（casefold 口径；exact 17178）；795 条带 `commands`
-- **v2 卡片字段**：schema v2 全量 2124 条；`difficulty` hard 114 / medium 2010 / entry 0；`pitfalls` 非空 58 条、`negative_result_checks` 58、`trap_tags` 58；`review_status` reviewed 27 / draft 31 / legacy 2066；`tech_kind` = trap 7 / playbook 4
+- **条目总数**：**2257**（以 2026-12-25 的 2069 条为基线：+7 张 Trap、+161 张 2023–2026 高难 WP、+19 张 P0/playbook、+1 张 ret2text；另旧卡补全：tech 163/163、wp 272/272 已补 pitfalls/negative）
+- **命名空间**：`ctfwiki:` 318、`ctfskill:` 194、`wp:` 433、`cve:` 1122、`tech:` **190**
+- **来源**：CTF-Wiki（318）、ljagiello/ctf-skills（194）、赛事 writeup 提炼（433；其中 2026-12-26 新增 161 张 2023–2026 高难 WP，覆盖 10 方向与 110 赛事）、CVE 条目（1122，trickest/NVD + 经典手工条目）、工控/车联网通用技术资料（51）与通用技法/gadget/trap/playbook 卡（139）
+- **生成方式**：`local-qwen4` 720、`script` 1418、`manual-curated` 38、其他 81
+- **类别覆盖**：`pwn` 1170、`web` 281、`crypto` 180、`reverse` 149、`misc` 289、`forensics` 88、`android` 24、`blockchain` 33、`ai-ml` 26、`osint` 17
+- **语言**：`zh` 2055、`en` 202
+- **关键词**：平均每条 13.83 个，去重 18224 个（casefold 口径；exact 18787）；928 条带 `commands`
+- **v2 卡片字段**：schema v2 全量 2257 条；`difficulty` hard 177 / medium 2065 / entry 15；`steps` 非空 1135、`verify` 928、`pitfalls` 623、`negative_result_checks` 623（= 7 trap + 161 WP + 19 P0 + 1 ret2text + 435 旧卡补全）、`trap_tags` 191（7 trap + 161 WP + 19 P0 + 1 ret2text + 3 早前旧卡）；`review_status` reviewed 27 / draft 596 / legacy 1634；`tech_kind` trap 7 / playbook 4
 - **CVE 年份**：2020 107、2021 171、2022 214、2023 196、2024 217、2025 88、2026 120
-- **技术资料**：`tech:` **190** 条 = iov 32、ics 19 + 通用技法/gadget（含 7 张 `trap`、4 张 `playbook`、15 张 P0 技法卡与 1 张 ret2text 补卡；iov/ics 主题计数见 `kb_stats.tech_by_topic`）
-- **评测集**：`eval_queries.jsonl`（160 条）；新增 Trap 回放 `eval/trap_cases.jsonl`（14 条，7 smoke）与 `eval/trap_baseline.json`
+- **技术资料**：`tech:` **190** 条 = iov 32、ics 19 + 通用技法/gadget（含 7 张 `trap`、4 张 `playbook`、15 张 P0 技法卡与 1 张 ret2text 补卡；旧 tech 163/163 已补 pitfalls/negative）
+- **评测集**：`eval_queries.jsonl`（160 条，2257 最终回归见 `docs/reports/eval_2124_20261226.md`）；Trap 回放 `eval/trap_cases.jsonl`（14 条，7 smoke）与 `eval/trap_baseline.json`
 - **数据文件**：`ctf_kb.jsonl`、`kb_stats.json`、`sources_lock.json`、`trap_registry.jsonl`、`eval/`、`eval_queries.jsonl`、`README.md`
 
-> 说明：本文件最初由 `scripts/knowledge/build_kb.py` 生成；2026-12-24 的 WP / CVE / 工控车联网扩充由 `scrape/` 下的采集与合并脚本完成（`scrape/` 为本地研究数据，不入库），上表统计已同步更新。CVE 标题已按子组件+版本增强（1122 条标题全部唯一），`affected` 为空的条目从 386 降至 114，并进一步通过 CVE AWG/NVD 回填降至 **1**（CVE-2020-16884 官方无版本范围）；强网杯 2026 多来源重复 writeup 已合并（118→38 条）；OpenHarmony/NCO/energyCTF 覆盖回填 30 条。原始 CTF-Wiki / ctf-skills 来源与许可证信息保持不变。
+> 说明（2026-12-26 第二轮补全）：当日 12:00 后完成 161/161 篇 2023–2026 高难 WP 提炼、旧 tech 163/163 与旧 WP 272/272 的 pitfalls/negative 补全，并完成 P1 工具/检索改动（详见 `docs/reports/p1_improvements_20261226.md` 与 `docs/releases/v0.2.2-dsh-layers-kb2257.md`）。本文件最初由 `scripts/knowledge/build_kb.py` 生成；2026-12-24 的 WP / CVE / 工控车联网扩充由 `scrape/` 下的采集与合并脚本完成（`scrape/` 为本地研究数据，不入库），上表统计已同步更新。CVE 标题已按子组件+版本增强（1122 条标题全部唯一），`affected` 为空的条目从 386 降至 114，并进一步通过 CVE AWG/NVD 回填降至 **1**（CVE-2020-16884 官方无版本范围）；强网杯 2026 多来源重复 writeup 已合并（118→38 条）；OpenHarmony/NCO/energyCTF 覆盖回填 30 条。原始 CTF-Wiki / ctf-skills 来源与许可证信息保持不变。
 
 ## 来源与版本锁定
 
@@ -55,29 +55,29 @@
 
 | 类别 | 说明 | 条目数 |
 | --- | --- | ---: |
-| `pwn` | 二进制利用 (Pwn) | 1150 |
-| `web` | Web 安全 | 255 |
-| `reverse` | 逆向工程 (Reverse) | 131 |
-| `crypto` | 密码学 (Crypto) | 159 |
-| `misc` | 杂项 (Misc) | 280 |
-| `forensics` | 取证与隐写 (Forensics) | 76 |
-| `osint` | 开源情报 (OSINT) | 8 |
-| `blockchain` | 区块链与智能合约 | 26 |
-| `ai-ml` | AI / ML 安全 | 18 |
-| `android` | Android 逆向 | 21 |
+| `pwn` | 二进制利用 (Pwn) | 1170 |
+| `web` | Web 安全 | 281 |
+| `reverse` | 逆向工程 (Reverse) | 149 |
+| `crypto` | 密码学 (Crypto) | 180 |
+| `misc` | 杂项 (Misc) | 289 |
+| `forensics` | 取证与隐写 (Forensics) | 88 |
+| `osint` | 开源情报 (OSINT) | 17 |
+| `blockchain` | 区块链与智能合约 | 33 |
+| `ai-ml` | AI / ML 安全 | 26 |
+| `android` | Android 逆向 | 24 |
 
 | language | 条目数 |
 | --- | --- |
-| `en` | 196 |
-| `zh` | 1928 |
+| `en` | 202 |
+| `zh` | 2055 |
 
 | 来源仓库 | 条目数 | Qwen4 摘要 | 脚本抽取 | 许可证 |
 | --- | --- | --- | --- | --- |
 | `CTF-Wiki/CTF-Wiki` | 318 | 126 | 192 | CC-BY-NC-SA-4.0 |
 | `ljagiello/ctf-skills` | 194 | 90 | 104 | MIT |
 
-- 关键词：平均每条 13.71 个；共 16633 个去重关键词（casefold 口径；exact 17178）；795 条带 `commands`（工具/命令/语法提示）。
-- 来源列表 `sources` 平均每条 3.82 个；其中 1763 条有 ≥2 个来源。
+- 关键词：平均每条 13.83 个；共 18224 个去重关键词（casefold 口径；exact 18787）；928 条带 `commands`（工具/命令/语法提示）。
+- 来源列表 `sources` 平均每条 3.72 个；其中 1896 条有 ≥2 个来源。
 - 生成方式统计：见 `kb_stats.json` 的 `generated_by` 与 `v2_fields`；2026-12-26 新增 7 张 Trap（人工审校）、28 张 2023–2026 WP 卡（local-qwen4 提炼）、19 张 P0/playbook（local-qwen4 按人工大纲+证据生成后审校）、1 张 ret2text 补卡（人工）并对 `tech:php-deser-thinkphp`/`tech:pwn-ret2libc`/`tech:crypto-rsa-common-attacks` 三张高频旧卡补全 v2 字段。schema v2 字段、难度、审核状态与填充率见 `kb_stats.json`。
 
 ## 分类概述

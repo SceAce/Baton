@@ -1,91 +1,91 @@
 {
   "schema_version": 2,
-  "generated_at": "2026-12-26T03:25:45Z",
+  "generated_at": "2026-12-26T06:34:49Z",
   "kb_file": "ctf_kb.jsonl",
   "kb_path_repo_relative": "data/knowledge/ctf_kb.jsonl",
-  "total_entries": 2124,
+  "total_entries": 2257,
   "by_category": {
-    "pwn": 1150,
-    "web": 255,
-    "reverse": 131,
-    "crypto": 159,
-    "misc": 280,
-    "forensics": 76,
-    "osint": 8,
-    "blockchain": 26,
-    "ai-ml": 18,
-    "android": 21
+    "pwn": 1170,
+    "web": 281,
+    "reverse": 149,
+    "crypto": 180,
+    "misc": 289,
+    "forensics": 88,
+    "osint": 17,
+    "blockchain": 33,
+    "ai-ml": 26,
+    "android": 24
   },
   "by_category_detail": {
     "pwn": {
-      "total": 1150,
-      "local-qwen4": 129,
+      "total": 1170,
+      "local-qwen4": 149,
       "manual-curated": 2,
       "qwen4-35b-a3b-gsq-rco-iq3_xxs": 6,
       "script": 1013
     },
     "web": {
-      "total": 255,
-      "local-qwen4": 83,
+      "total": 281,
+      "local-qwen4": 109,
       "manual-curated": 31,
       "qwen4-35b-a3b-gsq-rco-iq3_xxs": 26,
       "script": 115
     },
     "reverse": {
-      "total": 131,
-      "local-qwen4": 84,
+      "total": 149,
+      "local-qwen4": 102,
       "manual-curated": 1,
       "qwen4-35b-a3b-gsq-rco-iq3_xxs": 6,
       "script": 40
     },
     "crypto": {
-      "total": 159,
-      "local-qwen4": 93,
+      "total": 180,
+      "local-qwen4": 114,
       "manual-curated": 1,
       "qwen4-35b-a3b-gsq-rco-iq3_xxs": 15,
       "script": 50
     },
     "misc": {
-      "total": 280,
-      "local-qwen4": 97,
+      "total": 289,
+      "local-qwen4": 106,
       "manual-curated": 2,
       "qwen4-35b-a3b-gsq-rco-iq3_xxs": 15,
       "script": 166
     },
     "forensics": {
-      "total": 76,
-      "local-qwen4": 55,
+      "total": 88,
+      "local-qwen4": 67,
       "manual-curated": 1,
       "qwen4-35b-a3b-gsq-rco-iq3_xxs": 5,
       "script": 15
     },
     "osint": {
-      "total": 8,
-      "local-qwen4": 5,
+      "total": 17,
+      "local-qwen4": 14,
       "qwen4-35b-a3b-gsq-rco-iq3_xxs": 2,
       "script": 1
     },
     "blockchain": {
-      "total": 26,
-      "local-qwen4": 13,
+      "total": 33,
+      "local-qwen4": 20,
       "qwen4-35b-a3b-gsq-rco-iq3_xxs": 2,
       "script": 11
     },
     "ai-ml": {
-      "total": 18,
-      "local-qwen4": 16,
+      "total": 26,
+      "local-qwen4": 24,
       "qwen4-35b-a3b-gsq-rco-iq3_xxs": 2
     },
     "android": {
-      "total": 21,
-      "local-qwen4": 12,
+      "total": 24,
+      "local-qwen4": 15,
       "qwen4-35b-a3b-gsq-rco-iq3_xxs": 2,
       "script": 7
     }
   },
   "by_language": {
-    "en": 196,
-    "zh": 1928
+    "en": 202,
+    "zh": 2055
   },
   "by_source_repo": {
     "NVD/Trickest": {
@@ -122,6 +122,11 @@
       "license": "see-sources",
       "local-qwen4": 36
     },
+    "ilovezerotwo02/CTF-Writeup-WP": {
+      "total": 30,
+      "license": "see-sources",
+      "local-qwen4": 30
+    },
     "curated": {
       "total": 27,
       "license": "see-sources",
@@ -129,6 +134,11 @@
       "manual-curated": 8
     },
     "2025-CCB-CISCN-Quals": {
+      "total": 24,
+      "license": "see-sources",
+      "local-qwen4": 24
+    },
+    "satoki/ctf_writeups": {
       "total": 24,
       "license": "see-sources",
       "local-qwen4": 24
@@ -190,12 +200,37 @@
       "license": "see-sources",
       "local-qwen4": 10
     },
+    "AvavaAYA/ctf-writeup-collection": {
+      "total": 10,
+      "license": "see-sources",
+      "local-qwen4": 10
+    },
     "energyCTF2025": {
       "total": 10,
       "license": "see-sources",
       "local-qwen4": 10
     },
+    "google/google-ctf": {
+      "total": 9,
+      "license": "see-sources",
+      "local-qwen4": 9
+    },
+    "justcatthefish/ctf-writeups": {
+      "total": 9,
+      "license": "see-sources",
+      "local-qwen4": 9
+    },
     "2026-YCB-Quals": {
+      "total": 8,
+      "license": "see-sources",
+      "local-qwen4": 8
+    },
+    "USTC-Hackergame/hackergame2023-writeups": {
+      "total": 8,
+      "license": "see-sources",
+      "local-qwen4": 8
+    },
+    "UmmItKin/ummit.dev": {
       "total": 8,
       "license": "see-sources",
       "local-qwen4": 8
@@ -232,7 +267,7 @@
       "local-qwen4": 2,
       "qwen4-35b-a3b-gsq-rco-iq3_xxs": 4
     },
-    "satoki/ctf_writeups": {
+    "plumotter/tlsbolleik": {
       "total": 6,
       "license": "see-sources",
       "local-qwen4": 6
@@ -247,7 +282,32 @@
       "license": "see-sources",
       "local-qwen4": 5
     },
-    "ilovezerotwo02/CTF-Writeup-WP": {
+    "Nu1LCTF/n1ctf-2023": {
+      "total": 5,
+      "license": "see-sources",
+      "local-qwen4": 5
+    },
+    "project-sekai-ctf/sekaictf-2024": {
+      "total": 5,
+      "license": "see-sources",
+      "local-qwen4": 5
+    },
+    "HACKER2025998/CTF-review-2026": {
+      "total": 4,
+      "license": "see-sources",
+      "local-qwen4": 4
+    },
+    "USTC-Hackergame/hackergame2024-writeups": {
+      "total": 4,
+      "license": "see-sources",
+      "local-qwen4": 4
+    },
+    "project-sekai-ctf/sekaictf-2023": {
+      "total": 4,
+      "license": "see-sources",
+      "local-qwen4": 4
+    },
+    "rerrorctf/writeups": {
       "total": 4,
       "license": "see-sources",
       "local-qwen4": 4
@@ -257,12 +317,22 @@
       "license": "see-sources",
       "local-qwen4": 3
     },
+    "LosFuzzys/GlacierCTF2023_writeups": {
+      "total": 3,
+      "license": "see-sources",
+      "local-qwen4": 3
+    },
     "cheatsheetseries.owasp.org": {
       "total": 3,
       "license": "see-sources",
       "qwen4-35b-a3b-gsq-rco-iq3_xxs": 3
     },
-    "plumotter/tlsbolleik": {
+    "hackthebox/business-ctf-2024": {
+      "total": 3,
+      "license": "see-sources",
+      "local-qwen4": 3
+    },
+    "hackthebox/uni-ctf-2023": {
       "total": 3,
       "license": "see-sources",
       "local-qwen4": 3
@@ -282,7 +352,12 @@
       "license": "see-sources",
       "local-qwen4": 2
     },
-    "UmmItKin/ummit.dev": {
+    "DeFiHackLabs/blazctf-2024-writeup": {
+      "total": 2,
+      "license": "see-sources",
+      "local-qwen4": 2
+    },
+    "MasonCompetitiveCyber/PatriotCTF2023": {
       "total": 2,
       "license": "see-sources",
       "local-qwen4": 2
@@ -302,17 +377,22 @@
       "license": "see-sources",
       "qwen4-35b-a3b-gsq-rco-iq3_xxs": 2
     },
-    "hackthebox/business-ctf-2024": {
-      "total": 2,
-      "license": "see-sources",
-      "local-qwen4": 2
-    },
     "hackthebox/cyber-apocalypse-2024": {
       "total": 2,
       "license": "see-sources",
       "local-qwen4": 2
     },
-    "project-sekai-ctf/sekaictf-2024": {
+    "hackthebox/university-ctf-2025": {
+      "total": 2,
+      "license": "see-sources",
+      "local-qwen4": 2
+    },
+    "minaminao/ctf-blockchain": {
+      "total": 2,
+      "license": "see-sources",
+      "local-qwen4": 2
+    },
+    "project-sekai-ctf/sekaictf-2025": {
       "total": 2,
       "license": "see-sources",
       "local-qwen4": 2
@@ -322,10 +402,20 @@
       "license": "see-sources",
       "local-qwen4": 2
     },
+    "tl2cents/CTF-Writeups": {
+      "total": 2,
+      "license": "see-sources",
+      "local-qwen4": 2
+    },
     "uptane.org": {
       "total": 2,
       "license": "see-sources",
       "local-qwen4": 2
+    },
+    "0xdevil/corphone": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
     },
     "2025-LongjianCup-Finals": {
       "total": 1,
@@ -352,12 +442,17 @@
       "license": "see-sources",
       "local-qwen4": 1
     },
-    "AvavaAYA/ctf-writeup-collection": {
+    "ByteC4Ts/Writeup-ByteC4Ts": {
       "total": 1,
       "license": "see-sources",
       "local-qwen4": 1
     },
-    "DeFiHackLabs/blazctf-2024-writeup": {
+    "CTF-Archives/2023-StarCTF-DeadGame": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "DeFiHackLabs/hitcon-ctf-2024-writeup": {
       "total": 1,
       "license": "see-sources",
       "local-qwen4": 1
@@ -367,12 +462,17 @@
       "license": "see-sources",
       "local-qwen4": 1
     },
-    "NESTCTF2026-Quals": {
+    "LosFuzzys/GlacierCTF2024_writeups": {
       "total": 1,
       "license": "see-sources",
       "local-qwen4": 1
     },
-    "Nu1LCTF/n1ctf-2023": {
+    "MasonCompetitiveCyber/PatriotCTF2024": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "NESTCTF2026-Quals": {
       "total": 1,
       "license": "see-sources",
       "local-qwen4": 1
@@ -427,15 +527,20 @@
       "license": "see-sources",
       "qwen4-35b-a3b-gsq-rco-iq3_xxs": 1
     },
-    "google/google-ctf": {
-      "total": 1,
-      "license": "see-sources",
-      "local-qwen4": 1
-    },
     "gtfobins.github.io": {
       "total": 1,
       "license": "see-sources",
       "qwen4-35b-a3b-gsq-rco-iq3_xxs": 1
+    },
+    "hackthebox/business-ctf-2025": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
+    },
+    "hackthebox/hacktheboo-2024": {
+      "total": 1,
+      "license": "see-sources",
+      "local-qwen4": 1
     },
     "hacktricks.wiki": {
       "total": 1,
@@ -447,17 +552,7 @@
       "license": "see-sources",
       "local-qwen4": 1
     },
-    "justcatthefish/ctf-writeups": {
-      "total": 1,
-      "license": "see-sources",
-      "local-qwen4": 1
-    },
     "kentindell.github.io": {
-      "total": 1,
-      "license": "see-sources",
-      "local-qwen4": 1
-    },
-    "minaminao/ctf-blockchain": {
       "total": 1,
       "license": "see-sources",
       "local-qwen4": 1
@@ -468,11 +563,6 @@
       "qwen4-35b-a3b-gsq-rco-iq3_xxs": 1
     },
     "powerofcommunity.net": {
-      "total": 1,
-      "license": "see-sources",
-      "local-qwen4": 1
-    },
-    "project-sekai-ctf/sekaictf-2023": {
       "total": 1,
       "license": "see-sources",
       "local-qwen4": 1
@@ -526,31 +616,31 @@
   "by_license": {
     "CC-BY-NC-SA-4.0": 318,
     "MIT": 194,
-    "see-sources": 1612
+    "see-sources": 1745
   },
   "generated_by": {
-    "local-qwen4": 587,
+    "local-qwen4": 720,
     "manual-curated": 38,
     "qwen4-35b-a3b-gsq-rco-iq3_xxs": 81,
     "script": 1418
   },
-  "model_coverage_pct": 27.6,
+  "model_coverage_pct": 31.9,
   "quality": {
-    "avg_keywords": 13.71,
-    "unique_keywords": 16633,
-    "unique_keywords_casefold": 16633,
-    "unique_keywords_exact": 17178,
-    "entries_with_commands": 795,
-    "avg_sources": 3.82,
-    "entries_with_fingerprints": 2124,
-    "entries_with_highlights": 2124,
-    "entries_with_steps": 1002,
-    "entries_with_verify": 795,
-    "entries_with_pitfalls": 58,
-    "entries_with_negative_result_checks": 58,
-    "entries_with_trap_tags": 58,
-    "entries_with_evidence_wp": 322,
-    "entries_with_sources_ge2": 1763
+    "avg_keywords": 13.83,
+    "unique_keywords": 18224,
+    "unique_keywords_casefold": 18224,
+    "unique_keywords_exact": 18787,
+    "entries_with_commands": 928,
+    "avg_sources": 3.72,
+    "entries_with_fingerprints": 2257,
+    "entries_with_highlights": 2257,
+    "entries_with_steps": 1135,
+    "entries_with_verify": 928,
+    "entries_with_pitfalls": 623,
+    "entries_with_negative_result_checks": 623,
+    "entries_with_trap_tags": 191,
+    "entries_with_evidence_wp": 455,
+    "entries_with_sources_ge2": 1896
   },
   "coverage": {
     "ctf_wiki": {
@@ -1324,7 +1414,7 @@
     "ctfwiki": 318,
     "cve": 1122,
     "tech": 190,
-    "wp": 300
+    "wp": 433
   },
   "cve_by_year": {
     "2014": 1,
@@ -1444,10 +1534,10 @@
     }
   },
   "wp_by_year": {
-    "2023": 5,
-    "2024": 14,
-    "2025": 111,
-    "2026": 116,
+    "2023": 59,
+    "2024": 65,
+    "2025": 129,
+    "2026": 126,
     "CCB2": 6,
     "GuJi": 1,
     "HKCE": 36,
@@ -1455,14 +1545,15 @@
     "ener": 10
   },
   "v2_fields": {
-    "schema_version_2": 2124,
+    "schema_version_2": 2257,
     "difficulty": {
-      "medium": 2010,
-      "hard": 114
+      "medium": 2065,
+      "hard": 177,
+      "entry": 15
     },
     "review_status": {
-      "legacy": 2066,
-      "draft": 31,
+      "legacy": 1634,
+      "draft": 596,
       "reviewed": 27
     },
     "tech_kind": {
