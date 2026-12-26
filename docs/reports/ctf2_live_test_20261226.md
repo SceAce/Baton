@@ -64,8 +64,8 @@
 | P1-3 扫描模板无法传 `-ac/--exclude-length/-e .zip` | hints 增加“若当前模板无法追加…改用 bash 并保留原始输出”；模板受控 `extra_args` 仍列为 P1 优化 | `tools.test.ts` hints 断言通过 |
 | P2-4 checksec `_curses` stderr 噪音 | 工具干净环境增加 `TERM=xterm` | `tools.test.ts` 断言 `TERM=xterm` 通过 |
 | P2-1 / P1-5 高频 legacy 卡字段稀疏 + 缺 ret2text | 新增 `tech:pwn-ret2text`（`docs/reports/cards/followup_ret2text_20261226.jsonl`，reviewed，含 symptoms/pitfalls/负结果）并给 `tech:trap-pwn-triage` 增加 callsystem/win/ret2text 症状指纹；已用 `enrich_card_v2.py` 补 `tech:php-deser-thinkphp`、`tech:pwn-ret2libc`、`tech:crypto-rsa-common-attacks` 的 when/steps/verify/pitfalls/negative_result_checks/trap_tags（检查点 3/3 ok） | KB 校验 + `refresh_artifacts --check`；候选字段以重启后 live 为准 |
-| P0-1 `baton_dialogue_ask` reasoning 403 | **未在代码侧修复**：organizer qwen4 正常（18.7s），reasoning 请求被远端 403；属外部 provider/key/模型配置问题，建议核对 `[dialogue]` reasoning provider 的 key/模型/权限或先标 `unconfigured`，不要伪装成功 | 记录于本报告；建议加入安装器 preflight（配置了 key 才启用） |
+| P0-1 `baton_dialogue_ask` reasoning 403/超时 | **根因已定位并修本地配置（11:35）**：`~/.dsh/config/baton-layers/config.toml` 的 `[dialogue].base_url` 为 `https://www.aivalux.com`，插件请求 `/chat/completions` 被 403/超时；改为 `https://www.aivalux.com/v1`（备份 `config.toml.bak-*`，权限 600）后实测 `/v1/chat/completions` **HTTP 200**。需重启 DSH 生效；建议插件对 dialogue base_url 自动补 `/v1` 或安装器 preflight 校验 | 直接端点探测 200；重启后 `baton_dialogue_ask` 复测（本报告快照为修复前） |
 | P1-4 无 pcap 工具 | **未新增**：本机缺 tshark/tcpdump/capinfos；建议后续在 tools catalog 加受控 `tshark`（会话/端口统计/流导出）或 scapy 只读分诊脚本，并加对应 trap hint | 记录为 P1 后续 |
 | P2-2 trap 卡需症状措辞 | 设计使然（trap 卡 fingerprint 即症状）；后续可在检索层做“证据→症状”自动改写或候选附带 trap 查询建议 | 记录为 P2 后续 |
 
-> 说明：本报告第二至五节是 10:40–10:48 的 live 快照（2076 条 KB）；之后新增 28 张 WP、P0/playbook、ret2text 与 3 张旧卡补全，最终条数与哈希见 `docs/releases/` 与 `kb_stats.json`。最终 live 复测需重启 DSH 加载最新插件/KB（安装器 `--check-only` 与 `scripts/eval/run_trap_eval.py` 可离线验证）。
+> 说明：本报告第二至五节是 10:40–10:48 的 live 快照（2076 条 KB）；11:35 另修复了本地 `[dialogue].base_url` 缺 `/v1`（详见第六节 P0-1），该配置不在 release 资产内、重启 DSH 生效；之后新增 28 张 WP、P0/playbook、ret2text 与 3 张旧卡补全，最终条数与哈希见 `docs/releases/` 与 `kb_stats.json`。最终 live 复测需重启 DSH 加载最新插件/KB（安装器 `--check-only` 与 `scripts/eval/run_trap_eval.py` 可离线验证）。
