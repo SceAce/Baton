@@ -15,8 +15,8 @@ while (($#)); do
   esac
 done
 KB_COUNT="$(wc -l < "$ROOT/data/knowledge/ctf_kb.jsonl" | tr -d ' ')"
-TAG="${BATON_RELEASE_TAG:-v0.2.2-dsh-layers-kb${KB_COUNT}}"
-VER="${BATON_RELEASE_VERSION:-v0.2.2}"
+TAG="${BATON_RELEASE_TAG:-v0.2.3-dsh-layers-kb${KB_COUNT}}"
+VER="${BATON_RELEASE_VERSION:-v0.2.3}"
 STAMP="${BATON_RELEASE_STAMP:-20261226}"
 if [[ -n "$(git -C "$ROOT" status --porcelain --untracked-files=normal | grep -vE '^\?\? (release/|scrape/|docs/reports/.*\.jsonl|docs/reports/.*\.json)$' || true)" ]]; then
   echo "[build] error: working tree has uncommitted changes; commit first so git archive HEAD matches the KB/cards." >&2

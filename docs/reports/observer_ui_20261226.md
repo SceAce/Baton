@@ -27,9 +27,9 @@
 | 项 | 结果 |
 |---|---|
 | 插件测试 | `node --test test/*.test.ts` → **133 passed / 0 failed**（新增 observer summary、panel session_meta、client observer/sidebar 共 4 个用例） |
-| 服务/接口 | DSH 16:26 重启后：`/baton-layers/api/observer/summary` 200；`counts={total:291,pending:291}`、`sessions=194`、`session_meta=243`；`/state` 同样带 `session_meta` |
-| 指定产物 | `/observer/summary` 约 55KB；每个有候选会话的 `pending_candidates` 仅含本桶；`created_at` 可排序（如 `session-17009275…` 1797684551774） |
-| 前端 bundle | DSH `/` 的 combo 与 `plugins/??dsh-baton-layers/client.js&rev=17de019abf91` 均含 `SessionFlagHover`、`bl-session-chip`、`/observer/summary`；DSH 已直接提供新代码（无需重启；用户刷新页面即可） |
+| 服务/接口 | DSH 16:26 重启后：`/baton-layers/api/observer/summary` 200；16:26 快照 `counts={total:291,pending:291}`、`sessions=194`、`session_meta=243`；16:37 独立复核随活跃会话增长到 `total=296,sessions=195,session_meta=244`（`/state` 去重候选 179，`Σ session_ids=296`，两套 counts 语义不同但自洽）；`/observer` 与 `/state` 同样带 `session_meta` |
+| 指定产物 | `/observer/summary` 约 55.8KB；195 桶全部有 `session_meta`（0 缺失），每会话 `pending_candidates` 最多 3 条且仅含本桶（57/57 与按 session_id 重算一致，0 失配）；`created_at` 可排序（如 `session-17009275…` 1797684551774） |
+| 前端 bundle | 16:38 独立复核：单 chunk `plugins/??dsh-baton-layers/client.js&rev=f69a644ddde7`（141,400B）与 combo batch `rev=86e2fb0d96fc`（4,304,988B）均含 `SessionFlagHover`、`SessionFlagBadge`、`bl-session-chip`、`/observer/summary`；与 HEAD `f768337` 的 `client.js`（sha `cc4b7f46…`）一致；DSH 已直接提供新代码（无需重启；用户刷新页面即可） |
 | 客户端单测 | `test/client_observer_ui.test.ts`：渲染 ObserverTab 验证会话顺序（当前置顶→创建时间倒序）、空会话隐藏、标题 chip、tooltip 含标题/创建时间、候选 `#短ID` 徽标；渲染 SessionFlagBadge/Hover 验证 `⚑ N`、最多 3 条、会话标题/tooltip、“在观察层查看” |
 | 数据/服务 | KB 2257、index 2257、`kb_sha e6ab5616…`、`index_sha e8915954…` 未变；8090 正常，qwen4 保持关闭；无 qwen/8080 残留 |
 

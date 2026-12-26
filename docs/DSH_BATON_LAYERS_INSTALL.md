@@ -4,7 +4,7 @@
 `dsh-baton-layers`。插件提供工具层、指纹/KB 层、搜索层、对话层、观察层、自动指纹缓存与 Web 控制面板。
 
 - 仓库分支：`feat/dsh-baton-layers`（GitHub `SceAce/Baton`）
-- 当前 Release：`v0.2.2-dsh-layers-kb2257`
+- 当前 Release：`v0.2.3-dsh-layers-kb2257`
 - 当前 KB：**2257 条**（7 Trap + 161 张 2023–2026 WP + 19 P0/playbook + 1 ret2text；旧 tech 163/163、旧 WP 272/272 已补 pitfalls/negative；v2 字段全量对齐）
 - 嵌入模型资产：沿用 `v0.1.0-state-v2-kb-v2` 的 `baton-embedding-0.6b-ctf-model.tar.zst`（未变更，不重复上传）
 
@@ -59,8 +59,8 @@ dsh web --host <host> --port 3080
 
 | 资产 | 内容 | 用途 |
 |---|---|---|
-| `baton-source-v0.2.2-dsh-layers-kb2257.tar.gz` | 该 tag 对应 commit 的 tracked 源码（含 KB/embeddings/docs/installer） | 离线源码包 |
-| `baton-dsh-plugin-v0.2.2.tar.gz` | `dsh-plugins/baton-layers/`（插件独立包） | 只更新插件 |
+| `baton-source-v0.2.3-dsh-layers-kb2257.tar.gz` | 该 tag 对应 commit 的 tracked 源码（含 KB/embeddings/docs/installer） | 离线源码包 |
+| `baton-dsh-plugin-v0.2.3.tar.gz` | `dsh-plugins/baton-layers/`（插件独立包） | 只更新插件 |
 | `baton-knowledge-data-v4.tar.zst` | `ctf_kb.jsonl`、`embeddings.jsonl`、`embeddings.meta.json`、README/eval/sources/kb_stats/trap_registry/eval（trap 基线） | 恢复 2257 条 KB 与索引 |
 | `baton-reports-and-cards-20261226.tar.gz` | `docs/reports/` 复盘、审查报告、Trap/P0/hardwp/CTF2 实测与卡片 | 审计/复盘/复用卡片 |
 | `baton-embedding-0.6b-ctf-model.tar.zst`（`v0.1.0-state-v2-kb-v2`） | 合并后的 embedding 模型（~953 MB） | 指纹 `local_model` |
@@ -105,7 +105,7 @@ dsh web --host <host> --port 3080
 仓库与版本：
 - 仓库：SceAce/Baton，分支 feat/dsh-baton-layers。
   若本机已有可用 checkout 就使用它；否则 clone 到合适目录（需要 GitHub 访问权限）。
-- Release：v0.2.2-dsh-layers-kb2257；模型资产在 v0.1.0-state-v2-kb-v2。
+- Release：v0.2.3-dsh-layers-kb2257；模型资产在 v0.1.0-state-v2-kb-v2。
 - 先阅读：README.md、docs/DSH_BATON_LAYERS_INSTALL.md、dsh-plugins/baton-layers/README.md。
 
 执行步骤：

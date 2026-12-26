@@ -48,7 +48,7 @@ Baton 的 DSH 插件版：工具层、指纹/KB 层、搜索层、对话层、�
 插件说明见 [dsh-plugins/baton-layers/README.md](./dsh-plugins/baton-layers/README.md)。
 
 - 当前分支：`feat/dsh-baton-layers`
-- 当前 Release：`v0.2.2-dsh-layers-kb2257`（源码、插件包、KB/索引 2257 条、复盘与卡片包；Trap 防坑层 + 旧卡补全 + 全量 2023–2026 WP + P0/playbook + P1 工具/检索）
+- 当前 Release：`v0.2.3-dsh-layers-kb2257`（源码、插件包、KB/索引 2257 条、复盘与卡片包；观测层会话队列/侧边栏 flag 小窗 + P1 工具/检索 + 全量 WP/旧卡补全）
 - 模型资产：`baton-embedding-0.6b-ctf-model.tar.zst` 沿用 `v0.1.0-state-v2-kb-v2`（约 953 MB）
 - 工具自动发现：`scripts/install/configure_tools.py` + `scripts/install/tools_catalog.json`
 - 插件单测：`cd dsh-plugins/baton-layers && node --test test/*.test.ts`（当前 129 tests）
@@ -86,7 +86,7 @@ cd Baton
 
 仓库与版本：
 - 仓库 SceAce/Baton，分支 feat/dsh-baton-layers（已有可用 checkout 就用它，否则 clone）。
-- Release：v0.2.2-dsh-layers-kb2257；模型资产在 v0.1.0-state-v2-kb-v2。
+- Release：v0.2.3-dsh-layers-kb2257；模型资产在 v0.1.0-state-v2-kb-v2。
 - 先读 README.md、docs/DSH_BATON_LAYERS_INSTALL.md、dsh-plugins/baton-layers/README.md。
 
 步骤：
@@ -110,7 +110,7 @@ cd Baton
 ## 复盘与卡片资产
 
 - `docs/reports/`：会话分析、qwen4 卡片审查、gadget 链审查与候选 JSON（已脱敏，不含真实 flag）
-- Release 资产：`baton-source-v0.2.2-dsh-layers-kb2257.tar.gz`、`baton-dsh-plugin-v0.2.2.tar.gz`、`baton-knowledge-data-v4.tar.zst`、
+- Release 资产：`baton-source-v0.2.3-dsh-layers-kb2257.tar.gz`、`baton-dsh-plugin-v0.2.3.tar.gz`、`baton-knowledge-data-v4.tar.zst`、
   `baton-reports-and-cards-20261226.tar.gz`、`SHA256SUMS`；模型复用 `v0.1.0-state-v2-kb-v2`
 
 # BUILD

@@ -19,7 +19,7 @@
 - **评测集**：`eval_queries.jsonl`（160 条，2257 最终回归见 `docs/reports/eval_2124_20261226.md`）；Trap 回放 `eval/trap_cases.jsonl`（14 条，7 smoke）与 `eval/trap_baseline.json`
 - **数据文件**：`ctf_kb.jsonl`、`kb_stats.json`、`sources_lock.json`、`trap_registry.jsonl`、`eval/`、`eval_queries.jsonl`、`README.md`
 
-> 说明（2026-12-26 第二轮补全）：当日 12:00 后完成 161/161 篇 2023–2026 高难 WP 提炼、旧 tech 163/163 与旧 WP 272/272 的 pitfalls/negative 补全，并完成 P1 工具/检索改动（详见 `docs/reports/p1_improvements_20261226.md` 与 `docs/releases/v0.2.2-dsh-layers-kb2257.md`）。本文件最初由 `scripts/knowledge/build_kb.py` 生成；2026-12-24 的 WP / CVE / 工控车联网扩充由 `scrape/` 下的采集与合并脚本完成（`scrape/` 为本地研究数据，不入库），上表统计已同步更新。CVE 标题已按子组件+版本增强（1122 条标题全部唯一），`affected` 为空的条目从 386 降至 114，并进一步通过 CVE AWG/NVD 回填降至 **1**（CVE-2020-16884 官方无版本范围）；强网杯 2026 多来源重复 writeup 已合并（118→38 条）；OpenHarmony/NCO/energyCTF 覆盖回填 30 条。原始 CTF-Wiki / ctf-skills 来源与许可证信息保持不变。
+> 说明（2026-12-26 第二轮补全）：当日 12:00 后完成 161/161 篇 2023–2026 高难 WP 提炼、旧 tech 163/163 与旧 WP 272/272 的 pitfalls/negative 补全，并完成 P1 工具/检索改动（详见 `docs/reports/p1_improvements_20261226.md` 与 `docs/releases/v0.2.2-dsh-layers-kb2257.md` / `docs/releases/v0.2.3-dsh-layers-kb2257.md`）。本文件最初由 `scripts/knowledge/build_kb.py` 生成；2026-12-24 的 WP / CVE / 工控车联网扩充由 `scrape/` 下的采集与合并脚本完成（`scrape/` 为本地研究数据，不入库），上表统计已同步更新。CVE 标题已按子组件+版本增强（1122 条标题全部唯一），`affected` 为空的条目从 386 降至 114，并进一步通过 CVE AWG/NVD 回填降至 **1**（CVE-2020-16884 官方无版本范围）；强网杯 2026 多来源重复 writeup 已合并（118→38 条）；OpenHarmony/NCO/energyCTF 覆盖回填 30 条。原始 CTF-Wiki / ctf-skills 来源与许可证信息保持不变。
 
 ## 来源与版本锁定
 

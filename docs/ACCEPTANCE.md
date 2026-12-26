@@ -1135,3 +1135,11 @@ BATON_SEARCH_PROVIDER=searxng BATON_SEARCH_BASE_URL=https://searxng.world \
 - **P2**：未改 `build_kb_text`/`doc_text_version`；token 分析见 `p2_doc_text_v2_analysis_20261226.md`（v2 全量中位 1079 tokens；仅 pitfalls/neg 722；仅 pitfalls/neg 需 `max_length>=1024`，全量 v2 需 1280–1536，并 bump `doc_text_version` + 全量重嵌/重评）。
 - **重启后 live 复验**：`post_reboot_live_20261226.md`（48 tools、pcap_triage、extra_args 拒绝、数字 min_len、dialogue ok、entries=2257、trap_candidates、peek fresh）；`strata` 显存管理：256K→32K、batch/输出降载、补全后停止 qwen4（GPU 释放至 485 MiB 用 / 7369 MiB 空闲）。
 - **发布**：`v0.2.2-dsh-layers-kb2257`（源码/插件/KB v4/报告与卡片包）；文档/统计/安装器默认 tag 同步；`scrape/` 与密钥/真实 flag 不入库。
+
+## 35　2026-12-26 观测层 UI + 真实 CTF2 复测（v0.2.3）
+
+- **观测层 UI**：会话按创建时间倒序（当前置顶）、显示 DSH 标题与 `#短ID`、tooltip（标题/ID/创建时间/计数）；默认折叠无候选会话，可搜索/显示全部；候选 flag 带会话徽标；DSH 侧边栏会话行 `⚑ N` 徽标 + 原生 hover card 内 flag 小窗（最多 3 条待确认 + `在观察层查看 →`）；新增 `/observer/summary` 与 `session_meta`。详见 `docs/reports/observer_ui_20261226.md`。
+- **测试**：插件 **133 passed**；live API `sessions=195`、`session_meta=244`、`summary` 分层计数自洽；served bundle rev `f69a644ddde7`/`86e2fb0d96fc` 含新 UI；无 KB/索引变更（2257，`e6ab…`/`e891…`）。
+- **真实 CTF2 复测**：4 题（Web/Pwn/Reverse/Forensics）；**解出并提交 3 题**（`jarvisoj_level0`、`[NewStarCTF 2023]泄漏的秘密`、`[GXYCTF2019]luck_guy`，均 accepted/attempt 1）；`voip` 完成 pcap 六模式分诊/RTP/SDP/WAV 导出但未完成 ASR；ret2text/trap_candidates、`pcap_triage`、`extra_args`、数字参数、observer 分桶/摘要均验证通过；详见 `docs/reports/ctf2_retest_20261226.md`。
+- **遗留（下一轮）**：`peek` digest 仍含附件元数据/原始工具输出；observer 对短片段/提交输入有误报；`/observer/summary` 服务端未排序（前端已排）；`pcap_triage` 缺 RTP/WAV 导出；qwen4 关闭导致对话层 organizer 401/reasoning 403；`dirsearch` 需同时 `-f` 才扩展（文档已提示）。
+- **发布**：`v0.2.3-dsh-layers-kb2257`（源码/插件/KB v4/报告与卡片包）；模型复用 `v0.1.0-state-v2-kb-v2`。
