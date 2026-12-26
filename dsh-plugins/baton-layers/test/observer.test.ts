@@ -282,6 +282,20 @@ test('observer integration: ctx.on tools/result and pre-execute feed candidates'
     assert.ok(after.list().some(c => c.value === 'CTF{input_found}'))
     assert.equal(after.list().find(c => c.value === 'CTF{input_found}')?.sources[0]?.kind, 'input')
 
+    // Template/code fragments in input commands must not become candidates;
+    // submit-flag arguments are an echo of a candidate, not new evidence.
+    await (preListener(
+      { name: 'bash', callId: 'call-10b', agent: { id: 'session-abc' }, arguments: { command: 'echo inv{i} tarprobe{i} sample_flag{abc_123}' } },
+      () => Promise.resolve({ kind: 'allow' }),
+    ) as Promise<{ kind: string }>)
+    await (preListener(
+      { name: 'ctf2_submit_flag', callId: 'call-10c', agent: { id: 'session-abc' }, arguments: { flag: 'CTF{submitted_echo}' } },
+      () => Promise.resolve({ kind: 'allow' }),
+    ) as Promise<{ kind: string }>)
+    const afterNoise = new CandidateStore(join(dir, 'observer', 'sessions', 'session-abc', 'candidates.json'))
+    assert.equal(afterNoise.counts().total, 2)
+    assert.equal(afterNoise.list().some(c => c.value === 'CTF{submitted_echo}'), false)
+
     // Error results are ignored.
     resultListener(
       { name: 'bash', callId: 'call-11' },
@@ -466,6 +480,53 @@ test('observer hub: same value across sessions merges in aggregate and decision 
     assert.equal(hub.decide(id, 'excluded', 'reject everywhere')?.status, 'excluded')
     assert.equal(hub.view('session-b').candidates[0]?.status, 'excluded')
     assert.equal(hub.view().candidates[0]?.status, 'excluded')
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('observer detect: filters template/code fragments from input and tool output', () => {
+  const input = detectCandidatesInText(
+    [
+      'for i in range(8): print(f"inv{i}")',
+      'inv{i+1} out{i+1} x1_{i+1} e_{i+1}',
+      'entry_{i:04d} tarprobe{i} sample_flag{abc_123} decode_{name}',
+      'splice_from_pipe_{begin,end,next}',
+      'real input CTF{input_found} d3ctf{real_input_flag}',
+    ].join('\n'),
+    { source: 'input' },
+  )
+  assert.deepEqual(input.map(c => c.value), ['CTF{input_found}', 'd3ctf{real_input_flag}'])
+
+  const tool = detectCandidatesInText(
+    [
+      'entry_{i:04d} splice_from_pipe_{begin,end,next} inv{i+1}',
+      'DASCTF{key:value} CTF{placeholder} d3ctf{tool_result_flag}',
+      'hxp{short_lower_prefix}',
+    ].join('\n'),
+    { source: 'tool' },
+  )
+  assert.deepEqual(tool.map(c => c.value), [
+    'DASCTF{key:value}',
+    'CTF{placeholder}',
+    'd3ctf{tool_result_flag}',
+    'hxp{short_lower_prefix}',
+  ])
+})
+
+test('observer store: input-source template noise is dropped, real input candidate kept', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'baton-layers-observer-input-'))
+  try {
+    const store = new CandidateStore(join(dir, 'candidates.json'))
+    const result = store.ingestToolResult({
+      toolName: 'bash',
+      callId: 'call-input',
+      text: 'inv{i} parse_slab(); sample_flag{abc_123} CTF{input_found}',
+      kind: 'input',
+    })
+    assert.equal(result.length, 1)
+    assert.deepEqual(store.list().map(c => c.value), ['CTF{input_found}'])
+    assert.equal(store.counts().total, 1)
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }

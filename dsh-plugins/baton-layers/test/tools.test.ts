@@ -100,6 +100,9 @@ test('tools: ToolManager catalog, disabled builtins, input validation and availa
   assert.equal(echoView?.available, true)
   assert.equal(echoView?.source, 'cli')
   assert.equal(echoView?.scope, 'local')
+  assert.equal(echoView?.call_via, 'baton_tool_run')
+  assert.equal(echoView?.material_upload_required, false)
+  assert.equal(fp?.call_via, 'native')
 })
 
 test('tools: parseToolLayerText handles file and warnings', () => {
@@ -226,4 +229,54 @@ test('tools: execute local CLI with clean env, output capture and non-zero exit'
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('tools: ida_headless accepts omitted target/format for non-target actions', () => {
+  const layer = defaultToolLayer()
+  layer.cli_tools.ida_headless = {
+    title: 'IDA headless',
+    description: 'IDA headless test double',
+    scope: 'local',
+    path: '/bin/echo',
+    args_template: '{action} {filename} {target} --format {format}',
+    prompt_usage: 'action=...; filename=绝对路径; target=可选',
+    timeout_secs: 30,
+    requires_materials: true,
+    use_sudo: false,
+    enabled: true,
+    tags: ['ida'],
+  }
+  const manager = ToolManager.fromLayer(layer)
+  const spec = manager.resolveTool('ida_headless')
+  const schema = spec.input_schema as { required?: string[] }
+  assert.deepEqual(schema.required, ['action', 'filename'])
+
+  // No target and no format -> wrapper defaults (`-`, json).
+  manager.validateNamedInput('ida_headless', { action: 'funcs', filename: '/tmp/a.ko' })
+  assert.equal(
+    manager.renderCommand(spec, { action: 'funcs', filename: '/tmp/a.ko' }),
+    `'/bin/echo' 'funcs' '/tmp/a.ko' '-' --format 'json'`,
+  )
+  // info/strings/imports/exports also accept an omitted target.
+  for (const action of ['info', 'funcs', 'strings', 'imports', 'exports']) {
+    manager.validateNamedInput('ida_headless', { action, filename: '/tmp/a.ko' })
+  }
+  manager.validateNamedInput('ida_headless', { action: 'info', filename: '/tmp/a.ko', target: '-' })
+  manager.validateNamedInput('ida_headless', { action: 'decompile', filename: '/tmp/a.ko', target: '0x401000' })
+  assert.throws(
+    () => manager.validateNamedInput('ida_headless', { action: 'decompile', filename: '/tmp/a.ko' }),
+    /需要 input\.target/,
+  )
+  assert.throws(
+    () => manager.validateNamedInput('ida_headless', { action: 'xrefs', filename: '/tmp/a.ko', target: '-' }),
+    /需要 input\.target/,
+  )
+  assert.throws(
+    () => manager.validateNamedInput('ida_headless', { action: 'bad', filename: '/tmp/a.ko' }),
+    /不支持的 action/,
+  )
+  assert.throws(
+    () => manager.validateNamedInput('ida_headless', { action: 'funcs', filename: '/tmp/a.ko', format: 'xml' }),
+    /只支持 json 或 text/,
+  )
 })

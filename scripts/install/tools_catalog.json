@@ -230,7 +230,7 @@
    "description": "用 IDA Pro 的 idalib 无界面分析二进制（无需打开 IDA GUI/插件）。支持 info、funcs、decompile、disasm、strings、imports、exports、xrefs。只读目录中的文件会自动复制到临时目录分析，结束后清理 .i64。",
    "scope": "local",
    "args_template": "{action} {filename} {target} --format {format}",
-   "prompt_usage": "action=操作之一：info(基本信息)/funcs(函数列表)/decompile(反编译函数)/disasm(反汇编函数或地址)/strings(字符串)/imports(导入表)/exports(入口导出)/xrefs(交叉引用)；filename=目标二进制文件绝对路径；target=函数名或0x地址（info/funcs/strings/imports/exports 填 -）；format=输出格式 json 或 text。本机没有常驻 IDA GUI：mcp__ida-pro-mcp__* 报 Failed to connect to IDA Pro 时改用本工具（经 baton_tool_run 调用）",
+   "prompt_usage": "action=操作之一：info(基本信息)/funcs(函数列表)/decompile(反编译函数)/disasm(反汇编函数或地址)/strings(字符串)/imports(导入表)/exports(入口导出)/xrefs(交叉引用)；filename=目标二进制文件绝对路径；target=函数名或0x地址（decompile/disasm/xrefs 必填；info/funcs/strings/imports/exports 可省略或填 -，默认 -）；format=输出格式 json 或 text（默认 json，可省略）。本机没有常驻 IDA GUI：mcp__ida-pro-mcp__* 报 Failed to connect to IDA Pro 时改用本工具（经 baton_tool_run 调用）",
    "timeout_secs": 300,
    "requires_materials": true,
    "use_sudo": false,

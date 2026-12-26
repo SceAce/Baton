@@ -109,8 +109,23 @@ const HTML_TAGS = new Set([
 /** JSON escapes that can glue a letter onto a flag when scanning raw JSON text. */
 const JSON_ESCAPE_LETTERS = new Set(['n', 'r', 't', 'b', 'f'])
 
+/** Known lowercase flag prefixes; used only to suppress template/code noise from
+ *  agent *input* text (e.g. `inv{i}`, `sample_flag{abc_123}`). Unknown uppercase
+ *  prefixes and any tool-output candidates remain eligible. */
+const KNOWN_FLAG_PREFIXES = new Set([
+  'flag', 'ctf', 'ctf2', 'd3ctf', 'dasctf', 'nssctf', 'gxyctf', '0ctf', 'ctfshow', 'ctfhub',
+  'ccb', 'ciscn', 'cisnc', 'qwb', 'rwctf', 'hxp', 'lactf', 'uiuctf', 'corctf', 'idek', 'irisctf',
+  'amateursctf', 'kalmar', 'sekaictf', 'snakeCTF', 'newstarctf', 'nctf', 'moectf', 'sctf', 'actf',
+  'buuctf', 'geekgame', 'l3ctf', 'ctflearn', 'picoctf', 'htb', 'thm',
+].map(prefix => prefix.toLowerCase()))
+
+export interface DetectOptions {
+  /** `input` applies stricter template filters; `tool`/`log` keep the permissive defaults. */
+  source?: 'tool' | 'input' | 'log'
+}
+
 /** Source-code constructs that merely look like `identifier{...}`. */
-function isCodeConstruct(value: string, line = '', matchStart = -1): boolean {
+function isCodeConstruct(value: string, line = '', matchStart = -1, options: DetectOptions = {}): boolean {
   const open = value.indexOf('{')
   if (open <= 0 || !value.endsWith('}')) return false
   const rawPrefix = value.slice(0, open)
@@ -122,6 +137,25 @@ function isCodeConstruct(value: string, line = '', matchStart = -1): boolean {
   // never a flag. `AbstractAdapter{ }` (Flysystem snippet) is caught here.
   if (!inner.trim()) return true
   if (/^[.\s…]+$/.test(inner)) return true
+  // Template/format strings and code-shaped bodies: `entry_{i:04d}`,
+  // `splice_from_pipe_{begin,end,next}`, `inv{i+1}`. These are not flag values;
+  // real flags may contain one `:` (`DASCTF{key:value}`) but not a printf format
+  // specifier, a bare comma identifier list or an arithmetic expression.
+  if (/:[0-9]*[dox]\b/i.test(inner)) return true
+  if (/^[a-z_][a-z0-9_]*(?:\s*,\s*[a-z_][a-z0-9_]*)+$/i.test(inner)) return true
+  if (/^[A-Za-z_][A-Za-z0-9_]*(?:\s*[+\-*/]\s*[A-Za-z0-9_]+)+$/.test(inner)) return true
+  // Input commands/scripts routinely contain template placeholders such as
+  // `inv{i}`, `tarprobe{i}`, `sample_flag{abc_123}` or `decode_{name}`. Only
+  // apply this stricter single-identifier rule to input text: a tool result may
+  // legitimately contain an unknown short lowercase flag.
+  if (
+    options.source === 'input' &&
+    rawPrefix === rawPrefix.toLowerCase() &&
+    !KNOWN_FLAG_PREFIXES.has(prefix) &&
+    /^[a-z_][a-z0-9_]*$/.test(inner)
+  ) {
+    return true
+  }
   // C++/Rust single-quoted brace-init (`Foo{'a'}`) stays code; a quoted flag
   // value (the EasyVEH apostrophe case) is kept because `'` is allowed inside.
   if (/^(?:'(?:[^'\\]|\\.)*'\s*,?\s*)+$/.test(inner)) return true
@@ -144,7 +178,7 @@ function isCodeConstruct(value: string, line = '', matchStart = -1): boolean {
   return /["();\\]/.test(inner)
 }
 
-function scanText(text: string, maxLines?: number): TextCandidate[] {
+function scanText(text: string, maxLines?: number, options: DetectOptions = {}): TextCandidate[] {
   const out: TextCandidate[] = []
   const lines = text.split(/\r?\n/)
   for (let index = 0; index < lines.length; index += 1) {
@@ -166,21 +200,23 @@ function scanText(text: string, maxLines?: number): TextCandidate[] {
         }
       }
       if (!value) continue
-      if (isCodeTypeNumericConstructor(value) || isCodeConstruct(value, line, start)) continue
+      if (isCodeTypeNumericConstructor(value) || isCodeConstruct(value, line, start, options)) continue
       out.push({ value, excerpt: excerptForMatch(line, start, match.index + match[0].length), line: index + 1 })
     }
   }
   return out
 }
 
-/** Find flag-like candidates in free text (report fields, tool output). */
-export function detectCandidatesInText(text: string): TextCandidate[] {
-  return scanText(text)
+/** Find flag-like candidates in free text (report fields, tool output).
+ *  Pass `{source:'input'}` when scanning tool arguments so template/code noise
+ *  is filtered more aggressively; `tool`/`log` stay permissive. */
+export function detectCandidatesInText(text: string, options: DetectOptions = {}): TextCandidate[] {
+  return scanText(text, undefined, options)
 }
 
 /** Scan attempt/log content with the line cap. */
 export function scanLogCandidates(text: string): TextCandidate[] {
-  return scanText(text, MAX_LOG_LINES)
+  return scanText(text, MAX_LOG_LINES, { source: 'log' })
 }
 
 export function detectCandidateValues(text: string): string[] {
@@ -440,9 +476,9 @@ export class CandidateStore {
     /** Where the text came from: `tool` result (default) or `input` arguments. */
     kind?: string
   }): CandidateIngestResult[] {
-    const detections = detectCandidatesInText(input.text)
-    if (detections.length === 0) return []
     const kind = input.kind ?? 'tool'
+    const detections = detectCandidatesInText(input.text, { source: kind === 'input' ? 'input' : 'tool' })
+    if (detections.length === 0) return []
     return this.ingest(
       detections.map((found, index) => ({
         event_id: `tool:${input.callId ?? input.toolName}:${index}:${sha256Hex(found.value).slice(0, 12)}`,

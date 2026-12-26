@@ -78,8 +78,8 @@ dsh web --host <host> --port 3080
   - `[guidance] enabled = true`；可选 `extra` 追加本机约定；
   - `[search]` 默认 `deepseek` + `DEEPSEEK_API_KEY`（没有 key 时该层为 `unconfigured`，不会伪造成功）；
   - `[dialogue]` 需要用户自己的模型/Key；可在面板「模型」页配置。
-- `tools.toml`：由 `configure_tools.py` 生成；缺失的本地工具（例如未安装 IDA 时的 `ida_headless`）
-  不会写入，但可稍后安装并用面板「工具」页添加。
+- `tools.toml`：由 `configure_tools.py` 生成；缺失的本地工具（例如未安装 IDA 时的 `ida_headless`）不会写入，但可稍后安装并用面板「工具」页添加；`baton_tool_run` 调用 `ida_headless` 时 `info/funcs/strings/imports/exports` 可省略 `target`（默认 `-`）、`format` 可省略（默认 `json`），`decompile/disasm/xrefs` 仍必填 `target`。
+- 工具/观察层备注：`baton_tools_list` 的 `call_via` 标明 CLI 工具走 `baton_tool_run`、builtin 走 native；观察层会过滤输入模板噪声与 `ctf2_submit_flag` 入参，`baton_fingerprint_peek` 的 digest 已剥离附件元数据/原始目录列表/本地路径。
 - **Trap 防坑协议 / v2 卡片**：`[guidance]` 包含 false-negative traps 协议；`baton_fingerprint_match` 候选返回 `when/steps/verify/pitfalls/negative_result_checks/commands/highlights/trap_tags/difficulty/tech_kind/evidence_wp/review_status`；`baton_tool_run` 在非零/超时/截断/Web scanner 空结果时返回 `hints`；`tech:trap-*` 卡与 `data/knowledge/eval/trap_cases.jsonl` 回放配套。
 - **证据→症状 trap 补检索（P1）**：`[fingerprint] trap_supplement`（默认 `true`）/`trap_timeout_ms`（默认 8000）；证据型查询主候选不含 trap 卡时，`baton_fingerprint_match` 额外返回 `trap_candidates`（仅 `tech_kind=trap`，最多 3）与 `trap_query`，主 `candidates` 排序不变；auto `peek` 只用单次主检索、不返回 trap 字段。
 - **受控 `extra_args` 与 pcap 分诊（P1）**：`baton_tool_run` 对 ffuf/gobuster/dirsearch/feroxbuster 开放 `input.extra_args`（白名单 flag/值，拒绝 shell 元字符）；新增只读 `pcap_triage`（`scripts/tools/pcap_triage.py`，overview/conversations/streams/dns/http/strings，tshark 缺失时纯 Python/Scapy）。**已有安装需 `--force-config`（或直接运行 `configure_tools.py`）才会写入新工具/新 prompt_usage；旧 `tools.toml` 不会被静默覆盖。**

@@ -1143,3 +1143,12 @@ BATON_SEARCH_PROVIDER=searxng BATON_SEARCH_BASE_URL=https://searxng.world \
 - **真实 CTF2 复测**：4 题（Web/Pwn/Reverse/Forensics）；**解出并提交 3 题**（`jarvisoj_level0`、`[NewStarCTF 2023]泄漏的秘密`、`[GXYCTF2019]luck_guy`，均 accepted/attempt 1）；`voip` 完成 pcap 六模式分诊/RTP/SDP/WAV 导出但未完成 ASR；ret2text/trap_candidates、`pcap_triage`、`extra_args`、数字参数、observer 分桶/摘要均验证通过；详见 `docs/reports/ctf2_retest_20261226.md`。
 - **遗留（下一轮）**：`peek` digest 仍含附件元数据/原始工具输出；observer 对短片段/提交输入有误报；`/observer/summary` 服务端未排序（前端已排）；`pcap_triage` 缺 RTP/WAV 导出；qwen4 关闭导致对话层 organizer 401/reasoning 403；`dirsearch` 需同时 `-f` 才扩展（文档已提示）。
 - **发布**：`v0.2.3-dsh-layers-kb2257`（源码/插件/KB v4/报告与卡片包）；模型复用 `v0.1.0-state-v2-kb-v2`。
+
+## 36　2026-12-27 DSH 实测 bug 修复（未发新 Release）
+
+- **ida_headless**：`info/funcs/strings/imports/exports` 可省略 `target`（默认 `-`）、`format` 默认 `json`；`decompile/disasm/xrefs` 仍必填 target 且错误明确；schema `required=[action,filename]`，wrapper fail-fast。修复实锤：`d3kheap2` 的 `static` 子代理两次因 `缺少必填字段：input.target` 退回 `objdump`。
+- **观察层**：输入来源严格过滤 `inv{i}`/`entry_{i:04d}`/`sample_flag{abc_123}`/`decode_{name}`；工具输出过滤 `splice_from_pipe_{begin,end,next}` 等代码形态；跳过 `ctf2_submit_flag` 入参。
+- **peek digest 脱敏**：剥离附件元数据（`file_id`/`file_name`/`expires_at`/`mime_type`）、原始 `ls -la`、本地绝对路径；保留 `/proc/...` 技术线索。
+- **工具目录**：`baton_tools_list` 增加 `call_via`（CLI → `baton_tool_run` / builtin → native）与 `material_upload_required`（DSH 中 CLI 无需材料上传）。
+- **测试**：插件 **137 passed**（原 133；新增 ida 1、observer 2、digest 1）；wrapper/catalog/`tools.toml` 手测通过。详见 `docs/reports/bugfix_20261227.md`。
+- **未重启 DSH**（本会话运行于 DSH 内）：插件源码改动下次重启生效；wrapper、catalog 与 `tools.toml` 已即时生效。对话层 403、`pcap_triage` RTP 导出、工具层强制验收仍为后续项。

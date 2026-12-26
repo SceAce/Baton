@@ -163,6 +163,14 @@ export interface ToolView extends Omit<ToolSpec, 'input_schema' | 'cli' | 'comma
   command_template?: string
   available: boolean
   unavailable_reason?: string
+  /** How this entry is invoked: configured local CLIs go through baton_tool_run; builtins use native Baton tools. */
+  call_via: 'baton_tool_run' | 'native'
+  /**
+   * In a DSH session no Baton material upload is needed for CLI tools: pass
+   * absolute paths in `input` directly. Kept explicit because `requires_materials`
+   * describes the original Baton app semantics, not DSH usage.
+   */
+  material_upload_required: boolean
 }
 
 export function defaultCliConfig(): CliToolConfig {
@@ -329,13 +337,27 @@ function allowedExtraFlagsHint(profile: ExtraArgsProfile): string {
 export function buildCustomToolInputSchema(
   fields: string[],
   extraArgsProfile?: ExtraArgsProfile,
+  toolName?: string,
 ): Record<string, unknown> {
+  // `ida_headless` is a multi-action tool: info/funcs/strings/imports/exports
+  // do not need a target, and `format` has a wrapper default. Requiring both
+  // in the JSON schema made subagents abandon IDA after a validation error
+  // even though `--target`/`--format` are optional in the wrapper.
+  const ida = toolName === 'ida_headless'
   const properties: Record<string, unknown> = {}
   for (const field of fields) {
+    let description = `必填参数 ${field}`
+    if (ida && field === 'action') {
+      description = '操作：info / funcs / decompile / disasm / strings / imports / exports / xrefs'
+    } else if (ida && field === 'target') {
+      description = 'decompile/disasm/xrefs 必填（函数名或 0x 地址）；info/funcs/strings/imports/exports 可省略或填 -'
+    } else if (ida && field === 'format') {
+      description = '输出格式：json（默认）或 text；可省略'
+    }
     properties[field] = {
       type: 'string',
       minLength: 1,
-      description: `必填参数 ${field}`,
+      description,
     }
   }
   if (extraArgsProfile && !fields.includes('extra_args')) {
@@ -349,7 +371,10 @@ export function buildCustomToolInputSchema(
         '白名单外参数请改用 bash 并保留原始输出。示例见 prompt_usage。',
     }
   }
-  return { type: 'object', required: [...fields], properties }
+  const required = ida
+    ? fields.filter(field => field !== 'target' && field !== 'format')
+    : [...fields]
+  return { type: 'object', required, properties }
 }
 
 export function validateCliConfig(name: string, cfg: CliToolConfig): void {
@@ -743,7 +768,7 @@ function compileCliSpec(name: string, cfg: CliToolConfig): ToolSpec {
     title: cfg.title.trim(),
     description,
     prompt_usage: promptUsage,
-    input_schema: buildCustomToolInputSchema(fields, extraArgsProfile),
+    input_schema: buildCustomToolInputSchema(fields, extraArgsProfile, name),
     requires_materials: cfg.requires_materials,
     network: 'local',
     side_effects: ['在本地工作区执行 CLI 工具（非 OS 级沙箱）'],
@@ -905,11 +930,52 @@ export function validateExtraArgs(spec: ToolSpec, input: unknown): string[] {
   return out
 }
 
+/** Actions of `ida_headless` that do not need a target/format argument. */
+const IDA_HEADLESS_ACTIONS = new Set([
+  'info', 'funcs', 'decompile', 'disasm', 'strings', 'imports', 'exports', 'xrefs',
+])
+const IDA_TARGET_OPTIONAL_ACTIONS = new Set(['info', 'funcs', 'strings', 'imports', 'exports'])
+const IDA_TARGET_REQUIRED_ACTIONS = new Set(['decompile', 'disasm', 'xrefs'])
+
+/**
+ * Fill wrapper-level defaults for `ida_headless` before validation/rendering.
+ * `info/funcs/strings/imports/exports` accept an omitted target (`-`) and
+ * `format` defaults to `json`; decompile/disasm/xrefs still require a target.
+ * A general default-field mechanism would be nicer, but keeping this local
+ * avoids changing the TOML/catalog schema shared with the Rust Baton app.
+ */
+export function normalizeCustomToolInput(
+  spec: ToolSpec,
+  input: unknown,
+): Record<string, unknown> {
+  if (typeof input !== 'object' || input === null || Array.isArray(input)) {
+    return input as Record<string, unknown>
+  }
+  const record = input as Record<string, unknown>
+  if (spec.name !== 'ida_headless') return record
+  const normalized: Record<string, unknown> = { ...record }
+  const action = typeof normalized.action === 'string' ? normalized.action.trim() : ''
+  if (IDA_TARGET_OPTIONAL_ACTIONS.has(action)) {
+    const target = normalized.target
+    if (target === undefined || target === null || (typeof target === 'string' && !target.trim())) {
+      normalized.target = '-'
+    }
+  }
+  if (
+    normalized.format === undefined ||
+    normalized.format === null ||
+    (typeof normalized.format === 'string' && !normalized.format.trim())
+  ) {
+    normalized.format = 'json'
+  }
+  return normalized
+}
+
 export function validateCustomToolInput(spec: ToolSpec, input: unknown): void {
   if (typeof input !== 'object' || input === null || Array.isArray(input)) {
     throw new Error('input 必须是 JSON 对象')
   }
-  const record = input as Record<string, unknown>
+  const record = normalizeCustomToolInput(spec, input)
   const extraArgsProfile = extraArgsProfileForSpec(spec)
   if (record._tool !== undefined) {
     if (typeof record._tool !== 'string') throw new Error('input._tool 必须是非空字符串')
@@ -928,6 +994,25 @@ export function validateCustomToolInput(spec: ToolSpec, input: unknown): void {
       continue
     }
     if (!spec.fields.includes(key)) throw new Error(`input 包含未知字段：${key}`)
+  }
+  if (spec.name === 'ida_headless') {
+    const action = typeof record.action === 'string' ? record.action.trim() : ''
+    if (action && !IDA_HEADLESS_ACTIONS.has(action)) {
+      throw new Error(
+        `ida_headless 不支持的 action：${action}（支持 ${[...IDA_HEADLESS_ACTIONS].join(' / ')}）`,
+      )
+    }
+    if (IDA_TARGET_REQUIRED_ACTIONS.has(action)) {
+      const target = record.target
+      if (typeof target !== 'string' || !target.trim() || target.trim() === '-') {
+        throw new Error(
+          `ida_headless action=${action} 需要 input.target（函数名或 0x 地址；info/funcs/strings/imports/exports 才可填 -）`,
+        )
+      }
+    }
+    if (typeof record.format === 'string' && !['json', 'text'].includes(record.format.trim())) {
+      throw new Error(`ida_headless input.format 只支持 json 或 text，收到：${record.format}`)
+    }
   }
   for (const field of spec.fields) {
     const value = record[field]
@@ -1175,7 +1260,7 @@ export class ToolManager {
     }
     if (!spec.enabled) throw new Error(`工具已禁用：${spec.name}`)
     validateCustomToolInput(spec, input)
-    const record = input as Record<string, unknown>
+    const record = normalizeCustomToolInput(spec, input)
     const renderedArgs = renderCommandTemplate(spec.cli.args_template, record)
     // Validated allowlisted extra args are appended after the fixed template
     // and shell-quoted exactly like template placeholders (never concatenated raw).
@@ -1205,6 +1290,8 @@ export class ToolManager {
         timeout_secs: spec.timeout_secs,
         fields: [...spec.fields],
         available: spec.enabled,
+        call_via: spec.source === 'cli' ? 'baton_tool_run' : 'native',
+        material_upload_required: spec.source === 'cli' ? false : spec.requires_materials,
       }
       if (spec.command_template) view.command_template = spec.command_template
       if (spec.source === 'cli' && spec.cli) {

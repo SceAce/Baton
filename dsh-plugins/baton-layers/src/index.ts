@@ -55,11 +55,26 @@ function contentText(content: unknown): string {
 /** Keep the auto-fingerprint digest focused on technical evidence: drop
  *  injected system reminders, URLs (including access_url), env-style JSON and
  *  other non-technical noise before hashing/pre-warming. */
-function digestSafeText(text: string, max: number): string {
+/**
+ * Keep the auto-fingerprint digest focused on technical evidence: drop
+ * injected system reminders, URLs (including access_url), env-style JSON,
+ * attachment metadata, raw directory listings, local paths and flag-shaped
+ * values before hashing/pre-warming.
+ */
+export function digestSafeText(text: string, max: number): string {
   let s = (text ?? '').replace(/<system-reminder>[\s\S]*?<\/system-reminder>/gi, ' ')
   s = s.replace(/https?:\/\/[^\s"'<>]+/gi, '[url]')
-  s = s.replace(/"?(?:access_url|base_url|api_key|token|password|secret)"?\s*[:=]\s*"?[^",}\s]+"?/gi, '[redacted]')
+  s = s.replace(/"?\b(?:access_url|base_url|api_key|token|password|secret)\b"?\s*[:=]\s*"?[^",}\s]+"?/gi, '[redacted]')
   s = s.replace(/[A-Za-z0-9_]*\{[A-Za-z0-9_!@#$%^&*+=:;,.?/\-]{6,200}\}/g, '[redacted]')
+  // Attachment metadata (file_id/expires_at/...), raw `ls -la` listings and
+  // local absolute paths are operational noise: they leaked into peek digests
+  // during earlier CTF runs without helping retrieval. Keep technical evidence.
+  s = s.replace(
+    /"?\b(?:attachment|file_id|file_name|mime_type|expires_at|attachment_id)\b"?\s*[:=]\s*(?:\{[^{}]*\}|"(?:[^"\\]|\\.)*"|[^,\s}]+)/gi,
+    '[attachment-meta]',
+  )
+  s = s.replace(/(?:^|\n)[ \t]*(?:total\s+\d+|[-dlcbps][-rwxst]{9}\s+\d+[^\n]*)/g, '\n[listing]')
+  s = s.replace(/\/(?:home|root|tmp|var|opt|workspace)\/[\w./@+-]+/g, '[path]')
   s = s.replace(/\s+/g, ' ').trim()
   return s.slice(0, max)
 }
@@ -295,18 +310,20 @@ export function apply(ctx: Context, rawConfig: BatonLayersConfig = {}): void {
         }
       })
       // Scan text-bearing arguments too (e.g. bash commands / written files),
-      // which often contain the flag before a tool echoes it back.
+      // which often contain the flag before a tool echoes it back. Input scans
+      // use stricter template/code filters; `ctf2_submit_flag` arguments are a
+      // submission echo, not new evidence, so they are skipped entirely.
       onFn.call(ctx, 'tools/pre-execute', (exec: unknown, next: unknown) => {
         try {
           const execRecord = asRecord(exec)
           const toolName = typeof execRecord.name === 'string' ? execRecord.name : 'tool'
-          if (toolName !== 'baton_search') {
+          if (toolName !== 'baton_search' && toolName !== 'ctf2_submit_flag') {
             const callId = typeof execRecord.callId === 'string' ? execRecord.callId : undefined
             const sessionId = sessionIdFromAgent(execRecord.agent)
             const leaves: string[] = []
             collectStringLeaves(execRecord.arguments ?? {}, leaves)
             const text = leaves.join('\n')
-            if (text && text.length <= 200_000 && detectCandidatesInText(text).length) {
+            if (text && text.length <= 200_000 && detectCandidatesInText(text, { source: 'input' }).length) {
               rt().observer.store(sessionId).ingestToolResult({
                 toolName,
                 callId: callId ? `${callId}:input` : undefined,

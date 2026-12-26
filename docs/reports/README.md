@@ -23,6 +23,7 @@
 | `trap_retrieval_20261226.md` | 证据→症状 trap 补检索（`trap_candidates`/`trap_query`）设计与 2257 最终 KB 集成验证（2124 首轮留档） |
 | `p1_improvements_20261226.md` | P1 轮次汇总：extra_args / pcap / dialogue / trap 补检索 / 评测 / P2 评估 |
 | `ctf2_retest_20261226.md` | 最终 2257 + P1 修复 + 新观测层的真实 CTF2 复测（4 题，解出/提交 3 题） |
+| `bugfix_20261227.md` | DSH 实测 bug 修复：`ida_headless` 参数、观察层输入/模板噪声、digest 脱敏、工具目录 `call_via` |
 | `observer_ui_20261226.md` | 观测层 UI：会话创建时间排序/标题/tooltip、候选会话徽标、侧边栏 flag 徽标与 hover 小窗（133 tests） |
 | `post_reboot_live_20261226.md` | 14:03 重启后 live 复验：48 tools、pcap/extra_args/strings/dialogue、2257 指纹 match/trap_candidates/peek |
 | `p2_doc_text_v2_analysis_20261226.md` | P2 评估：v2 字段与 `build_kb_text`/`max_length` 的 token 匹配度（未改索引） |

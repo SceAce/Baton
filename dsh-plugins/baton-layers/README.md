@@ -6,10 +6,10 @@ Baton 三层的**临时 DSH 插件实现**：在独立分支上以 TypeScript �
 - **指纹层**（KB V2 发布包校验、本地关键词匹配、embedding、local_model、RRF 融合、历史引用解析）
 - **对话层**（organizer → reasoning 两阶段、SharePolicy 脱敏、失败环节诊断）
 - **搜索层**（SearXNG / Tavily / Brave / DuckDuckGo / DeepSeek，查询脱敏、URL 合并去重与来源链）
-- **观察层**（独立监听每次工具结果/参数的疑似 Flag，人工确认或排除；按会话分桶、按创建时间排队并显示会话标题；侧边栏会话行徽标 + 悬停小窗直接展示候选 Flag，无需点进面板；本地 JSON 持久化、事件去重、来源合并）
+- **观察层**（独立监听每次工具结果/参数的疑似 Flag，人工确认或排除；按会话分桶、按创建时间排队并显示会话标题；侧边栏会话行徽标 + 悬停小窗直接展示候选 Flag，无需点进面板；本地 JSON 持久化、事件去重、来源合并。输入参数使用更严格的模板过滤 `inv{i}`/`entry_{i:04d}`/`sample_flag{...}`，`ctf2_submit_flag` 入参不生成候选；工具输出过滤 `splice_from_pipe_{begin,end,next}` 等代码形态）
 - **自动指纹缓存**（`session/event` 维护每个会话的 situation digest；30 秒 ticker 只预热变化 digest；
   不主动推送，由 `baton_fingerprint_peek` 按需读取；同 digest 命中缓存，过期时同步补算，超时回退 stale；
-  digest 上限 800 字，分段保留 目标≤120 / 最近两条观察各≤150 / 假设尾部≤200，peek 返回实际 `digest`）
+  digest 上限 800 字，分段保留 目标≤120 / 最近两条观察各≤150 / 假设尾部≤200，peek 返回实际 `digest`；digest 会剥离附件元数据、原始 `ls -la`、本地绝对路径、URL 与 flag 形态，避免把 `file_id`/`expires_at`/目录列表带入缓存）
 - **Trap 防坑层**（`tech:trap-*` 卡 + 常驻 guidance + 工具结果 hints + 六方向离线回放评测）：
   不把单次空/非零/超时/截断/过滤结果当成“不存在”，通过基线、raw bytes、正交通道与具体复核步骤降低假阴性。
 
@@ -29,6 +29,8 @@ Baton 三层的**临时 DSH 插件实现**：在独立分支上以 TypeScript �
 - 搜索层支持 `searxng` / `tavily` / `brave` / `duckduckgo` / `deepseek`，会发起真实网络请求（可能产生费用）；面板调试按钮会直接调用当前配置。
 - 搜索层在 SharePolicy 脱敏之后做确定性 query 清理（`[search] rewrite_query` 默认 true，`event_terms` 默认 `["DASCTF"]`）：剥离当前赛事/赛季/填充词，保护引号短语、CVE/CWE、版本号、文件名、路径/类名/标识符与操作符；剥空则保留原文；DeepSeek 发生改写时把原脱敏 query 作为 `ori_question` 发送；结果返回实际 `query` 与 `query_notes`。默认 `count = 10`、`max_results = 6`，为合并去重留候选余量。
 - **Trap 防坑协议常驻 guidance**：明确“一个空/非零/超时/截断/被过滤的结果不是不存在”；要求检查 `exit_code`/`stderr`/`truncated`/过滤参数，并用正交通道复核（Web 随机不存在路径基线、软404、200 二进制魔数；Pwn readelf/objdump；RE 多编码/解包；Crypto raw bytes；取证 raw+多解析器）；遇到症状时用 `baton_fingerprint_match` 检索 trap 卡，记录“在 X 条件下未找到”而非“不存在”。
+- **`baton_tools_list` 分层标注**：每个工具视图新增 `call_via`（CLI → `baton_tool_run`；builtin → `native`）与 `material_upload_required`（DSH 会话里 CLI 工具传绝对路径即可，无需先上传 Baton 材料），减少模型把 `requires_materials` 误读为前置门槛。
+- **`ida_headless` 参数修正**：`info/funcs/strings/imports/exports` 可省略 `target`（默认 `-`），`format` 可省略（默认 `json`）；`decompile/disasm/xrefs` 仍强制 `target` 且给出明确错误；wrapper 对缺失 target/未知 action 直接 fail-fast。输入 schema 的 `required` 只保留 `action`/`filename`。
 - **`baton_tool_run` hints**：仅在 `ok:false`、超时、输出截断、Web scanner 空结果，或 pcap 工具空/非零/超时/截断/触达上限时追加 `hints` 数组（不改变执行语义/退出码），提示检查部分 stdout/stderr、去掉过滤重跑、软404 基线与二进制 200、pcap 先 overview 看全部端口等；4 个 Web fuzz 工具（ffuf/dirsearch/gobuster/feroxbuster）的 `prompt_usage` 已更新为带具体坑点与 `extra_args` 用法的版本。
 - **受控 `extra_args`**：`baton_tool_run` 的 CLI 工具输入新增可选 `extra_args`（`string[]`），仅对 4 个 Web fuzz 工具（ffuf/gobuster/dirsearch/feroxbuster）开放；每个工具有独立 flag/值格式白名单，未知 flag、孤立位置参数、含空白/分号/`$`/反引号/管道/重定向/引号/换行的值会被拒绝。校验后的参数以 POSIX shell 单引号形式追加到模板命令末尾；其他工具传 `extra_args` 会得到明确的“不支持”错误。详见下文「受控 extra_args」。
 - **pcap 分诊**：新增只读 `scripts/tools/pcap_triage.py`（`pcap_triage`，catalog 条目）；classic pcap 纯 Python 解析，pcapng 回退 scapy（本机 tshark/tcpdump/capinfos 均缺失）。支持 `overview`/`conversations`/`streams`/`dns`/`http`/`strings`，不写盘、不联网、不执行包内内容，默认最多 5 万包/20 秒/256 KiB 输出，工具层另有 1 MiB 兜底。详见下文「pcap 分诊工具」。
@@ -216,14 +218,14 @@ node --test test/*.test.ts
 - `fingerprint_trap_suggest`：证据→症状 trap 补检索（领域/症状识别、仅 `tech_kind=trap`、去重/排除主候选、top 3、症状查询不重复、主失败/超时/500 不补、per-call `{trapSupplement:false}`、`external_calls`/`usage` 如实记账、主候选排序逐字段不变、local/local_model/embedding 与 `matchMaterial` 的 `material_version_id`）。
 - `dialogue`：两阶段 mock 流程、organizer 失败回退、reasoning 失败/畸形 JSON 诊断、未配置/全脱敏不调用模型、建议与引用上限，以及 **[dialogue] base_url 归一化**（根路径补 `/v1`、`/v1` 与自定义 `/api` 保持不变；router 层与 mock server 黑盒两种验证）。
 - `search`：provider 端点归一化、URL 合并/追踪参数清理、查询脱敏、DeepSeek/SearXNG/Tavily/Brave/DuckDuckGo mock 响应、错误/无结果/未配置区分。
-- `tools`：模板解析与 shell 转义、配置校验（拒绝 remote）、ToolManager 目录/校验/可用性、本地 CLI 执行（干净环境、非零退出、截断、取消、失败/截断/Web scanner 空结果的 `hints`）。
+- `tools`：模板解析与 shell 转义、配置校验（拒绝 remote）、ToolManager 目录/校验/可用性（`call_via` / `material_upload_required`）、本地 CLI 执行（干净环境、非零退出、截断、取消、失败/截断/Web scanner 空结果的 `hints`）、`ida_headless` 省略 target/format 的 schema/默认值/错误路径。
 - `extra_args`：4 个 Web fuzz 工具的 schema/白名单/值格式/最大数量与长度、`--flag=value`、渲染后 shell 单引号转义、未知 flag/孤立值/缺值/注入 payload 拒绝、非支持工具（含 `pcap_triage`）明确拒绝、执行时作为字面 argv 传入，以及 catalog prompt_usage 同步。
 - `pcap_triage`：合成 classic pcap 覆盖 `overview`/`conversations`/`dns`/`http`/`streams`/`strings`、时间/协议/会话/DNS 压缩指针/HTTP 头/字符串、只读（内容+mtime+目录不变）、相对路径与符号链接、缺失/格式不支持/截断/目录/空文件错误、`--max-packets`/`--max-seconds`/`--max-output-bytes` 上限、pcapng+scapy 与缺 scapy 行为、`configure_tools.py` 生成 wrapper、`baton_tool_run` 风格执行与 pcap hints。
 - `panel`：状态脱敏（不泄露密钥）、配置写入/回滚/保留未知段、工具保存保留 remote 条目、owner 路由鉴权与命令预览。
-- `observer`：检测形态/CJK/行号、跳过代码构造与 `*_t{数字}`、长行摘录窗口、规范化、候选入库/重复事件幂等/来源合并/持久化重载、人工决定与清除、工作区相对日志的安全读取（拒绝 `..`、绝对路径、符号链接）、`tools/result` 与 `tools/pre-execute` 钩子集成，以及 **ObserverHub 按会话分桶**（隔离、跨桶聚合、跨桶按 id 决定、会话键哈希防路径逃逸）。
+- `observer`：检测形态/CJK/行号、跳过代码构造与 `*_t{数字}`、**输入模板噪声（`inv{i}`/`entry_{i:04d}`/`sample_flag{...}`）与工具输出代码形态（`splice_from_pipe_{...}`）过滤、`ctf2_submit_flag` 输入跳过**、长行摘录窗口、规范化、候选入库/重复事件幂等/来源合并/持久化重载、人工决定与清除、工作区相对日志的安全读取（拒绝 `..`、绝对路径、符号链接）、`tools/result` 与 `tools/pre-execute` 钩子集成，以及 **ObserverHub 按会话分桶**（隔离、跨桶聚合、跨桶按 id 决定、会话键哈希防路径逃逸）。
 - `plugin`：8 个工具注册（含 `baton_fingerprint_peek`）、默认内嵌 KB 状态查询、配置目录加载、legacy 对话字段、工具执行入口、`systemPrompt` 引导段注册与 `enabled=false` 行为。
-- `fingerprint_auto`：自动缓存首次 peek 补算、同 digest 命中/age、digest 变化 fresh、并发 single-flight、超时 stale、digest 规范化与长度上限。
-- `plugin`：**133 tests** 全量通过（含 `trap_suggest` 12、`extra_args` 9、`pcap_triage` 12、dialogue base_url 1、observer summary 1、panel session_meta 1、client observer/sidebar 2）。
+- `fingerprint_auto`：自动缓存首次 peek 补算、同 digest 命中/age、digest 变化 fresh、并发 single-flight、超时 stale、digest 规范化与长度上限；**digest 脱敏**（剥离附件元数据、`ls -la`、本地路径、URL、flag 形态）。
+- `plugin`：**137 tests** 全量通过（含 `trap_suggest` 12、`extra_args` 9、`pcap_triage` 12、dialogue base_url 1、observer summary 1、panel session_meta 1、client observer/sidebar 2；新增 `ida_headless` 参数 1、observer 过滤 2、digest 1）。
 - `service_guidance`：服务配置校验（仅 loopback / 端口 / 超时）、脚本与解释器缺失时拒绝启动、不接管外部监听、启动等待健康、只停止自己启动的进程、并发启动只 spawn 一次、启动超时保留失败原因、请求停止后状态为 stopped、启动中子进程提前退出立即失败并带日志尾部、插件卸载时中断启动并回收子进程（无 unhandledRejection）、超时子进程的迟到 exit 不会清掉新子进程；引导文本（含 false-negative traps 协议）与动态配置求值；`[embedding_service]` 与 `[guidance]` 解析。
 - `panel`：`[guidance]` 与 `[embedding_service]` 通过 `PUT /config` 真正写盘并热重建。
 
