@@ -4,6 +4,7 @@ import type { IncomingMessage, ServerResponse } from 'node:http'
 import { parseToml, stringifyToml, type TomlObject, type TomlValue } from './toml.ts'
 import { createRuntime, reloadRuntime, type PluginRuntime, type RuntimeHolder } from './runtime.ts'
 import { resolveApiKey } from './llm.ts'
+import { bucketNameForSession } from './observer.ts'
 import { makeSharePolicy } from './privacy.ts'
 import { parseSearchProvider } from './search.ts'
 import { shouldAutoStart } from './service.ts'
@@ -13,6 +14,63 @@ import { charCount, nonEmpty } from './util.ts'
 
 const API_PREFIX = '/baton-layers/api'
 const MAX_BODY_BYTES = 1024 * 1024
+
+/**
+ * Session creation timestamps for the observer's session queue. The Client
+ * session list carries titles and update times but not `createdAt`; the Host
+ * persistence catalog has it. This is a best-effort cache: a profile without
+ * `sessionPersistence`, or a failed read, simply leaves timestamps empty and
+ * the Client falls back to update time / short id.
+ */
+let sessionCreatedCache: { at: number; map: Record<string, number> } = { at: 0, map: {} }
+const SESSION_CREATED_TTL_MS = 10_000
+
+/** Read `sessionPersistence.list()` once per TTL and map raw + bucket ids to createdAt. */
+async function sessionCreatedMap(webCtx: unknown): Promise<Record<string, number>> {
+  const now = Date.now()
+  const ctx = webCtx as {
+    get?: (key: string) => unknown
+    sessionPersistence?: { list?: () => Promise<Array<{ header?: { id?: unknown; createdAt?: unknown } }>> }
+  } | undefined
+  const persistence = ctx?.get?.('sessionPersistence') ?? ctx?.sessionPersistence
+  if (!persistence || typeof persistence.list !== 'function') {
+    // No persistence service on this call (unit tests, headless helpers):
+    // reuse the last known map without poisoning the TTL for a later real call.
+    return sessionCreatedCache.map
+  }
+  if (
+    sessionCreatedCache.at > 0 &&
+    now - sessionCreatedCache.at < SESSION_CREATED_TTL_MS &&
+    Object.keys(sessionCreatedCache.map).length > 0
+  ) {
+    return sessionCreatedCache.map
+  }
+  try {
+    const snapshots = await persistence.list()
+    const map: Record<string, number> = {}
+    for (const snapshot of snapshots) {
+      const id = snapshot?.header?.id
+      const createdAt = snapshot?.header?.createdAt
+      if (typeof id === 'string' && id && typeof createdAt === 'number' && Number.isFinite(createdAt)) {
+        map[id] = createdAt
+        map[bucketNameForSession(id)] = createdAt
+      }
+    }
+    sessionCreatedCache = { at: now, map }
+    return map
+  } catch {
+    // Do not thrash a failing persistence service; retry after the TTL.
+    sessionCreatedCache = { at: now, map: sessionCreatedCache.map }
+    return sessionCreatedCache.map
+  }
+}
+
+/** Public shape of the per-session observer summary used by the DSH sidebar. */
+function observerSessionMeta(map: Record<string, number>): Record<string, { created_at: number }> {
+  const out: Record<string, { created_at: number }> = {}
+  for (const [id, createdAt] of Object.entries(map)) out[id] = { created_at: createdAt }
+  return out
+}
 
 /** Read the optional `?session=` query parameter (empty means all sessions). */
 function querySession(req: IncomingMessage): string | undefined {
@@ -213,13 +271,14 @@ function roleSummary(runtime: PluginRuntime) {
   return out
 }
 
-async function buildState(holder: RuntimeHolder, sessionId?: string) {
+async function buildState(holder: RuntimeHolder, sessionId?: string, webCtx?: unknown) {
   const runtime = holder.runtime
   const configDir = runtime.loaded.configDir
   const fingerprintStatus = runtime.fingerprint.localStatus()
   const serviceConfig = runtime.config.embedding_service
   const serviceHealthy = await runtime.embeddingService.probeHealth(serviceConfig)
   const observerView = runtime.observer.view(sessionId)
+  const createdMap = await sessionCreatedMap(webCtx)
   const toolsAvailability: Record<string, boolean> = {
     fingerprint: runtime.fingerprint.isConfigured(),
     dialogue: runtime.dialogue.isConfigured(),
@@ -294,6 +353,7 @@ async function buildState(holder: RuntimeHolder, sessionId?: string) {
       counts: observerView.counts,
       candidates: observerView.candidates,
       buckets: observerView.buckets,
+      session_meta: observerSessionMeta(createdMap),
     },
     counts: {
       providers: Object.keys(runtime.config.providers).length,
@@ -740,6 +800,7 @@ async function updateTools(holder: RuntimeHolder, body: Record<string, unknown>,
 export function registerPanelRoutes(webCtx: unknown, holder: RuntimeHolder): () => void {
   const ctx = webCtx as {
     effect: (fn: () => () => void, label?: string) => unknown
+    get?: (key: string) => unknown
     webServer: {
       register: (route: {
         kind: 'prefix' | 'exact'
@@ -765,18 +826,18 @@ export function registerPanelRoutes(webCtx: unknown, holder: RuntimeHolder): () 
         const route = pathname === API_PREFIX ? '' : pathname.slice(API_PREFIX.length)
         try {
           if (method === 'GET' && route === '/state') {
-            sendJson(res, 200, await buildState(holder, querySession(req)))
+            sendJson(res, 200, await buildState(holder, querySession(req), ctx))
             return
           }
           if (method === 'POST' && route === '/service/start') {
             const runtime = holder.runtime
             await runtime.embeddingService.start(runtime.config.embedding_service)
-            sendJson(res, 200, await buildState(holder, querySession(req)))
+            sendJson(res, 200, await buildState(holder, querySession(req), ctx))
             return
           }
           if (method === 'POST' && route === '/service/stop') {
             await holder.runtime.embeddingService.stop()
-            sendJson(res, 200, await buildState(holder, querySession(req)))
+            sendJson(res, 200, await buildState(holder, querySession(req), ctx))
             return
           }
           if (method === 'POST' && route === '/service/health') {
@@ -791,7 +852,7 @@ export function registerPanelRoutes(webCtx: unknown, holder: RuntimeHolder): () 
           }
           if (method === 'POST' && route === '/reload') {
             reloadRuntime(holder)
-            sendJson(res, 200, await buildState(holder, querySession(req)))
+            sendJson(res, 200, await buildState(holder, querySession(req), ctx))
             return
           }
           if (method === 'PUT' && route === '/config') {
@@ -854,16 +915,31 @@ export function registerPanelRoutes(webCtx: unknown, holder: RuntimeHolder): () 
             }
             return
           }
+          if (method === 'GET' && route === '/observer/summary') {
+            holder.runtime.observer.refresh()
+            const summary = holder.runtime.observer.summary()
+            const created = await sessionCreatedMap(ctx)
+            sendJson(res, 200, {
+              ok: true,
+              generated_at: new Date().toISOString(),
+              counts: summary.counts,
+              sessions: summary.sessions,
+              session_meta: observerSessionMeta(created),
+            })
+            return
+          }
           if (method === 'GET' && route === '/observer') {
             holder.runtime.observer.refresh()
             const sessionId = querySession(req)
             const view = holder.runtime.observer.view(sessionId)
+            const created = await sessionCreatedMap(ctx)
             sendJson(res, 200, {
               ok: true,
               session_id: view.session_id,
               counts: view.counts,
               candidates: view.candidates,
               buckets: view.buckets,
+              session_meta: observerSessionMeta(created),
             })
             return
           }

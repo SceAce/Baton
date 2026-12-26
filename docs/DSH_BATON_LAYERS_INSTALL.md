@@ -144,6 +144,8 @@ dsh web --host <host> --port 3080
 - [ ] `baton_fingerprint_peek` 返回缓存（后台预热的 digest 缓存）或至少正常返回
 - [ ] 8090 `/health` 正常；重启后若失效，面板可启动
 - [ ] 观察层能显示候选；不自动提交
+- [ ] 观察层会话按创建时间排序并显示标题；候选带会话短 ID/tooltip
+- [ ] DSH 侧边栏会话行出现 `⚑ N` 徽标；悬停会话行的小窗直接显示待确认 flag，并可跳到观察层
 - [ ] 插件单测 `cd dsh-plugins/baton-layers && node --test test/*.test.ts` 通过
 - [ ] 安装器 `--check-only` 的 dialogue preflight 为 OK（配置了 dialogue key 时）或明确 WARN/SKIP
 

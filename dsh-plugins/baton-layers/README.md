@@ -6,7 +6,7 @@ Baton 三层的**临时 DSH 插件实现**：在独立分支上以 TypeScript �
 - **指纹层**（KB V2 发布包校验、本地关键词匹配、embedding、local_model、RRF 融合、历史引用解析）
 - **对话层**（organizer → reasoning 两阶段、SharePolicy 脱敏、失败环节诊断）
 - **搜索层**（SearXNG / Tavily / Brave / DuckDuckGo / DeepSeek，查询脱敏、URL 合并去重与来源链）
-- **观察层**（独立监听每次工具结果/参数的疑似 Flag，人工确认或排除；本地 JSON 持久化、事件去重、来源合并）
+- **观察层**（独立监听每次工具结果/参数的疑似 Flag，人工确认或排除；按会话分桶、按创建时间排队并显示会话标题；侧边栏会话行徽标 + 悬停小窗直接展示候选 Flag，无需点进面板；本地 JSON 持久化、事件去重、来源合并）
 - **自动指纹缓存**（`session/event` 维护每个会话的 situation digest；30 秒 ticker 只预热变化 digest；
   不主动推送，由 `baton_fingerprint_peek` 按需读取；同 digest 命中缓存，过期时同步补算，超时回退 stale；
   digest 上限 800 字，分段保留 目标≤120 / 最近两条观察各≤150 / 假设尾部≤200，peek 返回实际 `digest`）
@@ -183,7 +183,7 @@ python3 scripts/tools/pcap_triage.py --file capture.pcap --mode streams --top 10
 - **对话**：编辑 legacy `[dialogue]` 字段与角色解析状态，展示两阶段调试结果（每步状态、模型、耗时、字符数、usage、错误）。
 - **工具**：内置工具启停、39 个本地 CLI 工具（含 `pcap_triage`）的筛选/新增/编辑/删除/开关/标签/模板，以及只渲染不执行的命令预览。
 - **模型**：角色路由可视化与下拉选择、providers（含只写密钥与清除）、models 全参数、pools 管理；模型/角色状态解析结果实时展示。
-- **观察**：**会话范围**切换（当前会话 / 其他会话桶 / 全部会话聚合）、候选 Flag 列表（按状态筛选：全部/待确认/已确认/已排除）、来源（工具名 / call_id / 行号 / 摘录）、首次与决定时间、确认为 Flag / 排除 / 恢复待确认、清除已排除或清空全部、手动扫描任意文本；重复扫描同一文本不会产生重复候选。
+- **观察**：**会话范围**按创建时间倒序排队（当前会话置顶），会话 chip 显示真实标题 + 短 ID（悬停显示完整标题/会话 ID/创建时间/计数）；默认只显示当前会话和有候选的会话，其余无候选会话折叠，可“显示全部”或按标题/ID 筛选；候选 Flag 旁带小会话 ID 徽标（悬停显示对应标题）；候选 Flag 列表（按状态筛选：全部/待确认/已确认/已排除）、来源（工具名 / call_id / 行号 / 摘录）、首次与决定时间、确认为 Flag / 排除 / 恢复待确认、清除已排除或清空全部、手动扫描任意文本；重复扫描同一文本不会产生重复候选。
 
 所有保存操作通过 Host 路由 `PUT /baton-layers/api/config` / `PUT /baton-layers/api/tools` 原子写入 0600 文件并热重建运行时，失败会回滚原文件；配置中已保存的密钥永远不会返回给浏览器。观察层 API（`/baton-layers/api/observer*`）同样要求 owner 权限。路由仅在 Web profile 存在 `webServer` 时注册（headless 不受影响）。
 
@@ -194,6 +194,10 @@ python3 scripts/tools/pcap_triage.py --file capture.pcap --mode streams --top 10
 - 复用 Baton 的检测规则：按行定位、300 字符摘录窗口、跳过 C/C++ `*_t{数字}`、`try{...}` / `struct{...}` / LaTeX / 正则体 / CSS 声明 / 空白与纯点号占位符；引号 `'` 与 `"` 不再作为代码特征（修复 `DASCTF{...'...}` 类漏报）；`0CTF{...}` 这类数字开头前缀按完整值捕获；JSON 转义里的 `\nflag{...}` 还原为 `flag{...}`，不产生 `nflag{...}` 假值。
 - `baton_search` 的查询与结果属于外部不可信参考资料，不进入候选池（避免 Flysystem `AbstractAdapter{}` 一类代码片段误报）；`tools/pre-execute` 来源记为 `kind = "input"`，便于与工具结果区分。
 - **按会话分桶**：每个会话一个独立候选文件 `observer/sessions/<bucket>/candidates.json`（`<bucket>` 为 session id，非法字符会被哈希）；没有 session 归属的事件落入 `_global` 桶。面板读取时按当前选中的 DSH 会话取桶（`?session=`），「全部会话」视图才聚合所有桶；不同会话的候选互不混淆。旧版 `observer/candidates.json` 中有数据时，首次打开会迁移到 `_global` 桶。
+- **会话标题与创建时间**：Host 从 `sessionPersistence.list()` 读取各会话 `header.createdAt`（10s 缓存），通过 `/baton-layers/api/state`、`/observer` 的 `session_meta` 返回；Client 从 DSH `sessions` 服务订阅会话目录（`displayTitle`/`title`），两者按去掉 `session-` 前缀的会话键合并，所以旧的无前缀桶也能匹配到当前会话标题。无 catalog/meta 时回退为短 ID / 最近更新时间。
+- **侧边栏小窗（不点进面板也能看到 flag）**：注册 `sidebar.session.row.trailing`（非交互徽标 `⚑ N` / `✓ N`，悬停会话时由宿主隐藏）与 `sidebar.session.row.hover`（原生会话悬停卡内显示最多 3 条待确认 flag、会话短 ID、待确认/总数、“在观察层查看 →”按钮）；`/observer/summary` 每 5s 轮询一次，只在有候选的会话上带 `pending_candidates`（最多 3 条），不跨会话合并。自动指纹 `peek` 仍只做主检索。
+- **低开销摘要 API**：`GET /baton-layers/api/observer/summary` 返回 `counts`、每桶 `counts/pending_candidates/latest_at` 与 `session_meta`；`GET /observer` 与 `/state` 同时带 `session_meta`。194 桶/291 候选时约 55KB。
+- **会话列表订阅**：Client 通过 `ctx.get('sessions')` / `ctx.inject(['sessions'])` 订阅 `sessions.list`；只读目录，不 retain/打开会话。
 - **跨会话同值合并**：聚合视图按规范化值（candidate id）合并各桶记录，合并 `sources` / `session_ids` / 首末时间，状态优先级 `confirmed > pending > excluded`；聚合视图下的决定应用到所有含该值的桶，单会话视图只改当前桶。
 - 每个候选按规范化值与材料版本分组；同一 `event_id`（工具名 + call_id + 索引）重放不会重复告警；同一值来自不同工具/调用会合并来源；人工决定（`pending`/`confirmed`/`excluded`）持久化且不会被新来源覆盖。
 - 观察层不自动提交、不自动确认、不改写任何事实；候选数据保存在 `<configDir>/observer/candidates.json`（0600，原子写）。
@@ -219,7 +223,7 @@ node --test test/*.test.ts
 - `observer`：检测形态/CJK/行号、跳过代码构造与 `*_t{数字}`、长行摘录窗口、规范化、候选入库/重复事件幂等/来源合并/持久化重载、人工决定与清除、工作区相对日志的安全读取（拒绝 `..`、绝对路径、符号链接）、`tools/result` 与 `tools/pre-execute` 钩子集成，以及 **ObserverHub 按会话分桶**（隔离、跨桶聚合、跨桶按 id 决定、会话键哈希防路径逃逸）。
 - `plugin`：8 个工具注册（含 `baton_fingerprint_peek`）、默认内嵌 KB 状态查询、配置目录加载、legacy 对话字段、工具执行入口、`systemPrompt` 引导段注册与 `enabled=false` 行为。
 - `fingerprint_auto`：自动缓存首次 peek 补算、同 digest 命中/age、digest 变化 fresh、并发 single-flight、超时 stale、digest 规范化与长度上限。
-- `plugin`：**129 tests** 全量通过（含 `trap_suggest` 12、`extra_args` 9、`pcap_triage` 12、dialogue base_url 1）。
+- `plugin`：**133 tests** 全量通过（含 `trap_suggest` 12、`extra_args` 9、`pcap_triage` 12、dialogue base_url 1、observer summary 1、panel session_meta 1、client observer/sidebar 2）。
 - `service_guidance`：服务配置校验（仅 loopback / 端口 / 超时）、脚本与解释器缺失时拒绝启动、不接管外部监听、启动等待健康、只停止自己启动的进程、并发启动只 spawn 一次、启动超时保留失败原因、请求停止后状态为 stopped、启动中子进程提前退出立即失败并带日志尾部、插件卸载时中断启动并回收子进程（无 unhandledRejection）、超时子进程的迟到 exit 不会清掉新子进程；引导文本（含 false-negative traps 协议）与动态配置求值；`[embedding_service]` 与 `[guidance]` 解析。
 - `panel`：`[guidance]` 与 `[embedding_service]` 通过 `PUT /config` 真正写盘并热重建。
 

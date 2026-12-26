@@ -606,6 +606,75 @@ export class ObserverHub {
     return { counts, candidates: merged, buckets }
   }
 
+  /**
+   * Lightweight per-session summary for ambient UI (the Session row badge and
+   * its hover card). Unlike {@link view}, this never merges candidates from
+   * different buckets: each entry stays scoped to exactly one Session, and
+   * only the most recent pending values are included so the payload stays
+   * small when hundreds of dead buckets exist on disk.
+   */
+  summary(limit = 3): {
+    counts: CandidateStoreCounts
+    sessions: Array<{
+      session_id: string
+      counts: CandidateStoreCounts
+      latest_at?: string
+      pending_candidates: Array<{
+        id: string
+        value: string
+        first_seen_at: string
+        updated_at: string
+        source_count: number
+      }>
+    }>
+  } {
+    const sessions: Array<{
+      session_id: string
+      counts: CandidateStoreCounts
+      latest_at?: string
+      pending_candidates: Array<{
+        id: string
+        value: string
+        first_seen_at: string
+        updated_at: string
+        source_count: number
+      }>
+    }> = []
+    const total: CandidateStoreCounts = { total: 0, pending: 0, confirmed: 0, excluded: 0 }
+    for (const bucket of this.buckets()) {
+      const store = this.store(bucket === GLOBAL_BUCKET ? undefined : bucket)
+      const counts = store.counts()
+      total.total += counts.total
+      total.pending += counts.pending
+      total.confirmed += counts.confirmed
+      total.excluded += counts.excluded
+      const records = store.list()
+      let latest: string | undefined
+      for (const record of records) {
+        const stamp = record.updated_at || record.first_seen_at
+        if (stamp && (!latest || stamp > latest)) latest = stamp
+      }
+      const pending = records
+        .filter(record => record.status === 'pending')
+        .sort((a, b) => (b.updated_at || b.first_seen_at || '').localeCompare(a.updated_at || a.first_seen_at || ''))
+        .slice(0, Math.max(0, limit))
+        .map(record => ({
+          id: record.id,
+          value: record.value,
+          first_seen_at: record.first_seen_at,
+          updated_at: record.updated_at,
+          source_count: record.sources.length,
+        }))
+      sessions.push({
+        session_id: bucket,
+        counts,
+        ...(latest === undefined ? {} : { latest_at: latest }),
+        pending_candidates: pending,
+      })
+    }
+    return { counts: total, sessions }
+  }
+
   /** Clear candidates in every bucket (used by the aggregate "全部会话" view). */
   clearAll(status?: CandidateStatus): number {
     let removed = 0

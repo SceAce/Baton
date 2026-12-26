@@ -249,6 +249,33 @@ const CSS = `
 .bl-secret-status { font-size: 10.5px; padding: 2px 7px; border-radius: 999px; font-weight: 700; }
 .bl-secret-status.set { color: var(--bl-ok); background: rgba(93,113,69,.1); }
 .bl-secret-status.unset { color: var(--bl-muted); background: rgba(125,111,94,.1); }
+.bl-session-chip {
+  display: inline-flex; align-items: center; gap: 6px; max-width: 320px;
+  padding: 4px 9px;
+}
+.bl-session-chip .bl-session-title {
+  font-family: var(--bl-sans); font-weight: 700; font-size: 11px;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 175px;
+}
+.bl-session-chip .bl-session-short {
+  font-family: var(--bl-mono); font-size: 9.5px; color: var(--bl-muted);
+}
+.bl-session-chip .bl-session-count {
+  font-family: var(--bl-mono); font-size: 9.5px; color: var(--bl-muted);
+}
+.bl-session-chip.primary .bl-session-short,
+.bl-session-chip.primary .bl-session-count { color: rgba(255,253,248,.8); }
+.bl-session-id {
+  display: inline-flex; align-items: center; gap: 4px; max-width: 250px;
+  padding: 1px 6px; border-radius: 999px; border: 1px solid var(--bl-line-soft);
+  background: rgba(255,253,248,.72); color: var(--bl-ink-2);
+  font-family: var(--bl-mono); font-size: 9.5px; line-height: 17px; cursor: help;
+}
+.bl-session-id .bl-session-id-title {
+  font-family: var(--bl-sans); font-size: 10px; font-weight: 600;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 150px;
+}
+.bl-session-id.global { color: var(--bl-muted); }
 `
 
 function cx(...parts) { return parts.filter(Boolean).join(' ') }
@@ -309,6 +336,104 @@ function useActiveSessionId() {
   }, [])
   return value
 }
+
+// DSH session catalog (id -> display title / updatedAt), mirrored from the
+// host `sessions` service. Observer buckets only store session ids; this is
+// what turns them into the same titles shown in the normal DSH sidebar.
+let sessionListState = null
+const sessionListListeners = new Set()
+function setSessionListState(next) {
+  sessionListState = next || null
+  for (const fn of sessionListListeners) { try { fn(sessionListState) } catch (e) { /* ignore */ } }
+}
+function useSessionListState() {
+  const [value, setValue] = React.useState(sessionListState)
+  React.useEffect(() => {
+    const fn = next => setValue(next)
+    sessionListListeners.add(fn)
+    setValue(sessionListState)
+    return () => { sessionListListeners.delete(fn) }
+  }, [])
+  return value
+}
+
+// Observer summaries polled independently of the Baton panel, so sidebar
+// rows and the native session hover card can show pending flags without the
+// user opening the observer tab first.
+let flagSummaryState = { sessions: {}, counts: { total: 0, pending: 0, confirmed: 0, excluded: 0 }, session_meta: {}, loadedAt: 0 }
+const flagSummaryListeners = new Set()
+let flagSummaryTimer = null
+let flagSummaryInFlight = false
+function setFlagSummary(next) {
+  flagSummaryState = Object.assign({}, flagSummaryState, next)
+  for (const fn of flagSummaryListeners) { try { fn(flagSummaryState) } catch (e) { /* ignore */ } }
+}
+function useFlagSummary() {
+  const [value, setValue] = React.useState(flagSummaryState)
+  React.useEffect(() => {
+    const fn = next => setValue(next)
+    flagSummaryListeners.add(fn)
+    setValue(flagSummaryState)
+    return () => { flagSummaryListeners.delete(fn) }
+  }, [])
+  return value
+}
+async function refreshFlagSummary() {
+  if (flagSummaryInFlight) return
+  flagSummaryInFlight = true
+  try {
+    const payload = await api('/observer/summary', { session: null })
+    const sessions = {}
+    for (const item of (payload.sessions || [])) {
+      if (item && item.session_id) sessions[sessionKeyOf(item.session_id)] = item
+    }
+    setFlagSummary({
+      sessions,
+      counts: payload.counts || { total: 0, pending: 0, confirmed: 0, excluded: 0 },
+      session_meta: payload.session_meta || {},
+      loadedAt: Date.now(),
+    })
+  } catch (e) {
+    // Keep the last good summary; sidebar chrome must never break the host UI.
+  } finally {
+    flagSummaryInFlight = false
+  }
+}
+
+// "Open this session's flags in the observer tab" request, set by sidebar
+// hover-card buttons and consumed by BatonPanel.
+let observerFocusRequest = null
+const observerFocusListeners = new Set()
+let layoutService = null
+let clientCtx = null
+function setObserverFocusRequest(value) {
+  observerFocusRequest = value || null
+  for (const fn of observerFocusListeners) { try { fn(observerFocusRequest) } catch (e) { /* ignore */ } }
+}
+function consumeObserverFocusRequest() {
+  const value = observerFocusRequest
+  if (value) setObserverFocusRequest(null)
+  else observerFocusRequest = null
+  return value
+}
+function useObserverFocusRequest() {
+  const [value, setValue] = React.useState(observerFocusRequest)
+  React.useEffect(() => {
+    const fn = next => setValue(next)
+    observerFocusListeners.add(fn)
+    setValue(observerFocusRequest)
+    return () => { observerFocusListeners.delete(fn) }
+  }, [])
+  return value
+}
+function openObserverForSession(sessionId) {
+  if (sessionId && sessionId !== '_global') setObserverFocusRequest(sessionId)
+  try {
+    const layout = layoutService || (clientCtx && clientCtx.get ? clientCtx.get('layout') : undefined) || (clientCtx && clientCtx.layout)
+    if (layout && typeof layout.selectPanel === 'function') layout.selectPanel('baton-layers')
+  } catch (e) { /* the panel may still be reachable from the sidebar */ }
+}
+
 // Paths whose response depends on the session bucket we are looking at.
 function sessionScopedPath(path) {
   return path.startsWith('/state') || path.startsWith('/observer') ||
@@ -869,10 +994,130 @@ function DialogueOutcomeView({ outcome }) {
   )
 }
 
+function sessionKeyOf(id) {
+  const s = String(id || '').trim().toLowerCase()
+  return s.startsWith('session-') ? s.slice(8) : s
+}
+
+function shortBucket(id) {
+  const s = String(id || '')
+  if (!s) return '—'
+  if (s === '_global') return '全局'
+  const key = sessionKeyOf(s)
+  return key.length > 8 ? key.slice(0, 8) : key
+}
+
 function shortSession(id) {
   if (!id) return '—'
   const s = String(id)
-  return s.length > 12 ? s.slice(0, 8) + '…' : s
+  return s === '_global' ? '全局' : (s.length > 12 ? s.slice(0, 8) + '…' : s)
+}
+
+function truncateTitle(text, max) {
+  const s = String(text || '').trim()
+  const limit = max || 22
+  if (!s) return ''
+  return s.length > limit ? s.slice(0, limit - 1) + '…' : s
+}
+
+/** Merge DSH's session catalog (titles) with observer creation timestamps. */
+function buildSessionCatalog(observerMeta, listState) {
+  const catalog = new Map()
+  const state = listState || sessionListState
+  const rows = state && state.byId
+    ? Object.values(state.byId)
+    : (state && Array.isArray(state.items) ? state.items : [])
+  for (const row of rows) {
+    if (!row) continue
+    const fullId = row.id || row.sessionId
+    if (!fullId) continue
+    const key = sessionKeyOf(fullId)
+    catalog.set(key, {
+      id: fullId,
+      title: row.displayTitle || row.title || '',
+      updatedAt: typeof row.updatedAt === 'number' ? row.updatedAt : 0,
+      cwd: row.cwd || '',
+      createdAt: 0,
+    })
+  }
+  for (const [sid, info] of Object.entries(observerMeta || {})) {
+    const key = sessionKeyOf(sid)
+    const existing = catalog.get(key)
+    const createdAt = info && typeof info.created_at === 'number' ? info.created_at : 0
+    if (existing) {
+      if (createdAt) existing.createdAt = createdAt
+    } else if (key !== '_global') {
+      catalog.set(key, { id: sid, title: '', updatedAt: 0, cwd: '', createdAt })
+    }
+  }
+  return catalog
+}
+
+function sessionMetaForBucket(bucket, catalog) {
+  if (!bucket || bucket === '_global') {
+    return { bucket: '_global', key: '_global', id: '', title: '全局 / 无会话', short: '全局', createdAt: 0, updatedAt: 0, isGlobal: true }
+  }
+  const key = sessionKeyOf(bucket)
+  const row = catalog ? catalog.get(key) : undefined
+  return {
+    bucket,
+    key,
+    id: (row && row.id) || (String(bucket).startsWith('session-') ? bucket : 'session-' + bucket),
+    title: (row && row.title) || '',
+    short: shortBucket(bucket),
+    createdAt: (row && row.createdAt) || 0,
+    updatedAt: (row && row.updatedAt) || 0,
+    isGlobal: false,
+  }
+}
+
+function sessionDisplayTitle(meta) {
+  if (!meta) return '未命名会话'
+  if (meta.isGlobal) return '全局 / 无会话'
+  return meta.title || ('未命名会话 #' + meta.short)
+}
+
+function sessionTooltip(meta, extra) {
+  if (!meta) return extra || ''
+  const lines = [sessionDisplayTitle(meta)]
+  if (!meta.isGlobal) {
+    lines.push('会话 ID：' + (meta.id || meta.bucket))
+    if (meta.createdAt) lines.push('创建时间：' + fmtTime(meta.createdAt))
+    else if (meta.updatedAt) lines.push('最近更新：' + fmtTime(meta.updatedAt))
+  }
+  if (extra) lines.push(extra)
+  return lines.join('\n')
+}
+
+/** Candidate value → the session bucket(s) it came from (per-session or aggregate view). */
+function candidateSessionIds(candidate, bucketId) {
+  const out = []
+  const add = id => {
+    if (!id) return
+    const key = sessionKeyOf(id)
+    if (!out.some(item => sessionKeyOf(item) === key)) out.push(id)
+  }
+  if (bucketId) {
+    add(bucketId)
+  } else {
+    for (const id of (candidate.session_ids || [])) add(id)
+    for (const source of (candidate.sources || [])) if (source && source.session_id) add(source.session_id)
+  }
+  if (out.length === 0) add('_global')
+  return out
+}
+
+function SessionIdBadge({ bucket, catalog, compact }) {
+  const meta = sessionMetaForBucket(bucket, catalog)
+  const title = sessionDisplayTitle(meta)
+  const label = meta.isGlobal ? '全局' : ('#' + meta.short)
+  const withTitle = !compact && !meta.isGlobal && meta.title
+  return h('span', {
+    className: cx('bl-session-id', meta.isGlobal && 'global'),
+    title: sessionTooltip(meta),
+  },
+    h('span', null, label),
+    withTitle && h('span', { className: 'bl-session-id-title' }, truncateTitle(title, 20)))
 }
 
 function ObserverTab({ data, filter, onFilter, onDecide, onClear, onIngest, ingestText, onIngestText, busy, sessionView, onSessionView }) {
@@ -880,23 +1125,76 @@ function ObserverTab({ data, filter, onFilter, onDecide, onClear, onIngest, inge
   const counts = (data.observer && data.observer.counts) || { total: 0, pending: 0, confirmed: 0, excluded: 0 }
   const buckets = (data.observer && data.observer.buckets) || []
   const currentSession = data.observer && data.observer.session_id
+  const observerMeta = data.observer && data.observer.session_meta
+  const sessionList = useSessionListState()
+  const catalog = React.useMemo(() => buildSessionCatalog(observerMeta, sessionList), [observerMeta, sessionList])
+  const [sessionQuery, setSessionQuery] = useState('')
+  const [showAll, setShowAll] = useState(false)
+  const activeBucket = sessionView === 'all' ? null : (sessionView === 'current' ? currentSession : sessionView)
+  const currentKey = currentSession ? sessionKeyOf(currentSession) : null
+  const sorted = buckets.map(b => Object.assign({}, b, { meta: sessionMetaForBucket(b.session_id, catalog) })).sort((a, b) => {
+    const aCur = currentKey && sessionKeyOf(a.session_id) === currentKey
+    const bCur = currentKey && sessionKeyOf(b.session_id) === currentKey
+    if (aCur !== bCur) return aCur ? -1 : 1
+    if (a.meta.isGlobal !== b.meta.isGlobal) return a.meta.isGlobal ? 1 : -1
+    const at = a.meta.createdAt || a.meta.updatedAt || 0
+    const bt = b.meta.createdAt || b.meta.updatedAt || 0
+    if (at !== bt) return bt - at
+    return String(b.session_id).localeCompare(String(a.session_id))
+  })
+  const query = sessionQuery.trim().toLowerCase()
+  const matches = sorted.filter(b => {
+    if (!query) return true
+    return sessionDisplayTitle(b.meta).toLowerCase().includes(query) ||
+      String(b.session_id).toLowerCase().includes(query) ||
+      String(b.meta.short).toLowerCase().includes(query)
+  })
+  const withFlags = sorted.filter(b => b.counts.total > 0 || (currentKey && sessionKeyOf(b.session_id) === currentKey))
+  let shown = (showAll || query) ? matches : withFlags
+  if (!query && !showAll && shown.length === 0) shown = sorted.slice(0, 8)
+  const hidden = sorted.length - shown.length
+  const currentBucket = sorted.find(b => currentKey && sessionKeyOf(b.session_id) === currentKey)
+  const currentMeta = currentSession ? sessionMetaForBucket(currentSession, catalog) : null
+  const currentLabel = currentMeta ? sessionDisplayTitle(currentMeta) : ''
   const visible = candidates.filter(c => filter === 'all' || c.status === filter)
     .sort((a, b) => (b.updated_at || '').localeCompare(a.updated_at || ''))
+  const scopeLabel = sessionView === 'all'
+    ? ('全部会话聚合（' + sorted.length + ' 个会话）')
+    : sessionView === 'current'
+      ? ('跟随当前会话' + (currentLabel ? '「' + currentLabel + '」' : '') + (currentSession ? ' · ' + currentSession : ''))
+      : ('会话「' + sessionDisplayTitle(sessionMetaForBucket(sessionView, catalog)) + '」· ' + sessionView)
   return h(React.Fragment, null,
-    h(Card, { title: '会话范围', icon: 'layers', accent: 'var(--bl-olive)', subtitle: '观察层按会话分桶：每个会话只显示自己的候选，不会把别的会话的 flag 混进来。' },
+    h(Card, { title: '会话范围', icon: 'layers', accent: 'var(--bl-olive)', subtitle: '按会话创建时间倒序排队；默认只显示当前会话和有候选的会话，其余无候选会话折叠，避免被大量空会话淹没。' },
       h('div', { className: 'bl-row', style: { flexWrap: 'wrap', gap: 6 } },
-        h('button', { type: 'button', className: cx('bl-btn small', sessionView === 'current' && 'primary'), onClick: () => onSessionView('current') }, '跟随当前会话'),
-        h('button', { type: 'button', className: cx('bl-btn small', sessionView === 'all' && 'primary'), onClick: () => onSessionView('all') }, '全部会话 ' + '（' + ((data.observer && data.observer.buckets || []).length) + ' 桶）'),
-        buckets.filter(b => !(sessionView === 'current' && b.session_id === currentSession)).map(b => h('button', {
-          key: b.session_id, type: 'button',
-          className: cx('bl-btn small', sessionView === b.session_id && 'primary'),
-          onClick: () => onSessionView(b.session_id),
-        }, shortSession(b.session_id) + ' · ' + b.counts.total + '（待 ' + b.counts.pending + '）')),
-      ),
-      h('div', { className: 'bl-field-hint', style: { marginTop: 8 } },
-        currentSession
-          ? '当前查看：会话 ' + currentSession
-          : (sessionView === 'all' ? '当前查看：全部会话聚合（点上方可切回单个会话）' : '当前查看：跟随 DSH 选中的会话'))),
+        h('button', {
+          type: 'button',
+          className: cx('bl-btn small', sessionView === 'current' && 'primary'),
+          title: currentMeta ? sessionTooltip(currentMeta) : '跟随 DSH 当前选中的会话',
+          onClick: () => onSessionView('current'),
+        }, '跟随当前会话' + (currentLabel ? ' · ' + truncateTitle(currentLabel, 16) : '') + (currentBucket ? ' · 待 ' + currentBucket.counts.pending : '')),
+        h('button', { type: 'button', className: cx('bl-btn small', sessionView === 'all' && 'primary'), onClick: () => onSessionView('all') }, '聚合全部（' + sorted.length + ' 会话）'),
+        h('span', { style: { flex: 1 } }),
+        h('input', {
+          className: 'bl-input', style: { maxWidth: 250, minWidth: 170, minHeight: 28, padding: '4px 10px', fontSize: 11.5 },
+          value: sessionQuery, placeholder: '筛选会话标题 / ID…',
+          onChange: e => setSessionQuery(e.target.value),
+        }),
+        h('button', { type: 'button', className: 'bl-btn small', onClick: () => setShowAll(v => !v) }, showAll ? '只看有候选' : '显示全部（' + sorted.length + '）')),
+      hidden > 0 && h('div', { className: 'bl-field-hint', style: { marginTop: 6 } },
+        '已折叠 ' + hidden + ' 个无候选会话' + (query ? '（当前筛选：' + query + '）' : '；点“显示全部”或输入筛选可展开') + '。'),
+      shown.length > 0
+        ? h('div', { className: 'bl-chip-list', style: { marginTop: 8 } },
+            shown.map(b => h('button', {
+              key: b.session_id, type: 'button',
+              className: cx('bl-btn small bl-session-chip', sessionView === b.session_id && 'primary'),
+              title: sessionTooltip(b.meta, b.counts.total + ' 条候选 · 待确认 ' + b.counts.pending + ' · 已确认 ' + b.counts.confirmed),
+              onClick: () => onSessionView(b.session_id),
+            },
+              h('span', { className: 'bl-session-title' }, truncateTitle(sessionDisplayTitle(b.meta), 20)),
+              h('span', { className: 'bl-session-short' }, b.meta.isGlobal ? '全局' : ('#' + b.meta.short)),
+              h('span', { className: 'bl-session-count' }, b.counts.pending ? ('待 ' + b.counts.pending) : ('共 ' + b.counts.total)))))
+        : h('div', { className: 'bl-empty', style: { marginTop: 8, padding: '14px 10px' } }, query ? '没有匹配的会话。' : '还没有任何带候选的会话。'),
+      h('div', { className: 'bl-field-hint', style: { marginTop: 8 } }, '当前查看：' + scopeLabel)),
     h(Card, { title: '观察层 · 候选 Flag', icon: 'layers', accent: 'var(--bl-terracotta-deep)', subtitle: '独立读取每次工具结果（含 MCP / bash / 写入参数），只展示疑似 flag，由人工确认或排除；不会自动提交。',
       right: h('div', { className: 'bl-row' },
         h(Tag, { tone: counts.pending ? 'warn' : 'ok' }, '待确认 ' + counts.pending),
@@ -914,25 +1212,33 @@ function ObserverTab({ data, filter, onFilter, onDecide, onClear, onIngest, inge
       visible.length === 0
         ? h('div', { className: 'bl-empty' }, candidates.length === 0 ? '还没有候选。工具输出中出现 flag{...} / CTF{...} 等形态时会自动出现在这里。' : '当前筛选下没有候选。')
         : h('div', { className: 'bl-result-list' },
-            visible.map(c => h('div', { key: c.id, className: 'bl-result', style: { borderLeft: '3px solid ' + (c.status === 'confirmed' ? 'var(--bl-ok)' : c.status === 'excluded' ? 'var(--bl-muted)' : 'var(--bl-amber)') } },
-              h('div', { className: 'bl-row', style: { justifyContent: 'space-between' } },
-                h('div', { className: 'bl-result-title bl-mono', style: { wordBreak: 'break-all' } }, c.value),
-                h(Tag, { tone: c.status === 'confirmed' ? 'ok' : c.status === 'excluded' ? '' : 'warn' }, c.status === 'confirmed' ? '已确认' : c.status === 'excluded' ? '已排除' : '待确认')),
-              h('div', { className: 'bl-row', style: { marginTop: 6 } },
-                h(Tag, null, (c.sources || []).length + ' 个来源'),
-                h(Tag, null, '首次 ' + fmtTime(c.first_seen_at)),
-                c.decided_at && h(Tag, null, '决定 ' + fmtTime(c.decided_at))),
-              (c.sources || []).slice(0, 6).map((s, i) => h('div', { key: i, className: 'bl-field-hint', style: { marginTop: 4 } },
-                h('span', { className: 'bl-mono' }, '[' + (s.kind || 'tool') + ']'),
-                s.tool_name ? ' ' + s.tool_name : '',
-                s.call_id ? ' · ' + s.call_id : '',
-                s.line != null ? ' · L' + s.line : '',
-                s.excerpt ? h('div', { className: 'bl-result-summary', style: { marginTop: 2, fontSize: 11 } }, s.excerpt) : null)),
-              c.decision_note && h('div', { className: 'bl-field-hint', style: { marginTop: 4 } }, '备注：' + c.decision_note),
-              h('div', { className: 'bl-row', style: { marginTop: 8 } },
-                c.status !== 'confirmed' && h('button', { className: 'bl-btn small primary', disabled: busy, onClick: () => onDecide(c.id, 'confirmed') }, '确认为 Flag'),
-                c.status !== 'excluded' && h('button', { className: 'bl-btn small', disabled: busy, onClick: () => onDecide(c.id, 'excluded') }, '排除（非 Flag）'),
-                c.status !== 'pending' && h('button', { className: 'bl-btn small ghost', disabled: busy, onClick: () => onDecide(c.id, 'pending') }, '恢复待确认')))))),
+            visible.map(c => {
+              const ids = candidateSessionIds(c, activeBucket)
+              const shownIds = ids.slice(0, 3)
+              const moreIds = ids.length - shownIds.length
+              return h('div', { key: c.id, className: 'bl-result', style: { borderLeft: '3px solid ' + (c.status === 'confirmed' ? 'var(--bl-ok)' : c.status === 'excluded' ? 'var(--bl-muted)' : 'var(--bl-amber)') } },
+                h('div', { className: 'bl-row', style: { justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 } },
+                  h('div', { className: 'bl-row', style: { gap: 6, minWidth: 0, flex: 1 } },
+                    h('div', { className: 'bl-result-title bl-mono', style: { wordBreak: 'break-all' } }, c.value),
+                    shownIds.map(id => h(SessionIdBadge, { key: id, bucket: id, catalog, compact: true })),
+                    moreIds > 0 && h('span', { className: 'bl-field-hint', title: ids.slice(3).map(id => sessionDisplayTitle(sessionMetaForBucket(id, catalog))).join('\n') }, '+' + moreIds)),
+                  h(Tag, { tone: c.status === 'confirmed' ? 'ok' : c.status === 'excluded' ? '' : 'warn' }, c.status === 'confirmed' ? '已确认' : c.status === 'excluded' ? '已排除' : '待确认')),
+                h('div', { className: 'bl-row', style: { marginTop: 6 } },
+                  h(Tag, null, (c.sources || []).length + ' 个来源'),
+                  h(Tag, null, '首次 ' + fmtTime(c.first_seen_at)),
+                  c.decided_at && h(Tag, null, '决定 ' + fmtTime(c.decided_at))),
+                (c.sources || []).slice(0, 6).map((s, i) => h('div', { key: i, className: 'bl-field-hint', style: { marginTop: 4 } },
+                  h('span', { className: 'bl-mono' }, '[' + (s.kind || 'tool') + ']'),
+                  s.tool_name ? ' ' + s.tool_name : '',
+                  s.call_id ? ' · ' + s.call_id : '',
+                  s.line != null ? ' · L' + s.line : '',
+                  s.excerpt ? h('div', { className: 'bl-result-summary', style: { marginTop: 2, fontSize: 11 } }, s.excerpt) : null)),
+                c.decision_note && h('div', { className: 'bl-field-hint', style: { marginTop: 4 } }, '备注：' + c.decision_note),
+                h('div', { className: 'bl-row', style: { marginTop: 8 } },
+                  c.status !== 'confirmed' && h('button', { className: 'bl-btn small primary', disabled: busy, onClick: () => onDecide(c.id, 'confirmed') }, '确认为 Flag'),
+                  c.status !== 'excluded' && h('button', { className: 'bl-btn small', disabled: busy, onClick: () => onDecide(c.id, 'excluded') }, '排除（非 Flag）'),
+                  c.status !== 'pending' && h('button', { className: 'bl-btn small ghost', disabled: busy, onClick: () => onDecide(c.id, 'pending') }, '恢复待确认')))
+            }))),
     h(Card, { title: '手动扫描', icon: 'search', accent: 'var(--bl-terracotta)', subtitle: '粘贴任意文本（日志、报告片段、工具输出）做一次扫描；结果进入同一候选池并去重。' },
       h('div', { className: 'bl-grid' },
         h(Field, { label: '待扫描文本', className: 'span-2' },
@@ -1231,6 +1537,7 @@ function BatonPanel() {
     try {
       const payload = await api('/state')
       hydrate(payload)
+      void refreshFlagSummary()
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e))
     } finally {
@@ -1247,6 +1554,7 @@ function BatonPanel() {
   // return the observer scope to the new session, and reload /state so the
   // fingerprint/KB, observer buckets and counts all describe the new session.
   const followedSession = useActiveSessionId()
+  const observerFocus = useObserverFocusRequest()
   const lastFollowed = useRef(followedSession)
   useEffect(() => {
     if (lastFollowed.current === followedSession) return
@@ -1264,6 +1572,17 @@ function BatonPanel() {
     setObserverFilter('all')
     load()
   }, [followedSession, load])
+
+  // Sidebar hover-card "在观察层查看" jumps here with a concrete session.
+  useEffect(() => {
+    if (!observerFocus) return
+    const target = consumeObserverFocusRequest()
+    if (!target) return
+    setTab('observer')
+    setObserverSessionView(target)
+    setObserverFilter('all')
+    void refreshFlagSummary()
+  }, [observerFocus])
 
   const reload = useCallback(async () => {
     setReloading(true)
@@ -1539,7 +1858,7 @@ function BatonPanel() {
     try {
       const payload = await api('/observer', observerViewOpts())
       setData(prev => prev ? Object.assign({}, prev, {
-        observer: { counts: payload.counts, candidates: payload.candidates, buckets: payload.buckets || [], session_id: payload.session_id },
+        observer: { counts: payload.counts, candidates: payload.candidates, buckets: payload.buckets || [], session_id: payload.session_id, session_meta: payload.session_meta || (prev.observer && prev.observer.session_meta) || {} },
         counts: Object.assign({}, prev.counts, { candidates: payload.counts.total }),
       }) : prev)
     } catch (e) {
@@ -1580,6 +1899,7 @@ function BatonPanel() {
       const body = target ? { id, status, session_id: target } : { id, status }
       await api('/observer/decision', { method: 'POST', body, session: target })
       await reloadObserver()
+      void refreshFlagSummary()
       notify(status === 'confirmed' ? '已确认为 Flag' : status === 'excluded' ? '已排除' : '已恢复待确认')
     } catch (e) {
       notify(e instanceof Error ? e.message : String(e), 'error')
@@ -1599,6 +1919,7 @@ function BatonPanel() {
       else if (target) clearBody.session_id = target
       await api('/observer/clear', { method: 'POST', body: clearBody, session: target })
       await reloadObserver()
+      void refreshFlagSummary()
       notify(observerSessionView === 'all' ? '已清理全部会话候选' : '已清理候选')
     } catch (e) {
       notify(e instanceof Error ? e.message : String(e), 'error')
@@ -1619,10 +1940,11 @@ function BatonPanel() {
       if (targetSession) body.session_id = targetSession
       const payload = await api('/observer/ingest', { method: 'POST', body, session: targetSession || null })
       setData(prev => prev ? Object.assign({}, prev, {
-        observer: { counts: payload.counts, candidates: payload.candidates, buckets: payload.buckets || [], session_id: payload.session_id },
+        observer: { counts: payload.counts, candidates: payload.candidates, buckets: payload.buckets || [], session_id: payload.session_id, session_meta: prev.observer && prev.observer.session_meta || {} },
         counts: Object.assign({}, prev.counts, { candidates: payload.counts.total }),
       }) : prev)
       setIngestText('')
+      void refreshFlagSummary()
       notify((payload.results || []).length ? '已加入候选池' : '未发现 flag 形态')
     } catch (e) {
       notify(e instanceof Error ? e.message : String(e), 'error')
@@ -1731,7 +2053,135 @@ function BatonMainPanel() {
     h('div', { className: 'bl-main-inner' }, h(BatonPanel)))
 }
 
+// Non-interactive Session-row badge: visible at rest so a session with a
+// pending/confirmed flag is obvious before opening anything. Hovering the row
+// opens the native DSH hover card that renders SessionFlagHover below.
+function SessionFlagBadge({ sessionId }) {
+  const list = useSessionListState()
+  const summary = useFlagSummary()
+  const row = sessionId ? summary.sessions[sessionKeyOf(sessionId)] : null
+  if (!row) return null
+  const pending = row.counts.pending || 0
+  const confirmed = row.counts.confirmed || 0
+  if (!pending && !confirmed) return null
+  const catalog = buildSessionCatalog(summary.session_meta, list)
+  const meta = sessionMetaForBucket(sessionId, catalog)
+  return h('span', {
+    className: 'bl-sb-flag-badge',
+    'data-baton-flags': 'badge',
+    title: sessionTooltip(meta, pending ? ('Baton 观察层：' + pending + ' 条待确认候选；悬停此会话查看') : ('Baton 观察层：已确认 ' + confirmed + ' 条；悬停此会话查看')),
+    style: {
+      display: 'inline-flex', alignItems: 'center', gap: 2, marginLeft: 4,
+      padding: '0 5px', height: 16, borderRadius: 999,
+      border: '1px solid ' + (pending ? 'var(--dsw-alias-state-warn-primary, #b7791f)' : 'var(--dsw-alias-state-success-primary, #5d7145)'),
+      color: pending ? 'var(--dsw-alias-state-warn-primary, #b7791f)' : 'var(--dsw-alias-state-success-primary, #5d7145)',
+      background: 'var(--dsw-alias-bg-layer-2, transparent)',
+      fontSize: 9.5, fontWeight: 700, lineHeight: '15px', whiteSpace: 'nowrap',
+      fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+    },
+  }, pending ? ('⚑ ' + pending) : ('✓ ' + confirmed))
+}
+
+// Session-row hover-card section: a small "flag window" beside the normal
+// Session row (the same native hover card that shows the full title), so the
+// operator sees the task's pending flags without opening the observer tab.
+function SessionFlagHover({ sessionId }) {
+  const summary = useFlagSummary()
+  const list = useSessionListState()
+  const row = sessionId ? summary.sessions[sessionKeyOf(sessionId)] : null
+  if (!row || !row.counts.total) return null
+  const catalog = buildSessionCatalog(summary.session_meta, list)
+  const meta = sessionMetaForBucket(sessionId, catalog)
+  const pending = row.pending_candidates || []
+  const shown = pending.slice(0, 3)
+  return h('div', {
+    'data-baton-flags': 'hover',
+    style: {
+      marginTop: 8, paddingTop: 8,
+      borderTop: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.25))',
+      display: 'flex', flexDirection: 'column', gap: 5,
+    },
+  },
+    h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap', fontSize: 11, fontWeight: 700, color: 'var(--dsw-alias-label-primary, inherit)' } },
+      h('span', null, '⚑ Baton 候选 Flag'),
+      h('span', {
+        title: sessionTooltip(meta),
+        style: {
+          display: 'inline-flex', alignItems: 'center', gap: 4,
+          padding: '1px 6px', borderRadius: 999,
+          border: '1px solid var(--dsw-alias-border-l1, rgba(128,128,128,.35))',
+          fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+          fontSize: 9.5, fontWeight: 600,
+          color: 'var(--dsw-alias-label-secondary, inherit)',
+        },
+      }, '#' + meta.short),
+      h('span', { style: { fontWeight: 500, color: 'var(--dsw-alias-label-secondary, inherit)' } }, '待确认 ' + row.counts.pending + ' · 共 ' + row.counts.total)),
+    shown.map(c => h('div', {
+      key: c.id, title: sessionTooltip(meta),
+      style: {
+        fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace',
+        fontSize: 11, lineHeight: 1.45, wordBreak: 'break-all',
+        color: 'var(--dsw-alias-label-primary, inherit)',
+      },
+    }, c.value)),
+    shown.length === 0 && h('div', { style: { fontSize: 11, color: 'var(--dsw-alias-label-secondary, inherit)' } }, row.counts.confirmed ? ('无待确认；已确认 ' + row.counts.confirmed + ' 条') : '无待确认候选'),
+    pending.length > shown.length && h('div', { style: { fontSize: 10.5, color: 'var(--dsw-alias-label-secondary, inherit)' } }, '还有 ' + (pending.length - shown.length) + ' 条待确认…'),
+    h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
+      h('button', {
+        type: 'button',
+        onClick: e => { e.stopPropagation(); e.preventDefault(); openObserverForSession(sessionId) },
+        style: {
+          border: '1px solid var(--dsw-alias-border-l2, rgba(128,128,128,.4))',
+          background: 'transparent', color: 'var(--dsw-alias-brand-primary, inherit)',
+          borderRadius: 999, padding: '2px 8px', fontSize: 10.5, cursor: 'pointer',
+        },
+      }, '在观察层查看 →'),
+      h('span', { style: { fontSize: 10, color: 'var(--dsw-alias-label-secondary, inherit)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', maxWidth: 170 } }, truncateTitle(sessionDisplayTitle(meta), 24))))
+}
+
 function apply(ctx) {
+  clientCtx = ctx
+  try {
+    layoutService = (ctx.get ? ctx.get('layout') : undefined) || ctx.layout || null
+  } catch (e) { /* layout service may be absent in embedded panels */ }
+  // Mirror the DSH session catalog so observer buckets can show real titles
+  // (and the session hover card can name the task) instead of raw ids.
+  try {
+    const applySessions = sessions => {
+      if (!sessions || !sessions.list || typeof sessions.list.getSnapshot !== 'function') return
+      ctx.effect(() => {
+        const sync = () => setSessionListState(sessions.list.getSnapshot())
+        const unsubscribe = sessions.list.subscribe(sync)
+        sync()
+        return () => { try { unsubscribe() } catch (e) { /* ignore */ } }
+      }, 'baton-layers: session catalog')
+    }
+    const sessionsNow = (ctx.get ? ctx.get('sessions') : undefined) || ctx.sessions
+    if (sessionsNow) applySessions(sessionsNow)
+    else if (typeof ctx.inject === 'function') {
+      ctx.inject(['sessions'], sctx => {
+        applySessions((sctx.get ? sctx.get('sessions') : undefined) || sctx.sessions)
+      })
+    }
+  } catch (e) {
+    // Without the session catalog the observer still works with short ids.
+  }
+  // Poll observer summaries so the sidebar badge/hover window update on its
+  // own; the observer page itself keeps its own refresh paths.
+  try {
+    ctx.effect(() => {
+      void refreshFlagSummary()
+      flagSummaryTimer = setInterval(() => { void refreshFlagSummary() }, 5000)
+      const onVisible = () => {
+        if (typeof document === 'undefined' || document.visibilityState === 'visible') void refreshFlagSummary()
+      }
+      if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible)
+      return () => {
+        if (flagSummaryTimer) { clearInterval(flagSummaryTimer); flagSummaryTimer = null }
+        if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)
+      }
+    }, 'baton-layers: observer summary poll')
+  } catch (e) { /* ambient sidebar flags are optional */ }
   // Track the selected DSH Session so observer data is read per session bucket.
   // ctx.uiSession is provided by @deepseek-ai/dsh-client-ui-session (declared in
   // package.json dsh.client.inject); adapter.current emits the main-view session.
@@ -1767,11 +2217,22 @@ function apply(ctx) {
   ctx.effect(() => ctx.slots.inject('sidebar.panellist', () => ctx.slots.register({
     name: 'sidebar.panellist', id: 'baton-layers', order: 60, label: () => 'Baton Layers',
   }, ObserverPanelIcon)), 'baton-layers: sidebar entry')
+  ctx.effect(() => ctx.slots.inject('sidebar.session.row.trailing', () => ctx.slots.register({
+    name: 'sidebar.session.row.trailing', id: 'baton-flags', order: 20,
+  }, SessionFlagBadge)), 'baton-layers: session flag badge')
+  ctx.effect(() => ctx.slots.inject('sidebar.session.row.hover', () => ctx.slots.register({
+    name: 'sidebar.session.row.hover', id: 'baton-flags', order: 20,
+  }, SessionFlagHover)), 'baton-layers: session flag hover')
 }
 
 exports.inject = inject
 exports.apply = apply
 exports.BatonPanel = BatonPanel
 exports.BatonMainPanel = BatonMainPanel
+exports.__test = {
+  sessionKeyOf, shortBucket, buildSessionCatalog, sessionMetaForBucket, sessionTooltip,
+  sessionDisplayTitle, candidateSessionIds, setSessionListState, setFlagSummary,
+  ObserverTab, SessionFlagBadge, SessionFlagHover,
+}
 return module.exports
 }});

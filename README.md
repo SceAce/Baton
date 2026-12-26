@@ -52,6 +52,7 @@ Baton 的 DSH 插件版：工具层、指纹/KB 层、搜索层、对话层、�
 - 模型资产：`baton-embedding-0.6b-ctf-model.tar.zst` 沿用 `v0.1.0-state-v2-kb-v2`（约 953 MB）
 - 工具自动发现：`scripts/install/configure_tools.py` + `scripts/install/tools_catalog.json`
 - 插件单测：`cd dsh-plugins/baton-layers && node --test test/*.test.ts`（当前 129 tests）
+- 观测层 UI（v0.2.3）：会话按创建时间排序并显示 DSH 标题；候选 flag 带 `#会话短ID` 悬停显示标题；DSH 侧边栏会话行显示 `⚑ N` 徽标，悬停会话行的小窗直接列出待确认 flag（`在观察层查看 →`）。
 - P1 轮次：`baton_tool_run` 受控 `extra_args`（ffuf/gobuster/dirsearch/feroxbuster）、只读 `pcap_triage`、dialogue base_url 自动补 `/v1` + 安装器 preflight、证据→症状 `trap_candidates`/`trap_query`；详见 `docs/reports/p1_improvements_20261226.md`
 
 ## 一键安装

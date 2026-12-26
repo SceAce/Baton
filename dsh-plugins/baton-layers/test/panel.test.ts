@@ -406,3 +406,78 @@ test('panel: observer aggregate view merges duplicate values and decision propag
     cleanup()
   }
 })
+
+test('panel: observer summary and session creation metadata power the sidebar flags', async () => {
+  const { holder, cleanup } = makeHolder()
+  try {
+    let route: { handler: (req: any, res: any, peer?: any) => Promise<void> } | undefined
+    const webCtx = {
+      effect(fn: () => () => void) { return fn() },
+      get(key: string) {
+        if (key !== 'sessionPersistence') return undefined
+        return {
+          async list() {
+            return [
+              { header: { id: 'session-created-a', createdAt: 1_700_000_000_000 } },
+              { header: { id: 'session-created-b', createdAt: 1_700_000_100_000 } },
+            ]
+          },
+        }
+      },
+      webServer: {
+        register(r: { handler: (req: any, res: any, peer?: any) => Promise<void> }) {
+          route = r
+          return () => {}
+        },
+      },
+    }
+    registerPanelRoutes(webCtx, holder)
+    assert.ok(route)
+    function invoke(method: string, url: string, peer: unknown, body?: unknown) {
+      return new Promise<{ status: number; body: Record<string, unknown> }>((resolve, reject) => {
+        const req: any = new EventEmitter()
+        req.method = method
+        req.url = url
+        req.headers = body !== undefined ? { 'content-type': 'application/json' } : {}
+        const res: any = {
+          statusCode: 200,
+          headers: {},
+          setHeader(k: string, v: string) { this.headers[k] = v },
+          end(data: string) {
+            try { resolve({ status: this.statusCode, body: JSON.parse(data) }) } catch (error) { reject(error) }
+          },
+        }
+        const promise = route!.handler(req, res, peer)
+        if (body !== undefined) req.emit('data', Buffer.from(JSON.stringify(body)))
+        req.emit('end')
+        void promise
+      })
+    }
+    const owner = { principal: { kind: 'owner' } }
+    await invoke('POST', '/baton-layers/api/observer/ingest', owner, {
+      text: 'flag{summary_a}', session_id: 'session-created-a',
+    })
+    await invoke('POST', '/baton-layers/api/observer/ingest', owner, {
+      text: 'flag{summary_b}', session_id: 'session-created-b',
+    })
+
+    const summary = await invoke('GET', '/baton-layers/api/observer/summary', owner)
+    assert.equal(summary.status, 200)
+    assert.equal((summary.body.counts as { pending: number }).pending, 2)
+    const sessions = summary.body.sessions as Array<{ session_id: string; pending_candidates: Array<{ value: string }> }>
+    const a = sessions.find(s => s.session_id === 'session-created-a')!
+    assert.deepEqual(a.pending_candidates.map(c => c.value), ['flag{summary_a}'])
+    const meta = summary.body.session_meta as Record<string, { created_at: number }>
+    assert.equal(meta['session-created-a']?.created_at, 1_700_000_000_000)
+    assert.equal(meta['session-created-b']?.created_at, 1_700_000_100_000)
+
+    // /state and /observer both carry creation metadata so the panel can sort
+    // buckets by creation time even before the summary poll arrives.
+    const state = await invoke('GET', '/baton-layers/api/state?session=session-created-a', owner)
+    assert.equal(((state.body.observer as { session_meta: Record<string, { created_at: number }> }).session_meta)['session-created-a']?.created_at, 1_700_000_000_000)
+    const observer = await invoke('GET', '/baton-layers/api/observer', owner)
+    assert.equal(((observer.body.session_meta as Record<string, { created_at: number }>)['session-created-b']?.created_at), 1_700_000_100_000)
+  } finally {
+    cleanup()
+  }
+})

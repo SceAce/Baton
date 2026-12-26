@@ -378,6 +378,37 @@ test('observer hub: per-session buckets keep candidates isolated and aggregate o
   }
 })
 
+test('observer hub: summary keeps per-session pending candidates without merging buckets', async () => {
+  const { ObserverHub } = await import('../src/observer.ts')
+  const dir = mkdtempSync(join(tmpdir(), 'baton-layers-observer-summary-'))
+  try {
+    const hub = new ObserverHub(join(dir, 'observer'))
+    hub.store('session-a').ingestToolResult({ toolName: 'bash', callId: 'c1', sessionId: 'session-a', text: 'flag{session_a}' })
+    hub.store('session-a').ingestToolResult({ toolName: 'bash', callId: 'c2', sessionId: 'session-a', text: 'flag{session_a}\nflag{a_second}' })
+    hub.store('session-b').ingestToolResult({ toolName: 'bash', callId: 'c3', sessionId: 'session-b', text: 'flag{session_b}' })
+    hub.store('session-b').ingestToolResult({ toolName: 'bash', callId: 'c4', sessionId: 'session-b', text: 'flag{decided}' })
+    // Confirm one candidate in session-b; it must not appear as pending.
+    const confirmedId = hub.view('session-b').candidates.find(c => c.value === 'flag{decided}')!.id
+    hub.decide(confirmedId, 'confirmed', undefined, 'session-b')
+
+    const summary = hub.summary(2)
+    assert.equal(summary.counts.total, 4)
+    assert.equal(summary.counts.pending, 3)
+    assert.equal(summary.counts.confirmed, 1)
+    const a = summary.sessions.find(s => s.session_id === 'session-a')!
+    const b = summary.sessions.find(s => s.session_id === 'session-b')!
+    assert.deepEqual(a.pending_candidates.map(c => c.value).sort(), ['flag{a_second}', 'flag{session_a}'])
+    assert.deepEqual(b.pending_candidates.map(c => c.value), ['flag{session_b}'])
+    assert.deepEqual(a.pending_candidates.map(c => c.value).includes('flag{session_b}'), false)
+    assert.equal(a.pending_candidates.every(c => c.source_count >= 1), true)
+    assert.ok(a.latest_at)
+    // Limit is honoured for sessions with many pending values.
+    assert.equal(hub.summary(1).sessions.find(s => s.session_id === 'session-a')!.pending_candidates.length, 1)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('observer hub: clearAll clears every bucket, single clear only touches one', async () => {
   const { ObserverHub } = await import('../src/observer.ts')
   const dir = mkdtempSync(join(tmpdir(), 'baton-layers-observer-clear-'))
