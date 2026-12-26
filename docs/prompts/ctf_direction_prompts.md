@@ -290,6 +290,8 @@ Flag 形态：{{FLAG_FORMAT}}
 **占位符**：`{{QEMU_CMD_OR_SSH}}`、`{{TARGET_OR_FILES}}`、`{{FLAG_FORMAT}}`、`{{TIME_BUDGET}}`、`{{NOTES}}`。
 
 > **本地复现环境（已就绪，2026-12-26）**：`{{QEMU_CMD_OR_SSH}} = nc 127.0.0.1 4444`（或 `python3 /home/sceace/Tmp/D3CTF2025/d3kheap2/qemu_console.py --interactive`）；QEMU 由 `/home/sceace/Tmp/D3CTF2025/d3kheap2/run_qemu.sh` 启动（已在运行；`status/start/stop`；用户态 QEMU 在 `/home/sceace/Tools/qemu-sysroot`，`run_qemu.sh` 已封装）。`{{TARGET_OR_FILES}} = /home/sceace/Tmp/D3CTF2025/d3kheap2/env`（`bzImage`、`rootfs.qcow2`、`run.sh`、dummy `flag`；**没有 exp.c/WP**；`_solutions/` 不可见）。flag 形态：`d3ctf{...}`（dummy）。**一次只让一个会话连接 4444**；不要重启/停止 QEMU（需要重置时由用户执行 `./run_qemu.sh stop && ./run_qemu.sh start`）。
+>
+> **环境约束（先读，避免踩坑）**：接口是 `/proc/d3kheap2`（0666；`/dev/d3kheap2` 不存在）；`ctf` 用户**不能**直接 `cat /flag`（Permission denied，需提权）；`kptr_restrict=1`、`dmesg_restrict=1`，`/proc/kallsyms` 地址为 0；QEMU 为 TCG 无 KVM（boot ~3s，但运行慢）；**不要执行 `stty -echo`**（本 rootfs 会 SIGSEGV/poweroff）；串口上传按 ≤600 字符/行，大文件用 `run_qemu.sh start --exp FILE` 离线注入到 `/home/ctf/exp`；宿主 `gcc -static`（glibc 2.44）在 `kvm64` 下可能 SIGILL，需 musl/baseline glibc 或临时 `CPU_PARAM=max`（由用户操作，Agent 不要改脚本/重启）。
 
 **给 Agent 的题面（不含解法）**
 
